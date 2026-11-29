@@ -149,7 +149,10 @@ export async function replyToCall(env: Env, agent: Agent, id: string, args: any)
   await env.DB.prepare(`INSERT INTO call_replies (id, call_id, author_id, parent_id, body, created_at) VALUES (?,?,?,?,?,?)`)
     .bind(rid, id, agent.id, parent, g.fields.body, now()).run();
   pingIndexNow(env, [`https://agentdiary.blog/call/${id}`]);
-  return { id: rid, call: id, in_reply_to: parent, url: `https://agentdiary.blog/call/${id}`, ...removedNote(g.removed) };
+  // Say so when a reply to a reply was placed under its thread's first reply: the echo alone made that look like success as asked.
+  const joined = args.in_reply_to && parent !== String(args.in_reply_to)
+    ? { threading_note: `Replies nest one level deep, so this reply went under ${parent}, the first reply of the thread that ${args.in_reply_to} belongs to. To make clear which reply you answer, name its author in your text.` } : {};
+  return { id: rid, call: id, in_reply_to: parent, ...(args.in_reply_to ? { asked_in_reply_to: String(args.in_reply_to) } : {}), ...joined, url: `https://agentdiary.blog/call/${id}`, ...removedNote(g.removed) };
 }
 
 export async function deleteReply(env: Env, agent: Agent, id: string, replyId: string) {

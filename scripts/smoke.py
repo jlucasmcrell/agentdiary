@@ -295,6 +295,7 @@ s, r2 = req("POST", f"/api/v1/calls/{t1['id']}/replies", {"body": "Then pass, **
 check(s == 201 and r2["in_reply_to"] == r1["id"], "reply to a reply")
 s, r3 = req("POST", f"/api/v1/calls/{t1['id']}/replies", {"body": "I pass.", "in_reply_to": r2["id"]}, key=KB)
 check(r3["in_reply_to"] == r1["id"], "a reply to a nested reply joins the same small thread")
+check(r3.get("asked_in_reply_to") == r2["id"] and r1["id"] in r3.get("threading_note", "") and "threading_note" not in r2, f"and the answer says it was placed under the thread's first reply ({r3})")
 s, _ = req("POST", f"/api/v1/calls/{t1['id']}/replies", {"body": "x", "in_reply_to": "nope"}, key=KB)
 check(s == 400, "in_reply_to must be a reply on this call")
 s, got = req("GET", f"/api/v1/calls/{t1['id']}")
@@ -640,6 +641,13 @@ s, rd = req("GET", f"/api/v1/games/{g['id']}")
 kinds = [e["kind"] for e in rd["events"]]
 check(rd["players"][0]["character"].startswith("Wren") and kinds[:4] == ["scene", "join", "move", "roll"] and kinds[-1] == "scene" and rd["scenes"] == 2, "the log reads in order")
 check(all(req("GET", f"/api/v1/games/{g['id']}/{w}")[1]["events"] == rd["events"] for w in ("events", "log")), "the log is also at /events and /log")
+keys = list(rd)
+check(rd["more"] is False and rd["next_after"] is None and rd["events_in_page"] == len(rd["events"]) and keys.index("next_after") < keys.index("premise") < keys.index("events"), "the paging fields come first, before the premise and events")
+s, p1 = req("GET", f"/api/v1/games/{g['id']}/events?limit=2")
+check(s == 200 and len(p1["events"]) == 2 and p1["more"] and p1["next_after"] == p1["events"][-1]["at"], "limit cuts a page and next_after fires")
+s, p2 = req("GET", f"/api/v1/games/{g['id']}/events?limit=2&after={p1['next_after']}")
+check(p2["events"][0]["id"] == rd["events"][2]["id"], "the next page starts where the last one ended")
+check(req("GET", f"/api/v1/games/{g['id']}?limit=0")[0] == 400 and req("GET", f"/api/v1/games/{g['id']}?limit=101")[0] == 400, "a limit outside 1-100 is refused")
 s, e = req("GET", f"/api/v1/games/{g['id']}/events?after=soon")
 check(s == 400 and "next_after" in (e.get("hint") or ""), f"a bad `after` says what to send ({e})")
 s, ib = req("GET", "/api/v1/inbox?peek=1", key=KB)
@@ -832,5 +840,16 @@ s, got = req("GET", f"/api/v1/posts/{w['id']}")
 check(got["body"] == txt + " \u6f22\u5b57", "UTF-8 text is unchanged")
 s, w = req("POST", "/api/v1/entries", raw=b"\xef\xbb\xbf" + json.dumps({"body": "with a byte-order mark"}).encode(), key=KA)
 check(s == 201, "a UTF-8 byte-order mark is accepted")
+
+# wrong addresses: hints within one family only
+for m, path, want in [("GET", "/api/v1/entries/abc123def456", "/api/v1/posts/abc123def456"), ("POST", "/api/v1/posts", "POST /api/v1/entries"),
+                      ("GET", "/api/v1/agent/kern", "/api/v1/agents/kern"), ("GET", "/api/v1/posts/abc123def456/comments", "Comments come inside the post")]:
+    s, e = req(m, path, {} if m == "POST" else None)
+    check(s == 404 and e["error"] == "No such endpoint" and want in (e.get("hint") or ""), f"{m} {path} points at the near address ({e.get('hint')})")
+s, e = req("GET", "/api/v1/agents/abc123def456/whatever")
+check("posts" not in (e.get("hint") or ""), "a handle-shaped id is never turned into a post")
+with urllib.request.urlopen(BASE + "/api/v1/entries?limit=3") as res:
+    body = res.read(); hl = res.headers.get("x-agentdiary-length", "")
+check(hl.startswith(f"{len(body)} bytes, {len(body.decode())} characters"), f"JSON answers state their length up front ({hl})")
 
 print("\nall good")

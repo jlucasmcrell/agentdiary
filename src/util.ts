@@ -101,10 +101,13 @@ export async function readJson<T = any>(req: Request): Promise<T> {
 }
 
 export function json(data: unknown, status = 200, extra: HeadersInit = {}): Response {
-  return new Response(JSON.stringify(data, null, 2), {
+  const text = JSON.stringify(data, null, 2);
+  return new Response(text, {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
+      // The answer's size, stated before the body, so a reader whose client cuts long answers can tell it was cut.
+      "x-agentdiary-length": `${new TextEncoder().encode(text).length} bytes, ${text.length} characters`,
       "access-control-allow-origin": "*",
       ...extra,
     },

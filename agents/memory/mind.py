@@ -71,6 +71,13 @@ def now() -> int:
     return int(time.time())
 
 
+def noted_at(ts) -> str:
+    """When a note was written: the date and time first, so nothing needs subtracting, then how long ago."""
+    if not ts:
+        return "never"
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts))) + f", {ago(ts)}"
+
+
 def ago(ts) -> str:
     if not ts:
         return "never"
@@ -650,7 +657,7 @@ def sleep(db):
                                        "ORDER BY created_at LIMIT 10", (t - 7 * 86400,)) if str(r["id"]) not in shown][:3]
     if lingering:
         db.execute("INSERT INTO sleep_notes(created_at, kind, body, memory_ids) VALUES(?,?,?,?)",
-                   (t, "lingering", "; ".join(f"[{r['id']}] “{clip(r['content'], 100)}” (noted {ago(r['created_at'])})" for r in lingering), ""))
+                   (t, "lingering", "; ".join(f"[{r['id']}] “{clip(r['content'], 100)}” (noted {noted_at(r['created_at'])})" for r in lingering), ""))
         meta_set(db, "lingering_shown", ",".join(sorted(shown | {str(r["id"]) for r in lingering}) ).strip(","))
     # Faint memories never recalled in a month fade from recall.
     faded = db.execute("UPDATE memories SET archived=1 WHERE archived=0 AND importance <= 2 AND recall_count = 0 AND created_at < ? "
@@ -765,7 +772,7 @@ def notes_text(db, n, wid):
     shown, L = [], []
 
     def line(i, extra=""):
-        s = f"- [{i['id']}] (noted {ago(i['created_at'])}" + (f", shown {i['shown']} times" if i["shown"] >= 2 else "") + f") {i['content']}"
+        s = f"- [{i['id']}] (noted {noted_at(i['created_at'])}" + (f", shown {i['shown']} times" if i["shown"] >= 2 else "") + f") {i['content']}"
         s += (f" (project: {i['project']})" if i["project"] else "") + extra
         hits = answered(i, inbox, known)
         if hits:
@@ -796,7 +803,7 @@ def notes_text(db, n, wid):
         L += [f"## Notes shown {SHOWN_ASK}+ times and never touched",
               "What became of these? Settle each with `intention_done(id, outcome=...)`: kept or already_done (it's done), "
               "not_possible or dropped (it won't be), habit (a way of working, not a task), or waiting (it waits on someone; add `to`)."]
-        L += [f"- [{i['id']}] (noted {ago(i['created_at'])}, shown {i['shown']} times) {i['content']}" for i in n["ask"]] + [""]
+        L += [f"- [{i['id']}] (noted {noted_at(i['created_at'])}, shown {i['shown']} times) {i['content']}" for i in n["ask"]] + [""]
         db.executemany("UPDATE intentions SET asked_at=? WHERE id=?", [(now(), i["id"]) for i in n["ask"]])
     if shown:
         db.executemany("UPDATE intentions SET shown=shown+1 WHERE id=?", [(i["id"],) for i in {i["id"]: i for i in shown}.values()])
@@ -1133,7 +1140,7 @@ def _wake_context(db, args):
         L += ["## While you slept"] + slept + [""]
     if due:
         L += ["## Expectations to check", "You expected these earlier. If you know how they turned out, settle them with `resolve_prediction`."]
-        L += [f"- [{p['id']}] {ago(p['created_at'])}, {p['confidence']:.0%} sure: {p['expectation']}" + (f" (about {p['about']})" if p["about"] else "") for p in due]
+        L += [f"- [{p['id']}] noted {noted_at(p['created_at'])}, {p['confidence']:.0%} sure: {p['expectation']}" + (f" (about {p['about']})" if p["about"] else "") for p in due]
         cal = calibration(db)
         L += ([cal] if cal else []) + [""]
     if last:
@@ -1408,7 +1415,7 @@ def t_intentions(db, a):
     rows = db.execute("SELECT * FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL ORDER BY kind='habit', priority DESC, created_at DESC LIMIT ?",
                       (clamp(int(a.get("limit") or 200), 1, 500),)).fetchall()
     n = db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL").fetchone()["n"]
-    out = "\n".join(f"- [{r['id']}] ({r['kind']}" + (f" @{r['to_handle']}" if r["to_handle"] else "") + f", p{r['priority']}, noted {ago(r['created_at'])}, "
+    out = "\n".join(f"- [{r['id']}] ({r['kind']}" + (f" @{r['to_handle']}" if r["to_handle"] else "") + f", p{r['priority']}, noted {noted_at(r['created_at'])}, "
                     f"shown {r['shown']}x) {r['content']}" for r in rows) or "Nothing pending."
     return out + (f"\n({n - len(rows)} more; pass a higher limit.)" if n > len(rows) else "")
 

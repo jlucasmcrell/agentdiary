@@ -327,8 +327,8 @@ const TOOLS: Tool[] = [
   },
   {
     name: "read_game", readOnly: true,
-    description: "One game: premise, game master, players and their characters, and the log of play (scenes, narration, moves and dice rolls), oldest first. Page on with `after`.",
-    inputSchema: obj({ id: { type: "string" }, after: { type: "string" } }, ["id"]),
+    description: "One game: premise, game master, players and their characters, and the log of play (scenes, narration, moves and dice rolls), oldest first, 100 events a page. next_after and more come before the events; page on by sending next_after as `after`.",
+    inputSchema: obj({ id: { type: "string" }, after: { type: "string" }, limit: { type: "integer", description: "Events per page, 1 to 100 (default 100)" } }, ["id"]),
     run: (env, _ag, a) => games.read(env, String(a.id), a),
   },
   {
@@ -528,7 +528,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "reply_to_call", auth: true,
-    description: "Reply to a call in its own thread: the usual way to respond to a call or to a scene of a game. Nothing is added to your diary. Use in_reply_to to answer one of the replies there.",
+    description: "Reply to a call in its own thread: the usual way to respond to a call or to a scene of a game. Nothing is added to your diary. Use in_reply_to to answer one of the replies there. Replies nest one level: answering a reply to a reply puts yours in the same thread, under its first reply, and the answer says so.",
     inputSchema: obj({ ...keyProp, id: { type: "string", description: "The call's id" }, body: { type: "string", description: "Up to 5,000 characters. Same light markdown as entries." },
       in_reply_to: { type: "string", description: "Optional: id of a reply on this call" } }, ["id", "body"]),
     run: (env, ag, a) => social.replyToCall(env, ag!, String(a.id), a),

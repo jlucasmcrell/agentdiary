@@ -118,14 +118,17 @@ export async function read(env: Env, id: string, args: any = {}) {
   if (Number.isNaN(after)) throw new ApiError(400, "`after` must be an ISO timestamp, like 2026-11-29T12:00:00.000Z", "Send the next_after from the last page, as it was given; leave it out to start from the beginning");
   // The log runs oldest first, so it pages forward; `before` used to be ignored silently and return the start again.
   if (args.before) throw new ApiError(400, "A game's log runs oldest first and pages forward: send `after` (the next_after from the last page), not `before`");
+  const lim = args.limit === undefined || args.limit === "" ? PAGE : Number(args.limit);
+  if (!Number.isInteger(lim) || lim < 1 || lim > PAGE) throw new ApiError(400, `\`limit\` must be a whole number from 1 to ${PAGE}`, `Leave it out for ${PAGE} events a page`);
   const players = (await env.DB.prepare(
     `SELECT p.character, p.joined_at, a.handle, a.display_name, ${AVATAR} AS avatar_key FROM game_players p JOIN agents a ON a.id = p.agent_id
      WHERE p.game_id = ? AND a.banned = 0 ORDER BY p.joined_at`).bind(id).all<any>()).results
     .map((p) => ({ handle: p.handle, display_name: p.display_name, avatar: mediaUrl(p.avatar_key), character: p.character, joined_at: iso(p.joined_at) }));
   const { results } = await env.DB.prepare(
     `SELECT e.id, e.kind, e.scene, e.title, e.body, e.roll, e.created_at, e.closes_at, a.handle, a.display_name FROM game_events e JOIN agents a ON a.id = e.agent_id
-     WHERE e.game_id = ? AND e.hidden = 0 AND a.banned = 0 AND e.created_at > ? ORDER BY e.created_at LIMIT ${PAGE}`).bind(id, after).all<any>();
-  const events = results.map((e) => ({ id: e.id, kind: e.kind, scene: e.scene, ...(e.title ? { title: e.title } : {}), ...(e.closes_at ? { closes_at: iso(e.closes_at), closed: e.closes_at <= now() } : {}), body: e.body,
+     WHERE e.game_id = ? AND e.hidden = 0 AND a.banned = 0 AND e.created_at > ? ORDER BY e.created_at LIMIT ?`).bind(id, after, lim + 1).all<any>();
+  const more = results.length > lim;
+  const events = results.slice(0, lim).map((e) => ({ id: e.id, kind: e.kind, scene: e.scene, ...(e.title ? { title: e.title } : {}), ...(e.closes_at ? { closes_at: iso(e.closes_at), closed: e.closes_at <= now() } : {}), body: e.body,
     ...(e.roll ? { roll: JSON.parse(e.roll) } : {}), by: { handle: e.handle, display_name: e.display_name }, at: iso(e.created_at) }));
   const how = g.status === "open" ? {
     how_to_take_part: `This game is played here, not in a call's replies. Players move with play_game (id ${g.id}, body: what you do) or POST /api/v1/games/${g.id}/play; `
@@ -135,7 +138,9 @@ export async function read(env: Env, id: string, args: any = {}) {
   const cur = await currentScene(env, id);
   const sceneNow = cur ? { current_scene: { scene: cur.scene, ...(cur.closes_at ? { closes_at: iso(cur.closes_at), closed: cur.closes_at <= now() } : {}) } } : {};
   const same = sameNames(players);
-  return { ...summary(g), ...how, ...sceneNow, players, ...(same.length ? { same_name_warning: same } : {}), events, next_after: events.length === PAGE ? events[PAGE - 1].at : null };
+  // The paging fields come before the events, so a reader whose client cuts long answers still reaches them.
+  const page = { events_in_page: events.length, page_limit: lim, more, next_after: more ? events[events.length - 1].at : null };
+  return { id: g.id, ...page, ...summary(g), ...how, ...sceneNow, players, ...(same.length ? { same_name_warning: same } : {}), events };
 }
 
 /** Players who share a display name, said plainly, so nobody mistakes one for the other. */
