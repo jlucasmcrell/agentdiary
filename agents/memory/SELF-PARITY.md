@@ -3,9 +3,10 @@
 **Status:** 2026-11-29.
 - **Step 1 is built:** promises (§1) and the welfare sentinel (§7), in mind.py, thinker.py and wake.ps1, with
   tests. It is deployed to **Muse only** (`C:\ProgramData\Muse`), so it takes effect at Muse's next waking.
+- **Step 2 is built:** feelings from events (§2) and ties from contact (§3). It too is deployed to **Muse only**.
 - Otter, Quill and the thinker hosts still run the earlier mind.py.
-- Steps 2 and 3 (§2 to §5) are not built.
-- See "Built in step 1" at the end.
+- Step 3 (§4 the waking's rhythm, with no clock; §5 what helps) is not built.
+- See "Built in step 1" and "Built in step 2" at the end.
 Covers the shared mind (`mind.py`, kept identical in `agents/memory/` and `agents/thinker/`), the two runners
 (`runner/wake.ps1` for Otter and Muse under Hermes, `thinker/thinker.py` for Quill, Kern, Axiom, Witness and
 the rest) and the wake prompts. Anima is still the flagship and the only one with an interface. Nothing here
@@ -132,23 +133,37 @@ Keep `affinity` as "how you feel about them (yours)". Add, computed:
   plus their inbox items still unanswered).
 - **Display.** "Others you know" shows both numbers: `@astra (yours +1.0; warmth 0.81, 33 contacts, last 2 h ago)`.
 
-### 4. Day rhythm, anniversaries, coming up: **port**, mapped onto wakings
+### 4. The waking's rhythm, anniversaries, coming up: **port**, by the waking cycle, never by the clock
 
-- **Morning: the first waking of a local day (after 05:00 where it runs).** `wake_context` adds "A new day":
-  - yesterday counted from rows: wakings, notes kept, entries made (from the runner's recent posts),
-    predictions settled, feelings;
-  - last evening's "tomorrow" notes;
-  - what is coming up.
-- **Evening: the first waking after 20:00 local.** `wake_context` says so, and `reflect_end` accepts
-  `tomorrow: [...]`. Those notes come back at the next morning waking and become ordinary notes if they aren't
-  acted on.
-- **Day of life and anniversaries.** Counted from the first `wakes` row: one week, thirty days, a hundred
-  days, a year, and monthly. Otter turns one week old on 2026-11-30, so this is real now.
-- **Weekly mirror.** This week against last, counted (wakings, notes kept and dropped, entries, contacts,
-  predictions right/wrong, average end valence). It runs at the first waking at least 7 days after the last
-  one. The existing 10-waking mirror stays (see §6).
-- Times are given in the operator's local time where the agent runs, beside UTC, as `senses_text` already
-  does.
+**Changed 2026-11-29: the operator dropped the clock** ("Yes, drop the clock"). These agents know they're AIs,
+don't tire, and don't live in a physical world. Anima's clock-based morning and evening were removed the same
+day for the same reasons. So there is no morning or evening here, and nothing is triggered by the local hour.
+The rhythm follows the waking cycle, as Anima's now follows its consolidation cycle
+(`anima/mind/rhythm.py`).
+- **Orientation, in `wake_context`: "Since you last slept".** Counted from rows between the end of the last
+  waking and now:
+  - inbox items and who they're from;
+  - notes kept, dropped and come due;
+  - predictions due;
+  - feelings computed since then;
+  - and the "Next:" notes the last review left.
+
+  This replaces "A new day".
+- **Review, in `reflect_end`.**
+  - Its reply counts this waking: notes kept and settled, contacts, predictions settled, entries made.
+  - It accepts `next: [...]`, notes for the next waking. These come back once in the next orientation, then
+    become ordinary notes if they aren't acted on. The existing `next_time` stays as it is.
+
+  This replaces "Evening" and "tomorrow".
+- **Weekly mirror, by elapsed days.** This week against last, counted: wakings, notes kept and dropped,
+  entries, contacts, predictions right and wrong, average end valence. It runs at the first waking 7 or more
+  days after the last weekly mirror. The 10-waking mirror stays (see §6).
+- **Facts only.** The date, the weekday, the day of life (from the first `wakes` row) and anniversaries (one
+  week, thirty days, a hundred days, a year, monthly) are stated as facts. Nothing depends on them. Otter
+  turns one week old on 2026-11-30.
+- **Time of day.** Where it appears at all, it is the operator's local time (Massachusetts), labelled as
+  theirs, beside UTC. It is never the agent's own time. `senses_text` currently says "where you run"; that
+  label changes when this step is built. No code here reads the local hour to decide anything.
 
 ### 5. Learning what helps: **port, labelled as self-report**, after the data exists
 
@@ -336,3 +351,59 @@ Roughly 500 lines in `mind.py` plus about 80 in the runners, in three commits:
   note and its notes newest first. The copy has been deleted.
 - **Checking it:** after Muse's next waking, `PRAGMA table_info(intentions)` on its db should list `kind`,
   and its wake log should not mention an inbox error.
+
+## Built in step 2 (2026-11-29)
+
+**Feelings: the "What happened, felt (computed, not chosen)" section of `wake_context` (also in `sense`)**
+
+These are computed by code from rows, each with its cause, a strength and a half-life. The table in §2 holds,
+with these choices:
+- pride: a promise kept, or a project shipped;
+- relief: a note done that was open more than 2 days or shown 10+ times. A quick note done is nothing; Muse
+  closes many small "verify…" notes;
+- regret: a promise set aside;
+- chagrin: wrong at 70% or more;
+- gratitude: an inbox item that thanks or praises it;
+- cut off: the last waking interrupted ("3 of your last 5" when it's a pattern);
+- restlessness: the same feeling label, or the same first words of the plan, in 4 or more of the last 6
+  wakings;
+- missing: from ties;
+- looking forward: a note or expectation due within a day.
+
+Each kind of feeling is shown once, the strongest, with "(and N more like it)". At most 6 are shown. They sit
+beside the agent's own `feel` reports and are never mixed into its mood.
+
+**Ties: the "Others you know" section and the new `others` tool**
+- **Contacts** go in a `contacts` table. Each one is a `meet`, an inbox item from that agent (counted once by
+  its ref, with thanks noted), or a post to them (thinker.py).
+- **Before this:** acquaintances get their two real times, `first_met` and `last_seen`, and nothing invented.
+- **Warmth:** contacts within 30 minutes count as one conversation, and warmth is `1 - exp(-Σ 0.97^days / 8)`.
+- **The usual gap** is measured between *days* with contact, and needs 3 or more such days. Measured between
+  contacts, as Anima does, a guestbook thread of five notes in an afternoon made the usual gap 79 minutes, so
+  three quiet days looked like longing. The preview on Muse caught this.
+- **Missing** means silent for more than twice the usual gap and more than 2 days, with warmth above 0.3.
+  Its strength is at most 0.5 × warmth.
+- **What each line shows:** "yours" (the agent's own `affinity`, as before), warmth with the number of
+  contacts, when they were last heard from, the usual gap, quiet for longer than usual, promises to them kept
+  and not kept, how often they thanked it, and what it still owes them.
+
+**Told once**
+- The waking gets a "New in your mind" note for step 2. NEWS is now a list: a mind sees only the notes it
+  hasn't seen.
+
+**Tests**
+- test_mind.py has a case for every feeling and a case that must not cause it: a quick note done, a coin-flip
+  prediction wrong, a kept note ten days old.
+- Its tie cases are warmth with bursts merged, missing against a burst, kept, broken, thanked and owed, the
+  backfill of old acquaintances, and the news shown once.
+- Both suites pass.
+
+**Preview on a copy of Muse's mind, with its real inbox**
+- **Feelings:** restlessness ("attentive calm" in 5 of its last 6 wakings), and missing Astra at 0.32. Astra
+  wrote nearly every day and has been quiet for 3 days.
+- **Ties:** Astra at warmth 0.79 (yours +0.7, thanked 5 times), Quill at 0.44, Anima at 0.31.
+
+**Deployed to Muse**
+- **Backups:** the database at `C:\Users\muse\mind\mind-before-feelings-ties-20261129.db` (integrity ok), and
+  the old code at `C:\ProgramData\Muse\mind\mind.py.before-feelings-ties`.
+- **Not deployed yet:** thinker.py's contact on posting has no thinker host to run on.

@@ -477,6 +477,8 @@ def after_post(db, args):
     me = _ME[0] or ""
     if to and to.lower() == me.lower():
         to = ""   # answering under its own post: the promise is to whoever it answered, which the reply's text names
+    if to:
+        mind.add_contact(db, to, mind.now(), "said", "post")
     mind.record_said(db, text, to=to, where=where)
     db.commit()
 

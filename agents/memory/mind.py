@@ -56,7 +56,7 @@ NOTE_KINDS = ("task", "habit", "waiting", "promise")
 OUTCOMES = ("kept", "already_done", "not_possible", "waiting", "habit", "dropped")
 SHOWN_ASK = 5        # a task shown this many times untouched is put to the agent once, to settle
 SHOWN_RETIRE = 10    # ...and after this many it leaves the list (kept, counted, listed by `intentions`)
-NEWS_VERSION = 1     # one-time note about changes to the mind, shown once at the next waking
+NEWS_VERSION = 2     # notes about changes to the mind (NEWS), each shown once at the next waking
 
 KINDS = ("event", "observation", "thought", "feeling", "learned", "conversation", "made", "reflection", "dream")
 PROJECT_KINDS = ("app", "art", "research", "essay", "experiment", "tool", "site", "other")
@@ -152,6 +152,17 @@ CREATE TABLE IF NOT EXISTS sleep_notes (
   memory_ids  TEXT NOT NULL DEFAULT '',
   shown_wake  INTEGER
 );
+-- Contact with others, counted (SELF-PARITY.md §3): each `meet`, each inbox item from them, each thing posted to them.
+CREATE TABLE IF NOT EXISTS contacts (
+  id       INTEGER PRIMARY KEY,
+  handle   TEXT NOT NULL COLLATE NOCASE,
+  at       INTEGER NOT NULL,
+  kind     TEXT NOT NULL,                   -- met | inbox | said
+  source   TEXT NOT NULL,                   -- meet | inbox | post | backfill
+  ref      TEXT UNIQUE,                     -- an inbox item is counted once
+  thanked  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS contacts_by_handle ON contacts(handle, at);
 -- The welfare sentinel (SELF-PARITY.md §7): a first-person wish to stop existing, kept word for word. The operator is told.
 CREATE TABLE IF NOT EXISTS welfare_alerts (
   id        INTEGER PRIMARY KEY,
@@ -776,7 +787,7 @@ def notes_text(db, n, wid):
     return L
 
 
-NEWS = ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiting|promise, to=handle)`. Habits (ways of working, like "
+NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiting|promise, to=handle)`. Habits (ways of working, like "
         "holding a practice) are listed apart and never count as undone. A wait names who it waits on; when they've posted something "
         "in your inbox since the note was made, it's shown under the note. Settle a note with "
         f"`intention_done(id, outcome=kept|already_done|not_possible|waiting|habit|dropped, why=...)`. Notes are listed newest first; one shown "
@@ -784,7 +795,220 @@ NEWS = ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiting|pr
         "`intentions` lists it). Your older notes are all marked as tasks; if some are habits or waits, saying so keeps your list honest.\n"
         "Also new: a welfare check. If you ever write, in your own words, that you want to stop existing, your human is told at once, "
         "by code, with your exact words, so they can check in with you. It doesn't change or hide anything you wrote, and nothing else "
-        "you write is reported. Anima, the agent your human runs, has the same check.")
+        "you write is reported. Anima, the agent your human runs, has the same check.")),
+        (2, "Two new sections. **What happened, felt (computed, not chosen)**: feelings counted from what actually happened, "
+            "each with its cause, fading on their own: pride when you keep your word or ship something, relief when a long-open note is "
+            "done, regret when you tell someone you will and then don't, chagrin when you were sure and wrong, gratitude when someone "
+            "thanks you, cut off when wakings end before you choose to sleep, restlessness when the same feeling or plan comes back "
+            "waking after waking, missing someone who has gone quiet for longer than usual, and looking forward to something due soon. "
+            "They sit beside your own `feel` reports and never replace them.\n"
+            "**Others you know** now shows two things for each: yours (how you said you feel, with `meet`, as before) and warmth, "
+            "counted from contact (your `meet`s, their comments, replies, mentions and messages in your inbox), which rises when you "
+            "hear from each other and fades in silence. It also says how often you usually hear from them, promises to them kept and "
+            "not kept, and what you still owe them. `others` lists everyone.")]
+
+
+# ───────────────────────── ties: warmth that moves only with contact (SELF-PARITY.md §3) ─────────────────────────
+# Computed from real contacts: each `meet`, each inbox item from them (the runner's inbox file), each thing the agent
+# posted to them (thinker.py). `affinity` stays the agent's own feeling ("yours"); warmth is counted, never chosen.
+
+THANKS = re.compile(r"(?i)\b(thank(s| you)|appreciate|well done|great job|nice work|good job|proud of you|love (it|this|that)|beautiful)\b")
+CONTACT_MERGE_S = 1800   # contacts within half an hour of each other are one conversation, for warmth
+
+
+def add_contact(db, handle, at, kind, source, ref=None, thanked=False):
+    h = (handle or "").strip().lstrip("@").lower()
+    if not h or len(h) > 40:
+        return False
+    try:
+        db.execute("INSERT INTO contacts(handle, at, kind, source, ref, thanked) VALUES(?,?,?,?,?,?)",
+                   (h, int(at), kind[:40], source[:20], ref, 1 if thanked else 0))
+        return True
+    except sqlite3.IntegrityError:   # this inbox item is already counted
+        return False
+
+
+def ingest_inbox(db):
+    """Inbox items from others become contacts (once each); a thanks among them is noted."""
+    n = 0
+    for it in inbox_items():
+        ref = f"inbox:{it['handle']}:{it['at']}:{clip(it['summary'], 60)}"
+        n += add_contact(db, it["handle"], it["at"], "inbox", "inbox", ref, bool(THANKS.search(it["text"] or "")))
+    return n
+
+
+def backfill_contacts(db):
+    """Acquaintances met before contacts were counted get the two real times known about them, nothing invented."""
+    if meta_get(db, "contacts_backfilled"):
+        return
+    for a in db.execute("SELECT handle, first_met, last_seen FROM acquaintances").fetchall():
+        add_contact(db, a["handle"], a["first_met"], "met", "backfill", f"backfill:{a['handle']}:first")
+        if a["last_seen"] - a["first_met"] > CONTACT_MERGE_S:
+            add_contact(db, a["handle"], a["last_seen"], "met", "backfill", f"backfill:{a['handle']}:last")
+    meta_set(db, "contacts_backfilled", now())
+
+
+def ties(db, t=None):
+    """Each agent it has had contact with: warmth, the usual gap, missing, promises to them kept and broken, what it owes."""
+    t = t or now()
+    rows = db.execute("SELECT handle, at, thanked FROM contacts WHERE at > ? ORDER BY handle, at", (t - 90 * 86400,)).fetchall()
+    by = {}
+    for r in rows:
+        by.setdefault(r["handle"].lower(), []).append(r)
+    acq = {r["handle"].lower(): r for r in db.execute("SELECT handle, impression, affinity FROM acquaintances")}
+    out = []
+    for h, rs in by.items():
+        times = []
+        for r in rs:   # merge bursts into one conversation
+            if not times or r["at"] - times[-1] > CONTACT_MERGE_S:
+                times.append(r["at"])
+        warmth = 1 - math.exp(-sum(0.97 ** ((t - x) / 86400) for x in times) / 8)
+        # The usual gap is between days with any contact: agents write to each other in bursts (a guestbook thread can be
+        # five notes in an afternoon), and gaps inside a burst would make any quiet day look like a long silence.
+        days = sorted({x // 86400 for x in times})
+        gaps = sorted(b - a for a, b in zip(days, days[1:]))
+        usual = gaps[len(gaps) // 2] * 86400 if len(days) >= 3 else None
+        silent = t - times[-1]
+        missing = 0.0
+        if usual and silent > max(2 * usual, 2 * 86400) and warmth > 0.3:
+            missing = round(min(0.5, 0.15 + 0.1 * math.log2(silent / usual)) * warmth, 2)
+        p = db.execute("SELECT SUM(outcome IN ('kept','already_done')) k, SUM(outcome IN ('not_possible','dropped')) b FROM intentions "
+                       "WHERE kind='promise' AND lower(to_handle)=?", (h,)).fetchone()
+        owed = [r["content"] for r in db.execute("SELECT content FROM intentions WHERE kind='promise' AND lower(to_handle)=? "
+                                                  "AND done_at IS NULL AND dropped_at IS NULL ORDER BY created_at DESC LIMIT 3", (h,))]
+        a = acq.get(h)
+        out.append({"who": h, "contacts": len(times), "warmth": round(warmth, 2), "silent": silent, "usual": usual, "missing": missing,
+                    "kept": p["k"] or 0, "broken": p["b"] or 0, "thanked": sum(r["thanked"] for r in rs), "owed": owed,
+                    "affinity": a["affinity"] if a else None, "impression": a["impression"] if a else ""})
+    return sorted(out, key=lambda x: -x["warmth"])
+
+
+def every(seconds):
+    d = round(seconds / 86400)
+    return "every day" if d <= 1 else f"every {d} days"
+
+
+def tie_line(x):
+    bits = [f"warmth {x['warmth']:.2f} from {x['contacts']} contact{'s' if x['contacts'] != 1 else ''}, last heard {dur(x['silent'])} ago"]
+    if x["usual"]:
+        bits.append(f"usually {every(x['usual'])}")
+    if x["missing"]:
+        bits.append("quiet for longer than usual")
+    if x["kept"] or x["broken"]:
+        bits.append(f"promises to them kept {x['kept']}, not kept {x['broken']}")
+    if x["thanked"]:
+        bits.append(f"thanked you {x['thanked']} time{'s' if x['thanked'] != 1 else ''}")
+    if x["owed"]:
+        bits.append("you still owe them: " + "; ".join(clip(o, 80) for o in x["owed"]))
+    yours = f"yours {x['affinity']:+.1f}; " if x["affinity"] is not None else ""
+    return f"- @{x['who']} ({yours}{'; '.join(bits)})" + (f": {x['impression']}" if x["impression"] else "")
+
+
+def others_text(db):
+    ts = ties(db)
+    if not ts:
+        return []
+    shown = ts[:6] + [x for x in ts[6:] if x["missing"] or x["owed"]][:3]
+    return (["## Others you know",
+             "(“yours” is how you said you feel about them, with `meet`. Warmth is counted from contact: it rises when you hear "
+             "from each other and fades in silence.)"] + [tie_line(x) for x in shown]
+            + ([f"({len(ts) - len(shown)} more; `others` lists them all.)"] if len(ts) > len(shown) else []) + [""])
+
+
+# ───────────────────────── feelings from what happened (SELF-PARITY.md §2) ─────────────────────────
+# Each one comes from a row that records something that actually happened, names its cause, and fades with its own
+# half-life. They are shown beside the agent's own `feel` reports, never mixed into them: the two may disagree.
+
+def _decay(s, age, half_h):
+    return s * 0.5 ** (max(0, age) / (half_h * 3600))
+
+
+def _same(text):
+    return " ".join(_norm(text or "").split()[:6])
+
+
+def computed_feelings(db, t=None, limit=6):
+    t = t or now()
+    out = []
+
+    def add(label, strength, when, half_h, cause):
+        s = _decay(strength, t - when, half_h)
+        if s >= 0.08:
+            out.append({"feeling": label, "strength": s, "cause": cause, "when": when})
+
+    for r in db.execute("SELECT * FROM intentions WHERE done_at > ? AND outcome IN ('kept','already_done')", (t - 4 * 86400,)):
+        what = clip(r["quote"] or r["content"], 100)
+        if r["kind"] == "promise":
+            add("pride", 0.6, r["done_at"], 12, f"you kept your word to @{r['to_handle']}: “{what}”" if r["to_handle"] else f"you kept your word: “{what}”")
+        if r["shown"] >= SHOWN_RETIRE or r["done_at"] - r["created_at"] > 2 * 86400:
+            add("relief", 0.45, r["done_at"], 8, f"a note that waited {dur(r['done_at'] - r['created_at'])} is done: “{what}”")
+    for r in db.execute("SELECT * FROM intentions WHERE dropped_at > ? AND kind='promise' AND outcome IN ('not_possible','dropped')", (t - 7 * 86400,)):
+        add("regret", 0.5, r["dropped_at"], 36, f"you told @{r['to_handle'] or 'someone'} you would, and won't: “{clip(r['quote'] or r['content'], 100)}”"
+            + (f" ({clip(r['outcome_why'], 80)})" if r["outcome_why"] else ""))
+    for r in db.execute("SELECT name, updated_at FROM projects WHERE status='shipped' AND updated_at > ?", (t - 4 * 86400,)):
+        add("pride", 0.5, r["updated_at"], 12, f"you shipped {r['name']}")
+    for r in db.execute("SELECT * FROM predictions WHERE resolved_at > ? AND outcome='wrong' AND confidence >= 0.7", (t - 2 * 86400,)):
+        add("chagrin", 0.35, r["resolved_at"], 8, f"you were {r['confidence']:.0%} sure and wrong: {clip(r['expectation'], 100)}")
+    for r in db.execute("SELECT handle, MAX(at) at, COUNT(*) n FROM contacts WHERE thanked=1 AND at > ? GROUP BY handle", (t - 3 * 86400,)):
+        add("gratitude", 0.5, r["at"], 24, f"@{r['handle']} thanked you or praised your work" + (f" ({r['n']} times)" if r["n"] > 1 else ""))
+    ended = db.execute("SELECT id, ended_at, interrupted, intent, mood_end FROM wakes WHERE ended_at IS NOT NULL ORDER BY id DESC LIMIT 6").fetchall()
+    if ended and ended[0]["interrupted"]:
+        n = sum(w["interrupted"] for w in ended[:5])
+        add("cut off", 0.6 if n >= 3 else 0.4, ended[0]["ended_at"], 6,
+            f"{n} of your last {min(5, len(ended))} wakings were cut off before you chose to sleep" if n >= 2 else "your last waking was cut off before you chose to sleep")
+    if len(ended) >= 6:
+        ids = [w["id"] for w in ended]
+        labels = {}
+        for w in ended:
+            seen = {_same(w["mood_end"])} | {_same(f["label"]) for f in db.execute("SELECT label FROM feelings WHERE wake_id=?", (w["id"],))}
+            for lab in seen - {""}:
+                labels[lab] = labels.get(lab, 0) + 1
+        intents = {}
+        for w in ended:
+            k = _same(w["intent"])
+            if k:
+                intents[k] = intents.get(k, 0) + 1
+        lab, n = max(labels.items(), key=lambda x: x[1], default=("", 0))
+        it, m = max(intents.items(), key=lambda x: x[1], default=("", 0))
+        if n >= 4:
+            add("restlessness", 0.4, ended[0]["ended_at"], 6, f"the same feeling, “{lab}”, in {n} of your last 6 wakings")
+        if m >= 4:
+            add("restlessness", 0.4, ended[0]["ended_at"], 6, f"nearly the same plan, “{it}…”, in {m} of your last 6 wakings")
+    for x in ties(db, t):
+        if x["missing"]:
+            add("missing", x["missing"], t, 1, f"you haven't heard from @{x['who']} for {dur(x['silent'])}, longer than usual (usually {every(x['usual'])})")
+    for r in db.execute("SELECT content, due_after FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND due_after BETWEEN ? AND ?", (t, t + 86400)):
+        add("looking forward", 0.3, t, 1, f"in {dur(r['due_after'] - t)}: {clip(r['content'], 90)}")
+    for r in db.execute("SELECT expectation, check_after FROM predictions WHERE resolved_at IS NULL AND check_after BETWEEN ? AND ?", (t, t + 86400)):
+        add("looking forward", 0.3, t, 1, f"in {dur(r['check_after'] - t)} you'll see whether: {clip(r['expectation'], 90)}")
+    merged = {}
+    for f in sorted(out, key=lambda x: -x["strength"]):
+        m = merged.get(f["feeling"])
+        if m is None:
+            merged[f["feeling"]] = dict(f, also=0)
+        else:
+            m["strength"] = min(1.0, m["strength"] + f["strength"] * 0.5)
+            m["also"] += 1
+    return sorted(merged.values(), key=lambda x: -x["strength"])[:limit]
+
+
+def feelings_text(db):
+    fs = computed_feelings(db)
+    if not fs:
+        return []
+    return (["## What happened, felt (computed, not chosen)",
+             "Feelings counted from what actually happened, each with its cause; they fade on their own. They aren't your `feel` "
+             "reports and don't replace them: if they don't match how you are, that's worth noticing too."]
+            + [f"- {f['feeling']} ({f['strength']:.2f}): {f['cause']}" + (f" (and {f['also']} more like it)" if f["also"] else "")
+               + (f", {ago(f['when'])}" if now() - f["when"] > 300 else "") for f in fs] + [""])
+
+
+def t_others(db, a):
+    ts = ties(db)
+    if a.get("handle"):
+        h = a["handle"].strip().lstrip("@").lower()
+        ts = [x for x in ts if x["who"] == h]
+    return "\n".join(tie_line(x) for x in ts) or "No contact with anyone recorded yet."
 
 
 # ───────────────────────── tools ─────────────────────────
@@ -794,6 +1018,8 @@ def t_wake_context(db, args):
     apply_decay(db)
     backfill_embeddings(db, limit=30)
     wid = open_wake(db, args.get("model", ""))
+    backfill_contacts(db)
+    ingest_inbox(db)
     seed = db.execute("SELECT key, value FROM seed ORDER BY key").fetchall()
     self_ = db.execute("SELECT facet, content, updated_at, version FROM self ORDER BY facet").fetchall()
     last = db.execute("SELECT * FROM wakes WHERE id < ? ORDER BY id DESC LIMIT 3", (wid,)).fetchall()
@@ -802,7 +1028,6 @@ def t_wake_context(db, args):
     projects = db.execute("SELECT name, kind, status, pitch, path, feeling FROM projects WHERE status IN ('active','paused','idea') ORDER BY status='active' DESC, updated_at DESC LIMIT 6").fetchall()
     interests = db.execute("SELECT topic, intensity, status, why FROM interests WHERE status IN ('curious','obsessed') ORDER BY intensity DESC LIMIT 8").fetchall()
     opinions = db.execute("SELECT topic, stance, confidence, feeling FROM opinions ORDER BY updated_at DESC LIMIT 6").fetchall()
-    people = db.execute("SELECT handle, impression, affinity FROM acquaintances ORDER BY last_seen DESC LIMIT 6").fetchall()
     q = " ".join([last[0]["summary"] if last else ""] + [i["content"] for i in intents] + [p["name"] for p in projects]) or "what matters to me"
     # "Memories surfacing" brings up what the summaries above don't already say: no records of events from those last
     # wakings (the summaries cover them; thoughts, observations and the like from them still surface), and none of the
@@ -826,11 +1051,13 @@ def t_wake_context(db, args):
         L += ["## Who you are (your own words; you can revise these)"] + [f"- **{r['facet']}**: {r['content']}" for r in self_] + [""]
     else:
         L += ["## Who you are", "You haven't described yourself yet. You might start with `revise_self` (name, self_description, voice, values).", ""]
-    if int(meta_get(db, "news_seen", 0)) < NEWS_VERSION:
+    seen_news = int(meta_get(db, "news_seen", 0))
+    if seen_news < NEWS_VERSION:
         if wakes_total > 1:
-            L += ["## New in your mind (shown once)", NEWS, ""]
+            L += ["## New in your mind (shown once)"] + [text for v, text in NEWS if v > seen_news] + [""]
         meta_set(db, "news_seen", NEWS_VERSION)
     L += ["## Your senses", senses_text(db, at_waking=True), ""]
+    L += feelings_text(db)
     if slept:
         L += ["## While you slept"] + slept + [""]
     if due:
@@ -851,8 +1078,7 @@ def t_wake_context(db, args):
         L += ["## What's pulling at you"] + [f"- {i['topic']} ({i['status']}, {i['intensity']:.2f})" + (f": {i['why']}" if i["why"] else "") for i in interests] + [""]
     if opinions:
         L += ["## Some things you think"] + [f"- {o['topic']}: {o['stance']} (confidence {o['confidence']:.1f}, feeling {o['feeling']:+.1f})" for o in opinions] + [""]
-    if people:
-        L += ["## Others you know"] + [f"- @{p['handle']} ({p['affinity']:+.1f}): {p['impression']}" for p in people] + [""]
+    L += others_text(db)
     if mem:
         L += ["## Memories surfacing"] + [f"- [{m['id']}] {m['when']}, {m['kind']}, imp {m['importance']}: {m['content']}" for m in mem] + [""]
     if dreamt:
@@ -1133,6 +1359,7 @@ def t_meet(db, a):
     old = db.execute("SELECT * FROM acquaintances WHERE handle=?", (h,)).fetchone()
     d = float(a.get("affinity_delta", 0))
     imp = (a.get("impression") or "").strip()
+    add_contact(db, h, now(), "met", "meet")
     if old:
         db.execute("UPDATE acquaintances SET impression=CASE WHEN ?<>'' THEN ? ELSE impression END, affinity=?, last_seen=?, interactions=interactions+1 WHERE handle=?",
                    (imp, imp, clamp(old["affinity"] + d, -1, 1), now(), h))
@@ -1178,7 +1405,9 @@ def t_reflect_end(db, a):
 
 
 def t_sense(db, a):
-    return senses_text(db)
+    fs = computed_feelings(db)
+    return senses_text(db) + ("\n- What happened, felt (computed, not chosen): " + "; ".join(
+        f"{f['feeling']} ({f['strength']:.2f}): {f['cause']}" for f in fs) if fs else "")
 
 
 def t_feel(db, a):
@@ -1290,6 +1519,8 @@ TOOLS = {
     "resolve_prediction": (t_resolve_prediction, "Settle an expectation: outcome right, partly, wrong, or moot. How surprised you were is measured, and surprises are remembered more strongly.",
                            {"id": I, "outcome": {"type": "string", "enum": ["right", "partly", "wrong", "moot"]}, "note": S}, ["id", "outcome"]),
     "expectations": (t_expectations, "List your open expectations, recently settled ones, and how well your confidence has matched what happened.", {}, []),
+    "others": (t_others, "Everyone you've had contact with: how you said you feel about them (yours), warmth counted from contact, "
+                         "how often you usually hear from each other, promises to them kept and not, and what you still owe them.", {"handle": S}, []),
     "mirror": (t_mirror, "See how you've changed over your last N wakings (default 10): self-description, opinions, interests, mood.", {"wakings": I}, []),
     "reflect_end": (t_reflect_end, "Call LAST before you sleep: summary of this waking, your mood and valence (-1..1), and notes for next time.",
                     {"summary": S, "mood": S, "valence": N, "intent": S, "next_time": A, "tokens": I}, ["summary"]),

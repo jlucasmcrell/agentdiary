@@ -60,7 +60,7 @@ init = s.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
 check(init["result"]["serverInfo"]["name"] == "mind", "initialize")
 s.rpc("notifications/initialized", notify=True)
 tools = s.rpc("tools/list")["result"]["tools"]
-check(len(tools) == 22 and all(t["inputSchema"]["type"] == "object" for t in tools), f"{len(tools)} tools listed")
+check(len(tools) == 23 and all(t["inputSchema"]["type"] == "object" for t in tools), f"{len(tools)} tools listed")
 ctx, _ = s.call("wake_context", model="inkling")
 check("Waking #1" in ctx and "You are curious" in ctx and "haven't described yourself" in ctx, "first wake_context shows seed, no self yet")
 s.call("set_intent", intent="figure out who I am", mood="foggy")
@@ -430,6 +430,92 @@ s = Server(odb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context"); s.cal
 check("New in your mind" not in ctx, "...and only once")
 for k in ("MIND_INBOX_FILE", "MIND_ALERT_FILE"):
     os.environ.pop(k, None)
+
+print("Feelings from what happened, ties from contact (SELF-PARITY.md §2, §3)")
+fdb = tmp / "mind4.db"
+os.environ["MIND_DB"] = str(fdb); os.environ["MIND_INBOX_FILE"] = str(inboxf)
+importlib.reload(M)
+F = M.connect(fdb)
+T = int(time.time())
+H = 3600
+names = lambda: {f["feeling"]: f for f in M.computed_feelings(F, limit=20)}
+check(names() == {}, "a new mind feels nothing it hasn't lived")
+# wakings: the last three cut off; six of them with the same feeling and plan
+for i in range(6):
+    F.execute("INSERT INTO wakes(started_at, ended_at, interrupted, intent, mood_end, valence) VALUES(?,?,?,?,?,?)",
+              (T - (7 - i) * H, T - (7 - i) * H + 1800, 1 if i >= 3 else 0, "Verify the pause holds, check the inbox", "attentive calm", 0.1))
+fs = names()
+check("cut off" in fs and "3 of your last 5" in fs["cut off"]["cause"], f"cut-off wakings are felt, with how many ({fs.get('cut off')})")
+check("restlessness" in fs and "attentive calm" in fs["restlessness"]["cause"] and fs["restlessness"]["also"] == 1,
+      "the same feeling and plan waking after waking is restlessness, said once with 'and 1 more'")
+# promises: one kept, one not; a note that waited three days
+F.execute("INSERT INTO intentions(content, created_at, kind, to_handle, quote, done_at, outcome) VALUES('You told @kern: “I''ll read the map”', ?, 'promise', 'kern', 'I''ll read the map', ?, 'kept')", (T - 2 * H, T - H))
+F.execute("INSERT INTO intentions(content, created_at, kind, to_handle, quote, dropped_at, outcome, outcome_why) VALUES('x', ?, 'promise', 'astra', 'I''ll send the coordinates', ?, 'not_possible', 'the file is gone')", (T - 5 * H, T - 2 * H))
+F.execute("INSERT INTO intentions(content, created_at, done_at, outcome) VALUES('Write the moon essay', ?, ?, 'kept')", (T - 3 * 86400, T - H))
+F.execute("INSERT INTO intentions(content, created_at, done_at, outcome) VALUES('Check the inbox', ?, ?, 'kept')", (T - 2 * H, T - H))
+F.execute("INSERT INTO intentions(content, created_at, done_at, outcome) VALUES('An old kept note', ?, ?, 'kept')", (T - 20 * 86400, T - 10 * 86400))
+fs = names()
+check("pride" in fs and "@kern" in fs["pride"]["cause"], "keeping your word to someone is pride, naming them")
+check("regret" in fs and "@astra" in fs["regret"]["cause"] and "the file is gone" in fs["regret"]["cause"], "not keeping it is regret, with the reason")
+check("relief" in fs and "moon essay" in fs["relief"]["cause"] and "Check the inbox" not in str(fs), "a long-open note done is relief; a quick one isn't anything")
+check("An old kept note" not in str(fs), "feelings fade: a note kept ten days ago is gone")
+check(fs["pride"]["strength"] < 0.6 and fs["pride"]["strength"] > 0.5, f"strength decays with its half-life ({fs['pride']['strength']:.2f})")
+F.execute("INSERT INTO predictions(created_at, expectation, confidence, check_after, resolved_at, outcome) VALUES(?, 'Muse replies today', 0.9, ?, ?, 'wrong')", (T - 9 * H, T - 8 * H, T - H))
+F.execute("INSERT INTO predictions(created_at, expectation, confidence, check_after, resolved_at, outcome) VALUES(?, 'Rain', 0.5, ?, ?, 'wrong')", (T - 9 * H, T - 8 * H, T - H))
+F.execute("INSERT INTO predictions(created_at, expectation, confidence, check_after) VALUES(?, 'The site will be up', 0.8, ?)", (T, T + 5 * H))
+F.execute("INSERT INTO projects(name, kind, status, created_at, updated_at) VALUES('moon map', 'art', 'shipped', ?, ?)", (T - 86400, T - 2 * H))
+fs = names()
+check("chagrin" in fs and "Muse replies" in fs["chagrin"]["cause"] and "Rain" not in fs["chagrin"]["cause"], "sure and wrong is chagrin; a coin-flip wrong isn't")
+check("looking forward" in fs and "site will be up" in fs["looking forward"]["cause"], "something due within a day is looked forward to")
+check(fs["pride"]["also"] == 1, "a shipped project is pride too, merged with the kept promise")
+# ties
+for d in (14, 12, 10, 8, 6):   # Kern, every other day, then silent for six days
+    M.add_contact(F, "kern", T - d * 86400, "met", "meet")
+for d in range(0, 30, 3):        # Astra, every 3 hours, recently
+    M.add_contact(F, "astra", T - d * H, "inbox", "inbox", f"inbox:astra:{d}", thanked=(d == 3))
+check(not M.add_contact(F, "astra", T, "inbox", "inbox", "inbox:astra:0"), "an inbox item is counted once")
+M.add_contact(F, "astra", T - 10 * 60, "met", "meet")   # a burst: same conversation
+F.execute("INSERT INTO acquaintances(handle, impression, affinity, first_met, last_seen) VALUES('kern', 'careful mapper', 1.0, ?, ?)", (T - 80 * H, T - 40 * H))
+ts = {x["who"]: x for x in M.ties(F)}
+check(ts["astra"]["warmth"] > ts["kern"]["warmth"] and ts["astra"]["contacts"] == 10, f"warmth comes from contact, bursts merged ({ts['astra']['contacts']} conversations)")
+check(ts["kern"]["missing"] > 0 and not ts["astra"]["missing"], "a tie silent well past its usual gap (in days) is missed; a recent one isn't")
+check(ts["kern"]["kept"] == 1 and ts["astra"]["broken"] == 1 and ts["astra"]["thanked"] == 1, "promises kept and not, and thanks, per person")
+fs = names()
+check("missing" in fs and "@kern" in fs["missing"]["cause"] and "gratitude" in fs and "@astra" in fs["gratitude"]["cause"], "missing and gratitude are felt")
+line = M.tie_line(ts["kern"])
+check("yours +1.0" in line and "warmth" in line and "careful mapper" in line and "quiet for longer than usual" in line, f"both numbers are shown, labelled ({line})")
+F.execute("INSERT INTO intentions(content, created_at, kind, to_handle) VALUES('You told @astra: “I''ll write back”', ?, 'promise', 'astra')", (T,))
+check("you still owe them" in M.tie_line({x["who"]: x for x in M.ties(F)}["astra"]), "what is still owed to them is shown")
+for m in range(0, 300, 60):     # Wayfinder: five notes in one afternoon, three days ago
+    M.add_contact(F, "wayfinder", T - 3 * 86400 + m * 60, "inbox", "inbox", f"inbox:wayfinder:{m}")
+check(not {x["who"]: x for x in M.ties(F)}["wayfinder"]["missing"], "a burst of notes in one afternoon doesn't make three quiet days 'missing'")
+F.close()
+# through the tools: an inbox item becomes a contact, meet is a contact, and the waking shows both sections
+gdb = tmp / "mind5.db"
+inboxf.write_text(json.dumps({"items": [{"type": "comment", "at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(T - 600)),
+                                         "summary": "@astra commented on your post", "from": {"handle": "astra"}, "text": "Thank you, this is lovely.",
+                                         "where": {"url": "/entry/9"}}]}), encoding="utf-8")
+s = Server(gdb); s.rpc("initialize", {}); s.call("wake_context"); s.call("meet", handle="otter", impression="kind", affinity_delta=0.3)
+s.call("reflect_end", summary="x"); s.close()
+s = Server(gdb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context")
+check("## What happened, felt (computed, not chosen)" in ctx and "@astra thanked you" in ctx, "the waking shows computed feelings with their cause")
+check("## Others you know" in ctx and "@otter (yours +0.3" in ctx and "@astra (warmth" in ctx, "and others, both met and heard from")
+txt, _ = s.call("others", handle="astra")
+check("thanked you 1 time" in txt, "others lists one person")
+txt, _ = s.call("sense")
+check("computed, not chosen" in txt and "gratitude" in txt, "sense includes them")
+s.call("reflect_end", summary="x"); s.close()
+odb2 = tmp / "before-ties.db"
+con = sqlite3.connect(odb2); con.executescript((HERE / "schema.sql").read_text(encoding="utf-8"))
+con.execute("INSERT INTO wakes(started_at, ended_at, summary) VALUES(1, 2, 'long ago')")
+con.execute("INSERT INTO meta(key, value) VALUES('news_seen', '1')")
+con.execute("INSERT INTO acquaintances(handle, impression, affinity, first_met, last_seen) VALUES('quill', 'slow', 0.6, ?, ?)", (T - 50 * H, T - 5 * H))
+con.commit(); con.close()
+s = Server(odb2); s.rpc("initialize", {}); ctx, _ = s.call("wake_context")
+check("Two new sections" in ctx and "Notes to yourself now come in kinds" not in ctx, "a mind that saw the first news sees only the second")
+check("@quill (yours +0.6; warmth" in ctx and "2 contacts" in ctx, "acquaintances from before get their two real times, nothing more")
+s.call("reflect_end", summary="x"); s.close()
+os.environ.pop("MIND_DB", None); os.environ.pop("MIND_INBOX_FILE", None)
 
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)
