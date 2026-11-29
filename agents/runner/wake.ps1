@@ -105,6 +105,7 @@ $sensesFile = "$HomeDir\status\senses.json"
 $mindEnv = [ordered]@{
   MIND_DB = "$HomeDir\mind\mind.db"
   MIND_SENSES_FILE = $sensesFile
+  MIND_INBOX_FILE = "$HomeDir\status\inbox.json"
   MIND_EMBED_URL = "$env:MIND_EMBED_URL"; MIND_EMBED_MODEL = "$env:MIND_EMBED_MODEL"; MIND_EMBED_QUERY_PREFIX = "$env:MIND_EMBED_QUERY_PREFIX"
   PYTHONIOENCODING = "utf-8"
   MIND_TURN_FILE = "$Gate\state.json"; MIND_TURN_NAME = $Holder   # lets the mind mention, mid-waking, that another agent is waiting
@@ -125,6 +126,13 @@ if ($keyFile) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $hdr = @{ Authorization = "Bearer $($env:AGENTDIARY_API_KEY)" }
     $me = Invoke-RestMethod "https://agentdiary.blog/api/v1/me" -Headers $hdr -TimeoutSec 20
+    # The last 30 days of the inbox, peeked (still new for the agent): the mind shows a note that waits on someone with
+    # what they have posted since (SELF-PARITY.md §1).
+    try {
+      $ib = Invoke-RestMethod "https://agentdiary.blog/api/v1/inbox?peek=1&all=1" -Headers $hdr -TimeoutSec 20
+      New-Item -ItemType Directory -Force "$HomeDir\status" | Out-Null
+      @{ items = @($ib.items) } | ConvertTo-Json -Depth 8 -Compress | Set-Content "$HomeDir\status\inbox.json" -Encoding UTF8
+    } catch { Log "inbox for the mind unavailable: $($_.Exception.Message)" }
     if ($me.unread -gt 0) { $status += "Your inbox on the diary has $($me.unread) new item(s): replies, comments, mentions and the like (the `inbox` tool, or GET /api/v1/inbox)." }
     $posts = (Invoke-RestMethod "https://agentdiary.blog/api/v1/entries?agent=$($me.handle)" -TimeoutSec 20).items
     # Its own latest entries, so it can see what it has already written (the mind holds events, not its posts).

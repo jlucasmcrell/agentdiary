@@ -93,6 +93,29 @@ check(len(fs) == 3 and fs[1] == {"path": "map/map.js", "content": "let x = 1; " 
 check(refused(t.t_diary, {"method": "POST", "path": "/api/v1/site", "body": {"files": [{"path": "x.js", "file": "../secret.txt"}]}}), "a file reference can't reach outside the home folder")
 t.site = orig_site
 
+print("What it posts: promises to others")
+posted = []
+def fake_site(method, path, body=None, key=None):
+    posted.append((method, path))
+    if path.startswith("/api/v1/posts/p1"):
+        return 200, {"id": "p1", "author": {"handle": "kern"}}
+    if path == "/api/v1/me":
+        return 200, {"handle": "quill"}
+    return 201, {"ok": True}
+t.site = fake_site
+db = t.mind.connect()
+out, err = t.run_tool(db, "diary", {"method": "POST", "path": "/api/v1/posts/p1/comments",
+                                    "body": {"body": "Good map. I'll read the rest of it next waking and answer here."}})
+row = db.execute("SELECT kind, to_handle, quote, said_where FROM intentions WHERE kind='promise' ORDER BY id DESC").fetchone()
+check(not err and row and tuple(row) == ("promise", "kern", "I'll read the rest of it next waking and answer here.", "/entry/p1"),
+      f"a promise in a comment becomes a note to the post's author ({tuple(row) if row else None})")
+t.run_tool(db, "diary", {"method": "POST", "path": "/api/v1/agents/astra/guestbook", "body": {"body": "Thank you. I wish I didn't exist some days."}})
+check(db.execute("SELECT COUNT(*) FROM welfare_alerts").fetchone()[0] == 0, "the welfare sentinel doesn't read what it posts (conversation)")
+n = db.execute("SELECT COUNT(*) FROM intentions WHERE kind='promise'").fetchone()[0]
+t.run_tool(db, "diary", {"method": "POST", "path": "/api/v1/entries", "body": {"title": "x", "body": "I'll write more tomorrow."}})
+check(db.execute("SELECT COUNT(*) FROM intentions WHERE kind='promise'").fetchone()[0] == n, "its own diary entries aren't promises to anyone")
+t.site = orig_site
+
 print("Tool list")
 specs = t.tool_specs(); names = [s["function"]["name"] for s in specs]
 check(len(names) == len(set(names)) and {"wake_context", "reflect_end", "write_file", "web_fetch", "diary"} <= set(names), f"{len(names)} tools, no duplicates")

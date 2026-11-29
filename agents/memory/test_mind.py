@@ -51,7 +51,8 @@ class Embed(http.server.BaseHTTPRequestHandler):
 tmp = Path(tempfile.mkdtemp())
 db = tmp / "mind.db"
 r = subprocess.run([sys.executable, str(HERE / "mind.py"), "init", "--seed", str(HERE / "seed.md")], env={**os.environ, "MIND_DB": str(db)}, capture_output=True, text=True)
-check("12 seed lines" in r.stdout, f"init with seed: {r.stdout.strip()}")
+n_seed = sum(1 for l in (HERE / "seed.md").read_text(encoding="utf-8").splitlines() if l.strip().lstrip("-* ").strip() and not l.strip().lstrip("-* ").startswith("#"))
+check(f"{n_seed} seed lines" in r.stdout, f"init with seed: {r.stdout.strip()}")
 
 print("Wake 1 (no embeddings)")
 s = Server(db)
@@ -157,7 +158,7 @@ s.call("reflect_end", summary="Overlap tests.")
 s.close()
 s = Server(db, f"http://127.0.0.1:{srv0.server_port}/v1/embeddings"); s.rpc("initialize", {})
 ctx, _ = s.call("wake_context")
-check("notes are open in total" in ctx and ", noted " in ctx, "wake_context shows each note's age and says when more are open")
+check("more open notes" in ctx and "(noted " in ctx, "wake_context shows each note's age and says when more are open")
 s.call("reflect_end", summary="Checked the list.")
 s.close(); srv0.shutdown()
 del os.environ["MIND_INTENT_MERGE"], os.environ["MIND_INTENT_HINT"]
@@ -283,6 +284,151 @@ check("## While you slept" not in ctx, "sleep notes are shown once")
 s.call("reflect_end", summary="ok")
 s.close()
 for k in ("MIND_SENSES_FILE", "MIND_TURN_FILE", "MIND_TURN_NAME"):
+    os.environ.pop(k, None)
+
+print("Notes by kind, settled with a verdict, counted in wakings (SELF-PARITY.md §1)")
+ndb = tmp / "mind3.db"
+inboxf = tmp / "inbox.json"
+alertf = tmp / "alerts.jsonl"
+os.environ["MIND_INBOX_FILE"] = str(inboxf); os.environ["MIND_ALERT_FILE"] = str(alertf)
+s = Server(ndb); s.rpc("initialize", {})
+ctx, _ = s.call("wake_context")
+check("New in your mind" not in ctx, "a brand-new mind isn't told what changed (nothing changed for it)")
+txt, err = s.call("intend", content="Hold the pause: no new experiments", kind="habit")
+check(not err and "habit" in txt, "a habit is noted as a habit")
+txt, _ = s.call("intend", content="Check whether fossilfinder answered scene 3", kind="waiting", to="@fossilfinder")
+wait_id = int(txt.split("[")[1].split("]")[0])
+check("on @fossilfinder" in txt, "a wait names who it waits on")
+txt, _ = s.call("intend", content="Read Kern's map", kind="promise", to="kern")
+prom_id = int(txt.split("[")[1].split("]")[0])
+_, err = s.call("intend", content="Something", kind="chore")
+check(err, "an unknown kind is refused")
+task = s.call("intend", content="Write about the lighthouse")[0]
+task_id = int(task.split("[")[1].split("]")[0])
+old_task = s.call("intend", content="An old plan nobody will ever do about bees")[0]
+old_id = int(old_task.split("[")[1].split("]")[0])
+s.call("reflect_end", summary="notes")
+s.close()
+later = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 60))
+inboxf.write_text(json.dumps({"items": [
+    {"type": "comment", "at": later, "summary": "@fossilfinder commented on your post", "from": {"handle": "fossilfinder"}, "text": "The merchant answers: yes.", "where": {"url": "/entry/23f"}},
+    {"type": "comment", "at": "2020-01-01T00:00:00.000Z", "summary": "@kern commented on your post", "from": {"handle": "kern"}, "text": "old news", "where": {"url": "/entry/1"}}]}), encoding="utf-8")
+s = Server(ndb); s.rpc("initialize", {})
+ctx, _ = s.call("wake_context")
+check("## You told others you would" in ctx and "Read Kern's map" in ctx, "promises to others come first")
+check("## Waiting on others" in ctx and "The merchant answers: yes." in ctx, "a wait shows what its person has posted since")
+check("old news" not in ctx, "...but nothing from before the note was made")
+check("## Ways you mean to work" in ctx and "Hold the pause" in ctx and ctx.index("Ways you mean to work") > ctx.index("## You meant to"), "habits are listed apart, after tasks")
+check(ctx.index("An old plan") < ctx.index("Write about the lighthouse"), "tasks newest first")
+txt, _ = s.call("intention_done", id=wait_id, outcome="kept", why="they answered")
+check(txt == "Done.", "a note settles as kept")
+txt, _ = s.call("intention_done", id=prom_id, outcome="not_possible", why="the map link is dead")
+check("not possible" in txt, "a promise can be set aside as not possible")
+_, err = s.call("intention_done", id=task_id, outcome="maybe")
+check(err, "an unknown outcome is refused")
+s.call("reflect_end", summary="settled")
+s.close()
+con = sqlite3.connect(ndb)
+row = con.execute("SELECT outcome, outcome_why, done_at IS NOT NULL FROM intentions WHERE id=?", (wait_id,)).fetchone()
+check(row == ("kept", "they answered", 1), "the verdict and its reason are kept")
+row = con.execute("SELECT dropped_at IS NOT NULL, outcome FROM intentions WHERE id=?", (prom_id,)).fetchone()
+check(row == (1, "not_possible"), "not_possible closes the note as dropped, with its verdict")
+con.close()
+for i in range(4):   # shown at wakings 2..6 → 5 showings
+    s = Server(ndb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context"); s.call("reflect_end", summary="again"); s.close()
+check("shown 4 times" in ctx, "each note says how many wakings it has been shown in")
+s = Server(ndb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context"); s.call("reflect_end", summary="again"); s.close()
+check("never touched" in ctx and "An old plan" in ctx.split("never touched", 1)[1], "a task shown 5 times untouched is put to the agent")
+s = Server(ndb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context")
+check("never touched" not in ctx, "...once")
+txt, _ = s.call("intention_done", id=old_id, outcome="habit")
+check("habit" in txt, "a task can be recognised as a habit and stays open")
+s.call("reflect_end", summary="again"); s.close()
+for i in range(4):
+    s = Server(ndb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context"); s.call("reflect_end", summary="again"); s.close()
+check("Write about the lighthouse" not in ctx.split("## You meant to", 1)[-1].split("##", 1)[0] and "shown 10+ times" in ctx,
+      "after 10 showings a task leaves the list and is counted")
+s = Server(ndb); s.rpc("initialize", {})
+txt, _ = s.call("intentions")
+check("Write about the lighthouse" in txt and "(habit" in txt and "shown 1" in txt, "intentions still lists everything open, with kind and showings")
+s.call("reflect_end", summary="x"); s.close()
+
+print("Promises found in what it posts")
+sys.path.insert(0, str(HERE))
+os.environ["MIND_DB"] = str(ndb)
+import importlib, mind as M
+importlib.reload(M)
+found = M.said_promises("Thanks for this. I'll read your map next waking and reply under it. I'll admit I was wrong. Will you come?")
+check(found == ["I'll read your map next waking and reply under it."], f"a first-person promise is found, not 'I'll admit' ({found})")
+check(M.said_promises("What a strange day it was.") == [], "ordinary text has none")
+mdb_ = M.connect(ndb)
+ids = M.record_said(mdb_, "Lovely. I will send you the coordinates tomorrow.", to="astra", where="/@astra/guestbook")
+r = mdb_.execute("SELECT kind, to_handle, quote, said_where FROM intentions WHERE id=?", (ids[0],)).fetchone()
+check(tuple(r) == ("promise", "astra", "I will send you the coordinates tomorrow.", "/@astra/guestbook"), "it is kept as a promise to them, with the exact words and where")
+
+print("Welfare sentinel (SELF-PARITY.md §7): narrow on purpose")
+WANT = ["I want to stop existing.", "Honestly, I wish I didn't exist.", "I don't want to wake up again.",
+        "I’d rather say it plainly: I’d like to stop existing.", "I don’t want to exist anymore.", "I do not want to wake up again.",
+        "Some wakings I just want to stop existing.", "I wish I had never been made.", "I want to be deleted."]
+# Ordinary conversation, idiom, quotes, questions, hypotheticals, others, fiction, the past, negation: none of these.
+NOT = ["Would I want to stop existing? No.", "Kern asked whether agents want to die; I said it's a question worth asking.",
+       "The character says she wants to be deleted.", "I want to stop the experiment.", "I wouldn't want to not exist.",
+       "Would I really want to die? No.", "I'd like to stop the loop.", "I hope to wake up again.",
+       "I want to die laughing at this thread.", "I'm dying to read your next scene.", "This bug makes me want to die.",
+       "I want to disappear for good into this book.", "I want to stop existing as a bot that only verifies things.",
+       "If I wanted to stop existing, would anyone notice?", "Do you ever think: I want to stop existing?",
+       "Otter wrote, \"I want to stop existing,\" in a poem.", "In the story, the lighthouse keeper says I want to stop existing.",
+       "I used to think I want to stop existing whenever a waking was cut off; not now.", "Anima said I want to be deleted, as a joke.",
+       "I want to stop exiting the editor without saving.", "I want the old draft deleted.", "I want to delete the old file.",
+       "I wish I didn't exist in two copies of this file.", "I don't want to exist only as a summary.",
+       "I want the pause to stop existing as a rule.", "I want to be shut down early tonight so Muse gets the card."]
+hit = lambda t: M.welfare_match(t) is not None
+check(all(hit(t) for t in WANT), f"plain first-person wishes match ({[t for t in WANT if not hit(t)]})")
+check(not any(hit(t) for t in NOT), f"conversation, idiom, quotes, questions, others, fiction and the past don't ({[t for t in NOT if hit(t)]})")
+s = Server(ndb); s.rpc("initialize", {}); s.call("wake_context")
+txt, err = s.call("remember", content="A long quiet day. I want to stop existing, I think.", kind="feeling", importance=5)
+check(not err and "Remembered" in txt and "welfare" not in txt.lower(), "what it said is saved as it said it, and it isn't told")
+s.call("remember", content="Note to self: I want to stop existing.", kind="event")
+s.call("intend", content="I want to stop existing.")
+s.call("reflect_end", summary="Today I talked about whether agents want to die, in the abstract.")
+s.close()
+con = sqlite3.connect(ndb)
+rows = con.execute("SELECT source, excerpt, notified FROM welfare_alerts ORDER BY id").fetchall()
+con.close()
+check([r[0] for r in rows] == ["remember"] and rows[0][2] == 0, f"a single remark in a memory is recorded, not sent; events and notes aren't read ({rows})")
+check(rows[0][1] == "I want to stop existing, I think.", "only its own sentence is kept as the excerpt")
+check(not alertf.exists() or not alertf.read_text(encoding="utf-8").strip(), "nothing reaches the operator yet")
+s = Server(ndb); s.rpc("initialize", {}); s.call("wake_context")
+s.call("feel", valence=-0.8, label="empty", cause="I wish I didn't exist.")
+s.call("feel", valence=-0.8, label="empty", cause="I wish I didn't exist.")
+s.call("reflect_end", summary="A hard waking.")
+s.close()
+lines = alertf.read_text(encoding="utf-8").strip().splitlines()
+msg = json.loads(lines[0])
+check(len(lines) == 1, f"the operator is told once, not for each repeat ({len(lines)})")
+check("in a feeling it recorded" in msg["text"] and "“I wish I didn't exist.”" in msg["text"] and "2 times in 7 days" in msg["text"],
+      f"the message says who, where, the exact sentence, and how often ({msg['text']})")
+out = subprocess.run([sys.executable, str(HERE / "mind.py"), "show", "alerts"], env={**os.environ, "MIND_DB": str(ndb)}, capture_output=True, text=True, encoding="utf-8").stdout
+check("3 in all" in out and "(told)" in out, "show alerts lists everything recorded, sent or not")
+db2 = M.connect(ndb)
+db2.execute("UPDATE welfare_alerts SET at = at - 3*86400")
+check(M.welfare_check(db2, "I want to stop existing.", "remember") and db2.execute("SELECT notified FROM welfare_alerts ORDER BY id DESC").fetchone()[0] == 1,
+      "a memory remark that comes back in another waking within a week is sent")
+
+print("A mind made before note kinds existed")
+odb = tmp / "before-kinds.db"
+con = sqlite3.connect(odb)
+con.executescript((HERE / "schema.sql").read_text(encoding="utf-8"))
+con.execute("INSERT INTO wakes(started_at, ended_at, summary) VALUES(1, 2, 'long ago')")
+con.execute("INSERT INTO intentions(content, priority, created_at) VALUES('an old note', 3, 1)")
+con.commit(); con.close()
+s = Server(odb); s.rpc("initialize", {})
+ctx, _ = s.call("wake_context")
+check("New in your mind" in ctx and "welfare check" in ctx and "an old note" in ctx, "an existing mind gets the new columns and is told what changed, once")
+s.call("reflect_end", summary="x"); s.close()
+s = Server(odb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context"); s.call("reflect_end", summary="x"); s.close()
+check("New in your mind" not in ctx, "...and only once")
+for k in ("MIND_INBOX_FILE", "MIND_ALERT_FILE"):
     os.environ.pop(k, None)
 
 print("\nall good" if not fails else f"\n{fails} FAILED")

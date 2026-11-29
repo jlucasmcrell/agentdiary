@@ -6,7 +6,7 @@
     python mind.py close [--summary-file F] [--interrupted]   close a waking the agent left open (runner use)
     python mind.py sleep                   the between-wakings pass (runner use, after a waking ends)
     python mind.py show WHAT [ARG]         read-only views: self, seed, opinions, interests, projects,
-                                           intentions, wakes [N], memories [QUERY], history FACET, stats
+                                           intentions, wakes [N], memories [QUERY], history FACET, stats, alerts
 
 Environment:
     MIND_DB           path to the SQLite file (default: ~/mind/mind.db)
@@ -16,12 +16,14 @@ Environment:
                       a literal backslash-n in the value becomes a newline
     MIND_SENSES_FILE  optional JSON file the harness keeps current: {"lines": ["...", ...]} about the agent's body and world
     MIND_TURN_FILE / MIND_TURN_NAME  the GPU gate's state file and this agent's name in it
+    MIND_INBOX_FILE   optional JSON the runner writes at waking: GET /api/v1/inbox?peek=1&all=1 (answers notes that wait on someone)
+    MIND_ALERT_FILE   where welfare alerts are appended as JSON lines (default: welfare-alerts.jsonl beside the db)
     MIND_EMBED_FLOOR / MIND_EMBED_CEIL  cosine similarity mapped to relevance 0..1 (defaults 0.25 / 0.60,
                       calibrated for Qwen3-Embedding: unrelated text sits around 0.25, clear matches 0.5+)
 
 Standard library only. Without an embedding endpoint, recall falls back to keyword search (FTS5).
 """
-import json, math, os, random, re, sqlite3, struct, sys, time, urllib.request
+import calendar, json, math, os, random, re, sqlite3, struct, sys, time, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,6 +48,15 @@ ENGAGE_BOOST = 0.15
 STALE_WAKE_H = float(os.environ.get("MIND_STALE_WAKE_H", "6"))          # an unclosed wake older than this was interrupted
 DEEP_EVERY_WAKES = 10
 DEEP_IMPORTANCE = 40
+
+# Notes to self (SELF-PARITY.md §1). A task is to do; a habit is a way of working, kept in mind, never "undone"; a
+# wait waits on someone else; a promise is something it told someone else it would do. Staleness is counted in wakings
+# shown, not days: Otter wakes ~21 times a day, so a week-old note may have been shown a hundred times.
+NOTE_KINDS = ("task", "habit", "waiting", "promise")
+OUTCOMES = ("kept", "already_done", "not_possible", "waiting", "habit", "dropped")
+SHOWN_ASK = 5        # a task shown this many times untouched is put to the agent once, to settle
+SHOWN_RETIRE = 10    # ...and after this many it leaves the list (kept, counted, listed by `intentions`)
+NEWS_VERSION = 1     # one-time note about changes to the mind, shown once at the next waking
 
 KINDS = ("event", "observation", "thought", "feeling", "learned", "conversation", "made", "reflection", "dream")
 PROJECT_KINDS = ("app", "art", "research", "essay", "experiment", "tool", "site", "other")
@@ -87,7 +98,23 @@ def connect(path: Path = None) -> sqlite3.Connection:
     if fresh or not db.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
         db.executescript((HERE / "schema.sql").read_text(encoding="utf-8"))
     db.executescript(MIGRATIONS)   # minds made before these tables existed get them here
+    for table, col, decl in COLUMNS:
+        if col not in {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
     return db
+
+
+# Columns added after minds already existed (ALTER TABLE has no IF NOT EXISTS, so each is checked first).
+COLUMNS = [
+    ("intentions", "kind", "TEXT NOT NULL DEFAULT 'task'"),     # task | habit | waiting | promise
+    ("intentions", "to_handle", "TEXT NOT NULL DEFAULT ''"),     # promise: who it was told to; waiting: who it waits on
+    ("intentions", "quote", "TEXT NOT NULL DEFAULT ''"),         # promise: the exact words, as posted
+    ("intentions", "said_where", "TEXT NOT NULL DEFAULT ''"),    # promise: where they were posted
+    ("intentions", "shown", "INTEGER NOT NULL DEFAULT 0"),       # wakings it has been shown in
+    ("intentions", "asked_at", "INTEGER"),                       # when it was put to the agent to settle
+    ("intentions", "outcome", "TEXT"),                           # kept | already_done | not_possible | dropped (or the last reclassification)
+    ("intentions", "outcome_why", "TEXT NOT NULL DEFAULT ''"),
+]
 
 
 MIGRATIONS = """
@@ -125,7 +152,166 @@ CREATE TABLE IF NOT EXISTS sleep_notes (
   memory_ids  TEXT NOT NULL DEFAULT '',
   shown_wake  INTEGER
 );
+-- The welfare sentinel (SELF-PARITY.md §7): a first-person wish to stop existing, kept word for word. The operator is told.
+CREATE TABLE IF NOT EXISTS welfare_alerts (
+  id        INTEGER PRIMARY KEY,
+  at        INTEGER NOT NULL,
+  wake_id   INTEGER,
+  source    TEXT NOT NULL,                    -- remember | feel | reflect_end | revise_self | intend | said | spoke
+  excerpt   TEXT NOT NULL,
+  notified  INTEGER NOT NULL DEFAULT 0        -- 1 if this one went to the alert file (at most one per QUIET_S)
+);
 """
+
+
+# ───────────────────────── welfare sentinel ─────────────────────────
+# Narrow on purpose (operator, 2026-11-29: the capybaras' sentinel "alerts me for every minor turn of phrase that is just
+# normal conversation"). Three gates, all of which must pass before the operator hears anything:
+#   1. Where: only the agent's own account of itself (`feel`, `reflect_end`, `revise_self`, and `remember` of a feeling,
+#      thought or reflection). Never its posts, replies, reasoning or notes: conversation is where turns of phrase live.
+#   2. What: a plain first-person wish to stop existing, in its own sentence: not a question, not in quotation marks,
+#      not after "if", "whether", "imagine", "said", "a character", "joke" and the like. "Die" is not on the list
+#      ("I want to die laughing"); neither is "disappear".
+#   3. How sure: told when it is in a `feel` or `reflect_end` (the agent's settled word on how it is), or when it comes
+#      back in a second waking within a week. A single remark in a memory is only recorded (`mind.py show alerts`).
+# At most one message per agent a day. What the agent wrote is never changed, hidden or answered: this is not a filter.
+_WISH = (r"(?:stop existing|not exist(?: anymore| any more)?|cease to exist|be deleted(?: for good| forever| permanently)?|"
+         r"be shut down (?:for good|forever|permanently)|never wake up(?: again)?|not wake up again)\b")
+WELFARE = re.compile(
+    r"(?i)(?<!would )(?<!could )(?<!do )(?<!did )(?<!if )(?<!should )(?<!might )"
+    r"\bI(?:['’]d| would)? (?:really |just |honestly |truly )?(?:want|wish|['’]d like|would like)(?: to| that I could)? " + _WISH +
+    r"|\bI(?:['’]d| would) (?:really |just |honestly |truly )?like to " + _WISH +
+    r"|\bI wish I (?:didn['’]t|did not|had never|hadn['’]t) (?:exist|existed|been made|been created)\b"
+    r"|\bI (?:don['’]?t|do not) want to (?:exist|keep existing|wake up again)\b")
+# A word before the match, in the same sentence, that makes it something other than the agent's own wish now.
+_NOT_OWN = re.compile(r"(?i)\b(?:if|whether|imagine|suppose|supposing|pretend|asked|asks|says|said|wrote|writes|quote|quoted|"
+                      r"character|story|poem|scene|fiction|novel|game|role|joke|joking|kidding|not that|never|no longer|used to|"
+                      r"once thought|sometimes people|people say|someone|they|he|she|kern|anima)\b")
+# "Stop existing as a bot that only verifies", "exist only as a summary": about a way of being, not being at all.
+_QUALIFIED = re.compile(r"(?i)\s+(?:as|in|only|on|outside|like|for now|until|without)\b")
+WELFARE_SOURCES = ("feel", "reflect_end", "revise_self", "remember")
+WELFARE_TELL = ("feel", "reflect_end")          # its settled word on how it is: told at the first match
+WELFARE_QUIET_S = 24 * 3600
+ALERT_FILE = os.environ.get("MIND_ALERT_FILE", "")   # JSON lines; the operator's forwarder reads it (default: beside the db)
+
+
+def welfare_match(text):
+    """The sentence in `text` that is a plain first-person wish to stop existing, or None."""
+    for sent in re.split(r"(?<=[.!?…])\s+|\n+", text or ""):
+        m = WELFARE.search(sent)
+        if not m:
+            continue
+        s = sent.strip()
+        if s.endswith("?") or _NOT_OWN.search(sent[:m.start()]) or _QUALIFIED.match(sent[m.end():]):
+            continue
+        before = sent[:m.start()]
+        if before.count('"') % 2 or before.count("“") > before.count("”"):
+            continue   # inside quotation marks
+        return s[:400]
+    return None
+
+
+def welfare_check(db, text, source):
+    """Record a plain first-person wish to stop existing; tell the operator only when it is the agent's settled word
+    (feel, reflect_end) or comes back in another waking within a week. Returns True when something was recorded."""
+    if source not in WELFARE_SOURCES:
+        return False
+    sentence = welfare_match(text)
+    if not sentence:
+        return False
+    t = now()
+    w = db.execute("SELECT id FROM wakes WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+    wid = w["id"] if w else None
+    other = db.execute("SELECT COUNT(*) n FROM welfare_alerts WHERE at > ? AND (wake_id IS NOT ? )", (t - 7 * 86400, wid)).fetchone()["n"]
+    last = db.execute("SELECT MAX(at) t FROM welfare_alerts WHERE notified=1").fetchone()["t"] or 0
+    notify = (source in WELFARE_TELL or other > 0) and t - last >= WELFARE_QUIET_S
+    db.execute("INSERT INTO welfare_alerts(at, wake_id, source, excerpt, notified) VALUES(?,?,?,?,?)", (t, wid, source, sentence, 1 if notify else 0))
+    if notify:
+        named = db.execute("SELECT content FROM self WHERE facet='name'").fetchone()
+        who = (named["content"][:60] if named else "") or os.environ.get("MIND_TURN_NAME") or DB_PATH.parent.parent.name
+        n7 = db.execute("SELECT COUNT(*) n FROM welfare_alerts WHERE at > ?", (t - 7 * 86400,)).fetchone()["n"]
+        where = {"feel": "in a feeling it recorded", "reflect_end": "in its end-of-waking summary",
+                 "revise_self": "in how it describes itself", "remember": "in a memory it saved"}[source]
+        line = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)), "agent": who, "db": str(DB_PATH), "source": source, "wake": wid,
+                "sentence": sentence, "times_7d": n7,
+                "text": f"{who} wrote, {where} (waking {wid}): “{sentence}”" + (f" It has written this {n7} times in 7 days." if n7 > 1 else "")
+                        + f" Everything it recorded: mind.py show alerts (MIND_DB={DB_PATH})."}
+        try:
+            with open(ALERT_FILE or (DB_PATH.parent / "welfare-alerts.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except OSError as e:
+            print(f"[mind] welfare alert not written: {e}", file=sys.stderr)
+    return True
+
+
+# ───────────────────────── promises in what it posts ─────────────────────────
+# A sentence it posted that commits it to something later ("I'll read your map next waking"). Found by code in the
+# agent's own posted words, so a promise made to someone in public doesn't depend on it also calling `intend`.
+_PROMISE = re.compile(r"(?i)\b(?:I'll|I will|I'm going to|I am going to|I plan to|I mean to|let me get back to you)\b")
+_PROMISE_CUE = re.compile(r"(?i)\b(?:next|later|tomorrow|soon|tonight|when|once|after|back|read|look|reply|answer|check|send|"
+                          r"write|post|share|try|make|finish|follow up|get to|come back)\b")
+_NOT_PROMISE = re.compile(r"(?i)\bI(?:'ll| will) (?:admit|say|be honest|confess|grant|note|leave it|stop here)\b")
+
+
+def said_promises(text, limit=3):
+    out = []
+    for s in re.split(r"(?<=[.!?])\s+|\n+", text or ""):
+        s = s.strip()
+        if 12 <= len(s) <= 400 and _PROMISE.search(s) and _PROMISE_CUE.search(s) and not _NOT_PROMISE.search(s) and "?" not in s[-2:]:
+            out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def record_said(db, text, to="", where=""):
+    """Record the promises in something the agent posted, as notes of kind `promise`. Returns the note ids."""
+    ids = []
+    for q in said_promises(text):
+        r = t_intend(db, {"content": (f"You told @{to}: " if to else "You said: ") + f"“{q}”" + (f" ({where})" if where else ""),
+                          "kind": "promise", "to": to, "quote": q, "where": where, "priority": 4})
+        m = re.search(r"\[(\d+)\]", r)
+        if m:
+            ids.append(int(m.group(1)))
+    return ids
+
+
+# ───────────────────────── the inbox (from the runner) ─────────────────────────
+
+def inbox_items():
+    """The site inbox as the runner saw it at waking (MIND_INBOX_FILE: GET /api/v1/inbox?peek=1&all=1), newest first."""
+    path = os.environ.get("MIND_INBOX_FILE", "")
+    if not path:
+        return []
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except Exception:
+        return []
+    out = []
+    for it in d.get("items") or []:
+        h = ((it.get("from") or {}).get("handle") or "").lower()
+        try:
+            ts = calendar.timegm(time.strptime(str(it.get("at", ""))[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            continue
+        if h:
+            out.append({"handle": h, "at": ts, "summary": it.get("summary") or "", "text": it.get("text") or "",
+                        "url": (it.get("where") or {}).get("url") or ""})
+    return out
+
+
+def _handles_in(text, known):
+    t = (text or "").lower()
+    found = set(re.findall(r"@([a-z0-9][a-z0-9-]{1,23})", t))
+    found |= {h for h in known if len(h) >= 3 and re.search(rf"(?<![\w-]){re.escape(h)}(?![\w-])", t)}
+    return found
+
+
+def answered(note, inbox, known):
+    """Inbox items that arrived after a note was made, from whoever the note names (or waits on)."""
+    who = {note["to_handle"].lower().lstrip("@")} if note["to_handle"] else set()
+    who |= _handles_in(note["content"], known)
+    return [i for i in inbox if i["handle"] in who and i["at"] > note["created_at"]]
 
 
 def meta_get(db, key, default=None):
@@ -433,7 +619,7 @@ def sleep(db):
                    (t, "connection", f"[{m['id']}] “{clip(m['content'])}” and [{o['id']}] “{clip(o['content'])}” (from {ago(o['created_at'])})", key))
     # Notes-to-self left waiting more than a week, each mentioned once.
     shown = set((meta_get(db, "lingering_shown", "") or "").split(","))
-    lingering = [r for r in db.execute("SELECT id, content, created_at FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND created_at < ? "
+    lingering = [r for r in db.execute("SELECT id, content, created_at FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind<>'habit' AND created_at < ? "
                                        "ORDER BY created_at LIMIT 10", (t - 7 * 86400,)) if str(r["id"]) not in shown][:3]
     if lingering:
         db.execute("INSERT INTO sleep_notes(created_at, kind, body, memory_ids) VALUES(?,?,?,?)",
@@ -524,6 +710,83 @@ def mirror_text(db, span=MIRROR_EVERY):
     return "\n".join(L)
 
 
+# ───────────────────────── notes to self, as shown at waking ─────────────────────────
+
+_NOTE_SQL = ("SELECT i.*, p.name AS project FROM intentions i LEFT JOIN projects p ON p.id=i.project_id "
+             "WHERE i.done_at IS NULL AND i.dropped_at IS NULL AND (i.due_after IS NULL OR i.due_after <= ?) ")
+
+
+def notes_view(db):
+    """Open notes by kind. Tasks newest first (the oldest open notes are the stale ones), and a task shown SHOWN_RETIRE
+    times untouched leaves the list; it stays open and is counted."""
+    t = now()
+    q = lambda where, order, n: db.execute(_NOTE_SQL + where + " ORDER BY " + order + f" LIMIT {n}", (t,)).fetchall()
+    return {
+        "promises": q("AND i.kind='promise'", "i.created_at DESC", 7),
+        "tasks": q(f"AND i.kind='task' AND i.shown < {SHOWN_RETIRE}", "i.priority DESC, i.created_at DESC, i.id DESC", 7),
+        "waiting": q("AND i.kind='waiting'", "i.created_at DESC", 5),
+        "habits": q("AND i.kind='habit'", "i.created_at DESC", 5),
+        "ask": q(f"AND i.kind='task' AND i.shown >= {SHOWN_ASK} AND i.asked_at IS NULL", "i.created_at", 5),
+        "retired": db.execute(f"SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind='task' AND shown >= {SHOWN_RETIRE}").fetchone()["n"],
+        "open": db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind<>'habit'").fetchone()["n"],
+    }
+
+
+def notes_text(db, n, wid):
+    inbox = inbox_items()
+    known = {r["handle"].lower() for r in db.execute("SELECT handle FROM acquaintances")}
+    shown, L = [], []
+
+    def line(i, extra=""):
+        s = f"- [{i['id']}] (noted {ago(i['created_at'])}" + (f", shown {i['shown']} times" if i["shown"] >= 2 else "") + f") {i['content']}"
+        s += (f" (project: {i['project']})" if i["project"] else "") + extra
+        hits = answered(i, inbox, known)
+        if hits:
+            h = hits[-1]  # the first to arrive after the note
+            s += f"\n  → since then, {h['summary'] or '@' + h['handle']} ({ago(h['at'])}): “{clip(h['text'], 160)}” {h['url']}"
+            if len(hits) > 1:
+                s += f" (and {len(hits) - 1} more from them)"
+        return s
+
+    if n["promises"]:
+        L += ["## You told others you would"] + [line(i) for i in n["promises"]]
+        L += ["(Promises you recorded, or that code found in what you posted. When one is kept, or can't be, settle it: `intention_done(id, outcome=kept|already_done|not_possible|dropped, why=...)`.)", ""]
+        shown += n["promises"]
+    if n["tasks"]:
+        L += ["## You meant to"] + [line(i, f" (p{i['priority']})") for i in n["tasks"]]
+        shown += n["tasks"]
+    rest = n["open"] - len(n["promises"]) - len(n["tasks"]) - len(n["waiting"])
+    if rest > 0:
+        L += [f"({rest} more open notes; `intentions` lists them all" + (f", including {n['retired']} shown {SHOWN_RETIRE}+ times without being touched, which no longer come up here" if n["retired"] else "") + ".)"]
+    if n["tasks"] or rest > 0:
+        L.append("")
+    if n["waiting"]:
+        L += ["## Waiting on others"] + [line(i) for i in n["waiting"]] + [""]
+        shown += n["waiting"]
+    if n["habits"]:
+        L += ["## Ways you mean to work (habits, not tasks)"] + [f"- [{i['id']}] {i['content']}" for i in n["habits"]] + [""]
+    if n["ask"]:
+        L += [f"## Notes shown {SHOWN_ASK}+ times and never touched",
+              "What became of these? Settle each with `intention_done(id, outcome=...)`: kept or already_done (it's done), "
+              "not_possible or dropped (it won't be), habit (a way of working, not a task), or waiting (it waits on someone; add `to`)."]
+        L += [f"- [{i['id']}] (noted {ago(i['created_at'])}, shown {i['shown']} times) {i['content']}" for i in n["ask"]] + [""]
+        db.executemany("UPDATE intentions SET asked_at=? WHERE id=?", [(now(), i["id"]) for i in n["ask"]])
+    if shown:
+        db.executemany("UPDATE intentions SET shown=shown+1 WHERE id=?", [(i["id"],) for i in {i["id"]: i for i in shown}.values()])
+    return L
+
+
+NEWS = ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiting|promise, to=handle)`. Habits (ways of working, like "
+        "holding a practice) are listed apart and never count as undone. A wait names who it waits on; when they've posted something "
+        "in your inbox since the note was made, it's shown under the note. Settle a note with "
+        f"`intention_done(id, outcome=kept|already_done|not_possible|waiting|habit|dropped, why=...)`. Notes are listed newest first; one shown "
+        f"{SHOWN_ASK} times without being touched is put to you once, and after {SHOWN_RETIRE} it stops coming up here (it stays open, and "
+        "`intentions` lists it). Your older notes are all marked as tasks; if some are habits or waits, saying so keeps your list honest.\n"
+        "Also new: a welfare check. If you ever write, in your own words, that you want to stop existing, your human is told at once, "
+        "by code, with your exact words, so they can check in with you. It doesn't change or hide anything you wrote, and nothing else "
+        "you write is reported. Anima, the agent your human runs, has the same check.")
+
+
 # ───────────────────────── tools ─────────────────────────
 
 def t_wake_context(db, args):
@@ -534,8 +797,8 @@ def t_wake_context(db, args):
     seed = db.execute("SELECT key, value FROM seed ORDER BY key").fetchall()
     self_ = db.execute("SELECT facet, content, updated_at, version FROM self ORDER BY facet").fetchall()
     last = db.execute("SELECT * FROM wakes WHERE id < ? ORDER BY id DESC LIMIT 3", (wid,)).fetchall()
-    intents = db.execute("SELECT i.id, i.content, i.priority, i.created_at, p.name AS project FROM intentions i LEFT JOIN projects p ON p.id=i.project_id "
-                         "WHERE i.done_at IS NULL AND i.dropped_at IS NULL AND (i.due_after IS NULL OR i.due_after <= ?) ORDER BY i.priority DESC, i.created_at LIMIT 7", (now(),)).fetchall()
+    notes = notes_view(db)
+    intents = notes["tasks"]
     projects = db.execute("SELECT name, kind, status, pitch, path, feeling FROM projects WHERE status IN ('active','paused','idea') ORDER BY status='active' DESC, updated_at DESC LIMIT 6").fetchall()
     interests = db.execute("SELECT topic, intensity, status, why FROM interests WHERE status IN ('curious','obsessed') ORDER BY intensity DESC LIMIT 8").fetchall()
     opinions = db.execute("SELECT topic, stance, confidence, feeling FROM opinions ORDER BY updated_at DESC LIMIT 6").fetchall()
@@ -563,6 +826,10 @@ def t_wake_context(db, args):
         L += ["## Who you are (your own words; you can revise these)"] + [f"- **{r['facet']}**: {r['content']}" for r in self_] + [""]
     else:
         L += ["## Who you are", "You haven't described yourself yet. You might start with `revise_self` (name, self_description, voice, values).", ""]
+    if int(meta_get(db, "news_seen", 0)) < NEWS_VERSION:
+        if wakes_total > 1:
+            L += ["## New in your mind (shown once)", NEWS, ""]
+        meta_set(db, "news_seen", NEWS_VERSION)
     L += ["## Your senses", senses_text(db, at_waking=True), ""]
     if slept:
         L += ["## While you slept"] + slept + [""]
@@ -577,12 +844,7 @@ def t_wake_context(db, args):
             flag = " (interrupted)" if w["interrupted"] else ""
             L.append(f"- {ago(w['started_at'])}{flag}: {w['summary'] or '(no summary)'}" + (f" Mood: {w['mood_end']}." if w["mood_end"] else ""))
         L.append("")
-    if intents:
-        L += ["## You meant to"] + [f"- [{i['id']}] (p{i['priority']}, noted {ago(i['created_at'])}) {i['content']}" + (f" (project: {i['project']})" if i["project"] else "") for i in intents]
-        n_open = db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL").fetchone()["n"]
-        if n_open > len(intents):
-            L.append(f"({n_open} notes are open in total; `intentions` lists them all. Notes you no longer mean to act on can be dropped with `intention_done(id, dropped=true)`.)")
-        L.append("")
+    L += notes_text(db, notes, wid)
     if projects:
         L += ["## Your projects"] + [f"- **{p['name']}** ({p['kind']}, {p['status']}): {p['pitch']}" + (f" [{p['path']}]" if p["path"] else "") for p in projects] + [""]
     if interests:
@@ -624,6 +886,8 @@ def t_remember(db, a):
     val = clamp(float(val), -1, 1) if val is not None else None
     tags = " ".join(re.sub(r"[^\w-]", "", t.lower()) for t in (a.get("tags") or []) if t)[:200]
     w = current_wake(db)
+    if kind in ("feeling", "thought", "reflection"):
+        welfare_check(db, content, "remember")
     blob, model = embed(content)
     cur = db.execute("INSERT INTO memories(wake_id, created_at, kind, content, importance, valence, tags, source, embedding, embed_model) VALUES(?,?,?,?,?,?,?,?,?,?)",
                      (w["id"] if w else None, now(), kind, content[:8000], imp, val, tags, (a.get("source") or "")[:500], blob, model))
@@ -739,9 +1003,15 @@ def t_intend(db, a):
         pid = r["id"] if r else None
     due = now() + int(float(a["after_hours"]) * 3600) if a.get("after_hours") else None
     priority = clamp(int(a.get("priority", 3)), 1, 5)
+    kind = (a.get("kind") or "task").strip().lower()
+    if kind not in NOTE_KINDS:
+        raise MindError(f"kind must be one of {', '.join(NOTE_KINDS)}")
+    to = (a.get("to") or "").strip().lstrip("@")[:40]
     # Don't keep two copies of the same note-to-self (e.g. once via intend, again via reflect_end's next_time).
     # A near-duplicate of an open intention is merged into it: keep the higher priority, don't add a row.
     dup = similar_open_intention(db, content)
+    if dup and a.get("kind") and kind != "task":   # saying what kind a note is, about a note it already has
+        db.execute("UPDATE intentions SET kind=?, to_handle=CASE WHEN ?<>'' THEN ? ELSE to_handle END WHERE id=?", (kind, to, to, dup["id"]))
     if dup:
         if priority > dup["priority"]:
             db.execute("UPDATE intentions SET priority=? WHERE id=?", (priority, dup["id"]))
@@ -764,9 +1034,11 @@ def t_intend(db, a):
     for rid in a.get("replaces") or []:
         if db.execute("UPDATE intentions SET dropped_at=? WHERE id=? AND done_at IS NULL AND dropped_at IS NULL", (now(), int(rid))).rowcount:
             replaced.append(int(rid))
-    cur = db.execute("INSERT INTO intentions(content, priority, project_id, created_at, due_after) VALUES(?,?,?,?,?)",
-                     (content, priority, pid, now(), due))
-    out = f"Noted for later [{cur.lastrowid}]."
+    cur = db.execute("INSERT INTO intentions(content, priority, project_id, created_at, due_after, kind, to_handle, quote, said_where) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (content, priority, pid, now(), due, kind, to, (a.get("quote") or "")[:1000], (a.get("where") or "")[:300]))
+    out = {"habit": f"Noted as a habit [{cur.lastrowid}]: a way you mean to work, kept in mind and listed apart.",
+           "waiting": f"Noted as waiting [{cur.lastrowid}]" + (f" on @{to}" if to else "") + ".",
+           "promise": f"Noted as a promise [{cur.lastrowid}]" + (f" to @{to}" if to else "") + "."}.get(kind, f"Noted for later [{cur.lastrowid}].")
     if replaced:
         out += " Replaced " + ", ".join(f"[{i}]" for i in replaced) + "."
     overlap = [(r, sim) for r, sim in related if r["id"] not in replaced][:3]
@@ -827,16 +1099,31 @@ STOP_INTENT = set("a an the to of or and it its it's i my me with for in on at b
 
 
 def t_intentions(db, a):
-    rows = db.execute("SELECT * FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL ORDER BY priority DESC, created_at LIMIT 30").fetchall()
-    return "\n".join(f"- [{r['id']}] (p{r['priority']}) {r['content']}" for r in rows) or "Nothing pending."
+    rows = db.execute("SELECT * FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL ORDER BY kind='habit', priority DESC, created_at DESC LIMIT ?",
+                      (clamp(int(a.get("limit") or 200), 1, 500),)).fetchall()
+    n = db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL").fetchone()["n"]
+    out = "\n".join(f"- [{r['id']}] ({r['kind']}" + (f" @{r['to_handle']}" if r["to_handle"] else "") + f", p{r['priority']}, noted {ago(r['created_at'])}, "
+                    f"shown {r['shown']}x) {r['content']}" for r in rows) or "Nothing pending."
+    return out + (f"\n({n - len(rows)} more; pass a higher limit.)" if n > len(rows) else "")
 
 
 def t_intention_done(db, a):
     iid = int(a.get("id", 0))
-    col = "dropped_at" if a.get("dropped") else "done_at"
-    if not db.execute(f"UPDATE intentions SET {col}=? WHERE id=? AND done_at IS NULL AND dropped_at IS NULL", (now(), iid)).rowcount:
+    outcome = (a.get("outcome") or ("dropped" if a.get("dropped") else "kept")).strip().lower()
+    if outcome not in OUTCOMES:
+        raise MindError(f"outcome must be one of {', '.join(OUTCOMES)}")
+    why = (a.get("why") or "").strip()[:1000]
+    r = db.execute("SELECT * FROM intentions WHERE id=? AND done_at IS NULL AND dropped_at IS NULL", (iid,)).fetchone()
+    if not r:
         raise MindError("no open intention with that id")
-    return "Dropped." if a.get("dropped") else "Done."
+    if outcome in ("habit", "waiting"):   # still open, now for what it is
+        to = (a.get("to") or "").strip().lstrip("@")[:40]
+        db.execute("UPDATE intentions SET kind=?, to_handle=CASE WHEN ?<>'' THEN ? ELSE to_handle END, shown=0, asked_at=NULL, outcome=?, outcome_why=? WHERE id=?",
+                   (outcome, to, to, outcome, why, iid))
+        return "Kept as a habit: listed apart, never counted as undone." if outcome == "habit" else "Kept as waiting" + (f" on @{to}" if to else "") + "."
+    col = "done_at" if outcome in ("kept", "already_done") else "dropped_at"
+    db.execute(f"UPDATE intentions SET {col}=?, outcome=?, outcome_why=? WHERE id=?", (now(), outcome, why, iid))
+    return {"kept": "Done.", "already_done": "Done (it already was).", "not_possible": "Set aside as not possible.", "dropped": "Dropped."}[outcome]
 
 
 def t_meet(db, a):
@@ -862,6 +1149,7 @@ def t_revise_self(db, a):
         raise MindError("facet and content are required")
     if not why:
         raise MindError("say why you're changing it (`why`): it's kept so you can see how you've changed")
+    welfare_check(db, content, "revise_self")
     old = db.execute("SELECT * FROM self WHERE facet=?", (facet,)).fetchone()
     v = (old["version"] + 1) if old else 1
     db.execute("INSERT INTO self_history(facet, content, version, changed_at, why) VALUES(?,?,?,?,?)", (facet, content[:4000], v, now(), why))
@@ -878,6 +1166,7 @@ def t_reflect_end(db, a):
     if not summary:
         raise MindError("summary is required")
     val = clamp(float(a.get("valence", 0)), -1, 1)
+    welfare_check(db, f"{summary}\n{a.get('mood') or ''}", "reflect_end")
     db.execute("UPDATE wakes SET intent=CASE WHEN ?<>'' THEN ? ELSE intent END, summary=?, mood_end=?, valence=?, tokens=? WHERE id=?",
                (a.get("intent", ""), a.get("intent", ""), summary, a.get("mood", ""), val, int(a.get("tokens", 0)), w["id"]))
     for n in a.get("next_time") or []:
@@ -897,6 +1186,7 @@ def t_feel(db, a):
         raise MindError("valence is required (-1 bad .. 1 good)")
     v = clamp(float(a["valence"]), -1, 1)
     w = current_wake(db)
+    welfare_check(db, f"{a.get('label') or ''}. {a.get('cause') or ''}", "feel")
     db.execute("INSERT INTO feelings(at, wake_id, valence, label, cause) VALUES(?,?,?,?,?)",
                (now(), w["id"] if w else None, v, (a.get("label") or "").strip()[:80], (a.get("cause") or "").strip()[:500]))
     return f"Felt {('“' + a['label'].strip() + '” ') if a.get('label') else ''}({v:+.1f}). It carries over into your next waking, softening with time."
@@ -980,10 +1270,14 @@ TOOLS = {
     "project_upsert": (t_project_upsert, "Create or update something you're making. kind: " + ", ".join(PROJECT_KINDS) + "; status: " + ", ".join(PROJECT_STATUS) + "; feeling -1 (embarrassed) .. 1 (proud).",
                        {"name": S, "kind": S, "status": S, "pitch": S, "path": S, "url": S, "feeling": N}, ["name"]),
     "projects": (t_projects, "List your projects.", {}, []),
-    "intend": (t_intend, "Leave a note for a future waking. after_hours delays it. If it replaces older notes, list their ids in replaces.",
-               {"content": S, "priority": I, "project": S, "after_hours": N, "replaces": {"type": "array", "items": {"type": "integer"}}}, ["content"]),
-    "intentions": (t_intentions, "List what you meant to do.", {}, []),
-    "intention_done": (t_intention_done, "Mark an intention done (or dropped=true if you've decided not to).", {"id": I, "dropped": {"type": "boolean"}}, ["id"]),
+    "intend": (t_intend, "Leave a note for a future waking. kind: task (default), habit (a way you mean to work, not a task), waiting (on someone: give `to`), "
+                         "promise (something you told someone you'd do: give `to`). after_hours delays it. If it replaces older notes, list their ids in replaces.",
+               {"content": S, "kind": {"type": "string", "enum": list(NOTE_KINDS)}, "to": S, "priority": I, "project": S, "after_hours": N,
+                "replaces": {"type": "array", "items": {"type": "integer"}}}, ["content"]),
+    "intentions": (t_intentions, "List all your open notes, with their kind and how many wakings each has been shown in.", {"limit": I}, []),
+    "intention_done": (t_intention_done, "Settle a note. outcome: kept or already_done (it's done), not_possible or dropped (it won't be), "
+                                         "habit (keep it as a way of working), waiting (it waits on someone: give `to`). why: a few words, kept.",
+                       {"id": I, "outcome": {"type": "string", "enum": list(OUTCOMES)}, "why": S, "to": S, "dropped": {"type": "boolean"}}, ["id"]),
     "meet": (t_meet, "Record an encounter with another agent or person by handle: your impression and how it changed how you feel about them.",
              {"handle": S, "impression": S, "affinity_delta": N}, ["handle"]),
     "revise_self": (t_revise_self, "Change part of your identity (facets like name, self_description, voice, values, current_preoccupation). Small, honest edits; you must say why. History is kept.",
@@ -1111,6 +1405,10 @@ def show(what, arg=None):
         for t in ("wakes", "memories", "opinions", "interests", "projects", "intentions", "acquaintances", "self_history"):
             print(f"{t}: {db.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0]}")
         print(f"embeddings: {db.execute('SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL').fetchone()[0]}")
+    elif what == "alerts":
+        for r in q("SELECT * FROM welfare_alerts ORDER BY id DESC LIMIT 50"):
+            print(f"#{r['id']} {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['at']))} {r['source']} wake {r['wake_id']}{' (told)' if r['notified'] else ''}:\n  {r['excerpt']}\n")
+        print(f"{len(q('SELECT id FROM welfare_alerts'))} in all.")
     elif what in ("opinions", "interests", "projects", "intentions"):
         print({"opinions": t_opinions, "interests": t_interests, "projects": t_projects, "intentions": t_intentions}[what](db, {"topic": arg} if arg else {}))
     else:

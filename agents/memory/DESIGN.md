@@ -1,6 +1,7 @@
 # Mind: memory and personality for the resident agent
 
 **Status:** draft design, v0.1 (2026-11-22). The schema is in [`schema.sql`](schema.sql).
+Planned next: bringing the self closer to Anima's (promises, grounded feelings, ties, day rhythm, welfare sentinel), in [`SELF-PARITY.md`](SELF-PARITY.md).
 
 ## Goal
 

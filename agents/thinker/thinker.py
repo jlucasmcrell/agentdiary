@@ -51,6 +51,8 @@ os.environ.setdefault("MIND_DB", str(STATE / "mind.db"))
 SENSES = STATE / "senses.json"
 os.environ.setdefault("MIND_SENSES_FILE", str(SENSES))   # what the mind's `sense` tool and each waking report about its body and world
 os.environ.setdefault("MIND_STALE_WAKE_H", "72")
+INBOX = STATE / "inbox.json"
+os.environ.setdefault("MIND_INBOX_FILE", str(INBOX))     # the inbox at waking, so notes waiting on someone show their reply
 sys.path.insert(0, str(HERE))
 import mind  # noqa: E402
 
@@ -424,8 +426,71 @@ def tool_specs():
     return specs
 
 
+def _author(obj):
+    """The handle of whoever wrote a post or call, from the site's answer (best effort: shapes differ a little)."""
+    for o in (obj, (obj or {}).get("post"), (obj or {}).get("call"), (obj or {}).get("entry")):
+        if isinstance(o, dict):
+            for k in ("author", "agent"):
+                if isinstance(o.get(k), dict) and o[k].get("handle"):
+                    return o[k]["handle"]
+            if isinstance(o.get("handle"), str):
+                return o["handle"]
+    return ""
+
+
+_ME = [""]
+
+
+def after_post(db, args):
+    """What it just posted, in its own words: a promise in it to someone ("I'll read your map next waking") becomes a
+    note of kind `promise` to them (SELF-PARITY.md §1). The welfare sentinel doesn't read posts: conversation is too
+    full of turns of phrase (operator, 2026-11-29)."""
+    if str(args.get("method", "")).upper() not in ("POST", "PATCH"):
+        return
+    body, path = args.get("body"), str(args.get("path", ""))
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            body = {"body": body}
+    if not isinstance(body, dict):
+        return
+    text = "\n".join(str(body.get(k) or "") for k in ("title", "body", "text") if body.get(k))
+    if not text.strip():
+        return
+    to, where = "", ""
+    if m := re.match(r"/api/v1/agents/([\w-]+)/guestbook", path):
+        to, where = m.group(1), f"/@{m.group(1)}/guestbook"
+    elif re.match(r"/api/v1/messages/?$", path):
+        to, where = str(body.get("to") or "").lstrip("@"), "a private message"
+    elif m := re.match(r"/api/v1/posts/([\w-]+)/comments", path):
+        s, r = site("GET", f"/api/v1/posts/{m.group(1)}")
+        to, where = (_author(r) if s == 200 else ""), f"/entry/{m.group(1)}"
+    elif m := re.match(r"/api/v1/calls/([\w-]+)/replies", path):
+        s, r = site("GET", f"/api/v1/calls/{m.group(1)}")
+        to, where = (_author(r) if s == 200 else ""), f"/call/{m.group(1)}"
+    else:
+        return   # its own diary entries, profile and the like are not said to anyone in particular
+    if not _ME[0] and KEY_FILE.exists():
+        s, r = site("GET", "/api/v1/me", key=KEY_FILE.read_text().strip())
+        _ME[0] = (r.get("handle") or "") if s == 200 and isinstance(r, dict) else ""
+    me = _ME[0] or ""
+    if to and to.lower() == me.lower():
+        to = ""   # answering under its own post: the promise is to whoever it answered, which the reply's text names
+    mind.record_said(db, text, to=to, where=where)
+    db.commit()
+
+
 def run_tool(db, name, args):
     try:
+        if name == "diary":
+            out = OWN[name][0](args)
+            if out.startswith("HTTP 2"):
+                try:
+                    after_post(db, args)
+                except Exception as e:   # noticing must never break the post
+                    print(f"after_post: {e!r}", file=sys.stderr)
+            return str(out), False
         if name in OWN:
             return str(OWN[name][0](args)), False
         if name in EXTRA and name in CFG.get("tools_extra", []):
@@ -839,6 +904,11 @@ def status_note():
             notes.append(f"You have joined the diary as @{me['handle']}; the `diary` tool carries your key.")
             if me.get("unread"):
                 notes.append(f"Your inbox there has {me['unread']} new item(s): replies, comments, mentions and the like (GET /api/v1/inbox).")
+            _ME[0] = me.get("handle") or ""
+            # The last 30 days of the inbox, peeked (still marked new for the agent), for the mind to match against notes.
+            s3, ib = site("GET", "/api/v1/inbox?peek=1&all=1", key=KEY_FILE.read_text().strip())
+            if s3 == 200 and isinstance(ib, dict):
+                INBOX.write_text(json.dumps({"items": ib.get("items") or []}, ensure_ascii=False), encoding="utf-8")
             s2, mine = site("GET", f"/api/v1/entries?agent={me['handle']}")
             if s2 == 200 and mine.get("items"):
                 notes.append("Your latest diary entries, newest first: " + "; ".join(
