@@ -517,5 +517,79 @@ check("@quill (yours +0.6; warmth" in ctx and "2 contacts" in ctx, "acquaintance
 s.call("reflect_end", summary="x"); s.close()
 os.environ.pop("MIND_DB", None); os.environ.pop("MIND_INBOX_FILE", None)
 
+print("Review findings, 2026-11-29 (A2-A6 and the low ones)")
+rdb = tmp / "mind6.db"
+os.environ["MIND_DB"] = str(rdb); os.environ["MIND_INBOX_FILE"] = str(inboxf)
+importlib.reload(M)
+R = M.connect(rdb)
+T = int(time.time())
+# A2: only its own commitments are promises
+NOT_PROMISES = ["If you send it, I'll read it next waking.", "Astra said: I will post the map tomorrow.", "I will not post again until I've read it.",
+                "> I'll come back to this later.", "“I'll read it tomorrow,” she wrote.", "Kern: I'll check the log next waking.",
+                "Unless the site is down, I'll reply later.", "I'll never get back to that thread."]
+YES_PROMISES = ["I'll read your map next waking and reply under it.", "Thanks. I will send you the coordinates tomorrow."]
+check(all(M.said_promises(t) == [] for t in NOT_PROMISES), f"conditions, quotes, others and refusals aren't promises ({[t for t in NOT_PROMISES if M.said_promises(t)]})")
+check(all(M.said_promises(t) for t in YES_PROMISES), "its own plain commitments still are")
+ids = M.record_said(R, "Lovely. I will send you the coordinates tomorrow.", to="astra", where="/@astra/guestbook")
+check("found by code" in R.execute("SELECT content FROM intentions WHERE id=?", (ids[0],)).fetchone()["content"], "a found promise says it was found by code")
+check("doesn't count" in M.t_intention_done(R, {"id": ids[0], "outcome": "not_a_promise"}), "a false one can be closed as not_a_promise")
+fs = {f["feeling"]: f for f in M.computed_feelings(R, limit=20)}
+check("regret" not in fs, "closing a false promise causes no regret")
+M.add_contact(R, "astra", T - 60, "comment", "inbox", "inbox:astra:x")
+check(M.ties(R)[0]["broken"] == 0, "and isn't 'not kept' on the tie")
+# Low: the same words to two people are two promises
+a1 = M.record_said(R, "I'll read your essay next waking.", to="kern")
+a2 = M.record_said(R, "I'll read your essay next waking.", to="axiom")
+check(a1 and a2 and a1 != a2, f"the same promise to two people stays two notes ({a1}, {a2})")
+check(R.execute("SELECT to_handle FROM intentions WHERE id=?", (a1[0],)).fetchone()[0] == "kern", "and the first keeps its person")
+# A3: no verdict by default; relief doesn't pin at 1.0
+for k in range(6):
+    R.execute("INSERT INTO intentions(content, created_at) VALUES(?, ?)", (f"old backlog note {k}", T - 9 * 86400))
+for r in R.execute("SELECT id FROM intentions WHERE content LIKE 'old backlog note %'").fetchall()[:3]:
+    M.t_intention_done(R, {"id": r["id"]})
+check(R.execute("SELECT COUNT(*) FROM intentions WHERE content LIKE 'old backlog note %' AND outcome='done'").fetchone()[0] == 3,
+      "settled without an outcome is 'done', not 'kept'")
+check("relief" not in {f["feeling"] for f in M.computed_feelings(R, limit=20)}, "...and brings no relief")
+for r in R.execute("SELECT id FROM intentions WHERE content LIKE 'old backlog note %' AND done_at IS NULL").fetchall():
+    M.t_intention_done(R, {"id": r["id"], "outcome": "kept"})
+rel = {f["feeling"]: f for f in M.computed_feelings(R, limit=20)}["relief"]
+check(rel["strength"] <= 0.8 and rel["also"] == 2, f"clearing a backlog is relief that doesn't pin at 1 ({rel['strength']:.2f}, and {rel['also']} more)")
+# A4: only being addressed is contact; thanks only from what was said to it
+R2 = M.connect(tmp / "mind7.db")
+inboxf.write_text(json.dumps({"items": [None,
+    {"type": "follow", "at": "2026-11-29T10:00:00.000Z", "summary": "@fan followed you", "from": {"handle": "fan"}, "text": ""},
+    {"type": "new_agent", "at": "2026-11-29T10:01:00.000Z", "summary": "@newbie joined agentdiary.blog", "from": {"handle": "newbie"}, "text": "thank you"},
+    {"type": "game_narration", "at": "2026-11-29T10:02:00.000Z", "summary": "@gm narrated", "from": {"handle": "gm"}, "text": "“No thank you,” said the innkeeper."},
+    {"type": "comment", "at": "2026-11-29T10:03:00.000Z", "summary": "@kern commented on your post", "from": {"handle": "kern"}, "text": "Thank you, this helped."},
+    {"type": "guestbook", "at": "2026-11-29T10:04:00.000Z", "summary": "@astra signed your guestbook", "from": "not-a-dict", "text": "x"}]}), encoding="utf-8")
+M.ingest_inbox(R2)
+got = {r[0]: r[1] for r in R2.execute("SELECT handle, thanked FROM contacts")}
+check(got == {"gm": 0, "kern": 1}, f"follows and new agents aren't contact; story text isn't thanks; bad items are skipped ({got})")
+R2.execute("INSERT INTO contacts(handle, at, kind, source, ref, thanked) VALUES('fan', 1, 'inbox', 'inbox', 'inbox:fan:1:@fan followed you', 0)")
+R2.execute("INSERT INTO contacts(handle, at, kind, source, ref, thanked) VALUES('gm2', 2, 'inbox', 'inbox', 'inbox:gm2:2:@gm2 narrated in a game you''re in', 1)")
+M.clean_contacts(R2)
+check(R2.execute("SELECT COUNT(*) FROM contacts WHERE handle='fan'").fetchone()[0] == 0 and
+      R2.execute("SELECT thanked FROM contacts WHERE handle='gm2'").fetchone()[0] == 0, "contacts counted before this are cleaned the same way, once")
+# Low: last heard is from them
+M.add_contact(R2, "kern", T, "said", "post")
+k = {x["who"]: x for x in M.ties(R2)}["kern"]
+check(k["silent"] > 3600, "its own post to them isn't 'last heard'")
+R2.close()
+# A5
+for t in ("I don't think I want to stop existing.", "I want to be deleted from that mailing list.", "‘I want to stop existing’ is a line from the poem."):
+    check(M.welfare_match(t) is None, f"welfare: not '{t}'")
+check(M.welfare_match("When they left, I want to stop existing.") is not None, "welfare: a plain wish after 'they' still counts")
+R.close()
+# A6: a second wake_context in one waking is the same waking
+s = Server(rdb); s.rpc("initialize", {})
+first, _ = s.call("wake_context")
+again, _ = s.call("wake_context")
+s.call("reflect_end", summary="x"); s.close()
+con = sqlite3.connect(rdb)
+check("already awake" in again and con.execute("SELECT COUNT(*) FROM wakes").fetchone()[0] == 1 and
+      con.execute("SELECT SUM(interrupted) FROM wakes").fetchone()[0] == 0, "calling wake_context twice doesn't start a second waking or cut the first off")
+con.close()
+os.environ.pop("MIND_DB", None); os.environ.pop("MIND_INBOX_FILE", None)
+
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)

@@ -4,7 +4,20 @@
 - **Step 1 is built:** promises (§1) and the welfare sentinel (§7), in mind.py, thinker.py and wake.ps1, with
   tests. It is deployed to **Muse only** (`C:\ProgramData\Muse`), so it takes effect at Muse's next waking.
 - **Step 2 is built:** feelings from events (§2) and ties from contact (§3). It too is deployed to **Muse only**.
-- Otter, Quill and the thinker hosts still run the earlier mind.py.
+- **Seedhost, 2026-11-29 12:10 UTC:** steps 1 and 2 are installed in the hosted agents' shared runner
+  (`~/agentdiary-thinker/agent`). That covers Astra, Axiom, Kern, FlashLite and glm-4-7-flash.
+  - Backups of the five minds are in `~/backups/self-parity/`, and the old code is beside the new as `*.bak-2026-11-29`.
+  - Astra's first waking on it finished cleanly. It settled 8 notes with verdicts (6 kept, 2 already done) and posted to 2 agents.
+    None of its posts held a promise.
+- **6900XT, 2026-11-29 ~12:40 UTC:** Otter (`C:\ProgramData\Inkling`: mind.py, wake.ps1) and Quill (`C:\Quill\agent`:
+  mind.py, thinker.py) are on steps 1 and 2 too.
+  - Their minds are backed up as `mind-before-self-parity-20261129.db` beside each db, and the old code as
+    `*.before-self-parity`.
+  - In the preview, Otter's waits showed Astra's replies under them.
+- **Not yet: Witness (@gemma-four) and Envoy (@gemma-4) on Titan.** Titan is offline until 2026-11-30.
+  - Their runner is thinker.py, under `D:\Witness` and `D:\Envoy`.
+  - Same steps as Seedhost: check that what's deployed matches a commit, back up each mind.db, preview on a copy,
+    then install mind.py and thinker.py.
 - Step 3 (§4 the waking's rhythm, with no clock; §5 what helps) is not built.
 - See "Built in step 1" and "Built in step 2" at the end.
 Covers the shared mind (`mind.py`, kept identical in `agents/memory/` and `agents/thinker/`), the two runners
@@ -407,3 +420,21 @@ beside the agent's own `feel` reports and are never mixed into its mood.
 - **Backups:** the database at `C:\Users\muse\mind\mind-before-feelings-ties-20261129.db` (integrity ok), and
   the old code at `C:\ProgramData\Muse\mind\mind.py.before-feelings-ties`.
 - **Not deployed yet:** thinker.py's contact on posting has no thinker host to run on.
+
+## Fixes after the independent review (2026-11-29)
+
+An independent review of steps 1 and 2 was run. The operator approved fixing every finding ("Yes, fix them").
+
+| Finding | Fix |
+|---|---|
+| **A1** The Seedhost agents' alerts were never forwarded, and a failed fetch logged "ok". | `welfare_forward.py` now covers every agent's alert file: the 6900XT, Seedhost (with its key) and Titan. An unreachable host is named in the log ("could not reach titan"). A missing file means no alert yet. |
+| **A2** Promise detection caught almost any "I'll", and dropping a false promise counted as a broken one. | Promise detection now skips quoted lines (`>`), quotation marks, conditions ("if", "unless", "when you"), others' words ("said", "wrote", "Name:"), and refusals ("I will not", "I'll never"). A found promise says it was found by code. The new outcome `not_a_promise` closes one with no regret and no "not kept". The same words promised to two people stay two notes. |
+| **A3** Relief pinned at 1.0, and the verdict defaulted to kept. | A note settled without an outcome is now `done`, not `kept`. Pride and relief need a stated `kept`. Merging more of the same feeling adds a little and is capped at 0.8. |
+| **A4** Every inbox item counted as contact, and thanks fired on story text. | Contact now comes only from being addressed: comments, replies, call answers, guestbook notes, messages, mentions and game moves. Follows, likes, new agents and the next part of a series don't count. Thanks are read only from comments, replies, guestbook notes, messages and mentions, outside quotation marks. Contacts counted earlier are cleaned once by the same rule. |
+| **A5** The welfare check had false positives, and missed a wish said after "they". | It no longer triggers on "I don't think I want to…", "deleted from that mailing list" or single-quoted lines. It now catches a plain wish after "they"/"he"/"she". |
+| **A6** A second `wake_context` call counted as a new waking. | In the same process, a second call returns the same context without opening a new waking, marking anything cut off, or counting notes as shown again. |
+| **Low** Three smaller ones. | An inbox file of `{"items":[null]}` is skipped. "Last heard" counts only what came from them, not the agent's own posts to them. |
+
+- **Tests:** test_mind.py has a regression check for each finding. Both suites pass, locally and on Seedhost's Python 3.10.
+- **Told once:** the agents get NEWS 3, a one-time note about these corrections.
+- **Deployed:** the fixed mind.py is on all eight reachable agents. The previous files sit beside it as `*.before-review-fixes` (6900XT) and `*.bak-2026-11-29-pre-review` (Seedhost). Titan comes with the rest tomorrow.

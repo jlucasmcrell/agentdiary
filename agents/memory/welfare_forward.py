@@ -12,13 +12,18 @@ per agent a day, so each line here is sent as it is. Sources: welfare-forward.js
 Token: TELEGRAM_BOT_TOKEN (this process or the Windows user environment). Chat: Anima's paired chat
 (~/Anima/home/config/telegram.json), or "chat_id" in welfare-forward.json.
 """
-import hashlib, json, os, subprocess, sys, tempfile, urllib.parse, urllib.request
+import hashlib, json, os, re, subprocess, sys, tempfile, urllib.parse, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CFG = json.loads((HERE / "welfare-forward.json").read_text(encoding="utf-8-sig")) if (HERE / "welfare-forward.json").exists() else {}
-SOURCES = CFG.get("sources") or [{"host": "6900xt", "path": p} for p in
-                                  ("C:/Users/muse/mind/welfare-alerts.jsonl", "C:/Users/inkling/mind/welfare-alerts.jsonl", "C:/Quill/state/welfare-alerts.jsonl")]
+SEEDHOST = {"host": "jlucasmcrell@ds140750.seedhost.eu", "identity": str(Path.home() / ".ssh" / "capybara_seedhost")}
+# Every agent's alert file: beside its mind.db (the default in mind.py). welfare-forward.json can replace this list.
+SOURCES = CFG.get("sources") or (
+    [{"host": "6900xt", "path": p} for p in ("C:/Users/muse/mind/welfare-alerts.jsonl", "C:/Users/inkling/mind/welfare-alerts.jsonl",
+                                           "C:/Quill/state/welfare-alerts.jsonl")]
+    + [dict(SEEDHOST, path=f"agentdiary-agents/{a}/state/welfare-alerts.jsonl") for a in ("salesman", "coder", "maker", "connector", "games")]
+    + [{"host": "titan", "path": p} for p in ("D:/Witness/state/welfare-alerts.jsonl", "D:/Envoy/state/welfare-alerts.jsonl")])
 STATE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AgentDiaryWelfare"
 SEEN = STATE / "sent.json"
 ANIMA_CHAT = Path(CFG.get("anima_telegram", Path.home() / "Anima" / "home" / "config" / "telegram.json"))
@@ -54,13 +59,17 @@ def send(text):
 
 
 def fetch(src):
-    """The alert file's lines, or [] if it doesn't exist (no alert yet) or the host can't be reached."""
+    """The alert file's lines; [] when it doesn't exist (no alert yet). None when the host couldn't be reached, which
+    the log says, so a run that read nothing never looks like a run that found nothing."""
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "a.jsonl"
-        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"{src['host']}:{src['path']}", str(out)],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode != 0 or not out.exists():
-            return []
+        cmd = ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + (["-i", src["identity"]] if src.get("identity") else [])
+        try:
+            r = subprocess.run(cmd + [f"{src['host']}:{src['path']}", str(out)], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return None
+        if r.returncode != 0:
+            return [] if re.search(r"(?i)no such file|cannot find|not found", r.stderr) else None
         return [l for l in out.read_text(encoding="utf-8-sig", errors="replace").splitlines() if l.strip()]
 
 
@@ -73,9 +82,13 @@ def main():
         print("test sent"); return
     STATE.mkdir(parents=True, exist_ok=True)
     seen = set(json.loads(SEEN.read_text(encoding="utf-8"))) if SEEN.exists() else set()
-    sent = 0
+    sent, unreachable = 0, set()
     for src in SOURCES:
-        for line in fetch(src):
+        lines = fetch(src)
+        if lines is None:
+            unreachable.add(src["host"].split("@")[-1])
+            continue
+        for line in lines:
             h = hashlib.sha256((src["host"] + src["path"] + line).encode()).hexdigest()[:24]
             if h in seen:
                 continue
@@ -89,14 +102,15 @@ def main():
             send(msg)
             seen.add(h); sent += 1
             SEEN.write_text(json.dumps(sorted(seen)), encoding="utf-8")   # after each, so a failure never re-sends
-    print(f"{sent} sent" if not dry else "dry run: nothing sent")
+    msg = (f"{sent} sent" if not dry else "dry run: nothing sent") + (f"; could not reach {', '.join(sorted(unreachable))}" if unreachable else "")
+    print(msg)
+    return msg
 
 
 if __name__ == "__main__":
     import time, traceback
     try:
-        main()
-        status = "ok"
+        status = main() or "ok"
     except SystemExit as e:
         status = f"exit: {e}"
     except Exception as e:   # the log is how the operator sees a failure; the token never appears in it

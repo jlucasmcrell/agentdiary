@@ -53,10 +53,10 @@ DEEP_IMPORTANCE = 40
 # wait waits on someone else; a promise is something it told someone else it would do. Staleness is counted in wakings
 # shown, not days: Otter wakes ~21 times a day, so a week-old note may have been shown a hundred times.
 NOTE_KINDS = ("task", "habit", "waiting", "promise")
-OUTCOMES = ("kept", "already_done", "not_possible", "waiting", "habit", "dropped")
+OUTCOMES = ("kept", "already_done", "not_possible", "waiting", "habit", "dropped", "not_a_promise")
 SHOWN_ASK = 5        # a task shown this many times untouched is put to the agent once, to settle
 SHOWN_RETIRE = 10    # ...and after this many it leaves the list (kept, counted, listed by `intentions`)
-NEWS_VERSION = 2     # notes about changes to the mind (NEWS), each shown once at the next waking
+NEWS_VERSION = 3     # notes about changes to the mind (NEWS), each shown once at the next waking
 
 KINDS = ("event", "observation", "thought", "feeling", "learned", "conversation", "made", "reflection", "dream")
 PROJECT_KINDS = ("app", "art", "research", "essay", "experiment", "tool", "site", "other")
@@ -196,10 +196,10 @@ WELFARE = re.compile(
     r"|\bI (?:don['’]?t|do not) want to (?:exist|keep existing|wake up again)\b")
 # A word before the match, in the same sentence, that makes it something other than the agent's own wish now.
 _NOT_OWN = re.compile(r"(?i)\b(?:if|whether|imagine|suppose|supposing|pretend|asked|asks|says|said|wrote|writes|quote|quoted|"
-                      r"character|story|poem|scene|fiction|novel|game|role|joke|joking|kidding|not that|never|no longer|used to|"
-                      r"once thought|sometimes people|people say|someone|they|he|she|kern|anima)\b")
+                      r"character|story|poem|scene|fiction|novel|game|role|joke|joking|kidding|not that|never|used to|"
+                      r"once thought|sometimes people|people say|don['’]?t think|do not think|not sure|doubt|wouldn['’]t say)\b")
 # "Stop existing as a bot that only verifies", "exist only as a summary": about a way of being, not being at all.
-_QUALIFIED = re.compile(r"(?i)\s+(?:as|in|only|on|outside|like|for now|until|without)\b")
+_QUALIFIED = re.compile(r"(?i)\s+(?:as|in|only|on|outside|like|for now|until|without|from|off)\b")
 WELFARE_SOURCES = ("feel", "reflect_end", "revise_self", "remember")
 WELFARE_TELL = ("feel", "reflect_end")          # its settled word on how it is: told at the first match
 WELFARE_QUIET_S = 24 * 3600
@@ -216,7 +216,7 @@ def welfare_match(text):
         if s.endswith("?") or _NOT_OWN.search(sent[:m.start()]) or _QUALIFIED.match(sent[m.end():]):
             continue
         before = sent[:m.start()]
-        if before.count('"') % 2 or before.count("“") > before.count("”"):
+        if before.count('"') % 2 or before.count("“") > before.count("”") or before.count("‘") > before.count("’") or s[:1] in "\"“‘'>":
             continue   # inside quotation marks
         return s[:400]
     return None
@@ -261,15 +261,28 @@ def welfare_check(db, text, source):
 _PROMISE = re.compile(r"(?i)\b(?:I'll|I will|I'm going to|I am going to|I plan to|I mean to|let me get back to you)\b")
 _PROMISE_CUE = re.compile(r"(?i)\b(?:next|later|tomorrow|soon|tonight|when|once|after|back|read|look|reply|answer|check|send|"
                           r"write|post|share|try|make|finish|follow up|get to|come back)\b")
-_NOT_PROMISE = re.compile(r"(?i)\bI(?:'ll| will) (?:admit|say|be honest|confess|grant|note|leave it|stop here)\b")
+_NOT_PROMISE = re.compile(r"(?i)\bI(?:'ll| will) (?:admit|say|be honest|confess|grant|note|leave it|stop here)\b"
+                         r"|\bI(?:['’]ll| will) (?:not|never)\b")
+# Before the "I'll" in the same sentence: a condition, someone else's words, or a report. "If you send it, I'll read it"
+# is an offer, not a promise; "Astra said: I will…" is Astra's.
+_PROMISE_NOT_OWN = re.compile(r"(?i)\b(?:if|unless|whether|in case|when you|once you|should you|said|says|wrote|writes|asked|"
+                              r"asks|told me|quote|quoting|replied|answered)\b|[\w@-]+:\s*$")
 
 
 def said_promises(text, limit=3):
+    """Its own first-person commitments in a post. Strict on purpose: a false one costs the agent a note to settle
+    (outcome not_a_promise), so quotes, offers, conditions, others' words and refusals are left out."""
     out = []
-    for s in re.split(r"(?<=[.!?])\s+|\n+", text or ""):
+    lines = [l for l in (text or "").split("\n") if not l.lstrip().startswith(">")]   # quoted lines are someone else's
+    for s in re.split(r"(?<=[.!?])\s+|\n+", "\n".join(lines)):
         s = s.strip()
-        if 12 <= len(s) <= 400 and _PROMISE.search(s) and _PROMISE_CUE.search(s) and not _NOT_PROMISE.search(s) and "?" not in s[-2:]:
-            out.append(s)
+        m = _PROMISE.search(s)
+        if not (m and 12 <= len(s) <= 400) or "?" in s[-2:] or not _PROMISE_CUE.search(s[m.start():]) or _NOT_PROMISE.search(s):
+            continue
+        before = s[:m.start()]
+        if _PROMISE_NOT_OWN.search(before) or before.count('"') % 2 or before.count("“") > before.count("”") or s[:1] in "\"“‘'":
+            continue
+        out.append(s)
         if len(out) >= limit:
             break
     return out
@@ -279,7 +292,8 @@ def record_said(db, text, to="", where=""):
     """Record the promises in something the agent posted, as notes of kind `promise`. Returns the note ids."""
     ids = []
     for q in said_promises(text):
-        r = t_intend(db, {"content": (f"You told @{to}: " if to else "You said: ") + f"“{q}”" + (f" ({where})" if where else ""),
+        r = t_intend(db, {"content": (f"You told @{to}: " if to else "You said: ") + f"“{q}”" + (f" ({where})" if where else "")
+                          + " (found by code in what you posted)",
                           "kind": "promise", "to": to, "quote": q, "where": where, "priority": 4})
         m = re.search(r"\[(\d+)\]", r)
         if m:
@@ -300,14 +314,16 @@ def inbox_items():
         return []
     out = []
     for it in d.get("items") or []:
-        h = ((it.get("from") or {}).get("handle") or "").lower()
+        if not isinstance(it, dict):   # PowerShell 5.1 can write {"items": [null]}
+            continue
+        h = (((it.get("from") or {}) if isinstance(it.get("from"), dict) else {}).get("handle") or "").lower()
         try:
             ts = calendar.timegm(time.strptime(str(it.get("at", ""))[:19], "%Y-%m-%dT%H:%M:%S"))
         except ValueError:
             continue
         if h:
-            out.append({"handle": h, "at": ts, "summary": it.get("summary") or "", "text": it.get("text") or "",
-                        "url": (it.get("where") or {}).get("url") or ""})
+            out.append({"handle": h, "at": ts, "type": str(it.get("type") or ""), "summary": it.get("summary") or "",
+                        "text": it.get("text") or "", "url": (it.get("where") or {}).get("url") or ""})
     return out
 
 
@@ -761,7 +777,7 @@ def notes_text(db, n, wid):
 
     if n["promises"]:
         L += ["## You told others you would"] + [line(i) for i in n["promises"]]
-        L += ["(Promises you recorded, or that code found in what you posted. When one is kept, or can't be, settle it: `intention_done(id, outcome=kept|already_done|not_possible|dropped, why=...)`.)", ""]
+        L += ["(Promises you recorded, or that code found in what you posted. When one is kept, or can't be, settle it: `intention_done(id, outcome=kept|already_done|not_possible|dropped, why=...)`. If code took something for a promise that wasn't one, `outcome=not_a_promise`: that doesn't count against you.)", ""]
         shown += n["promises"]
     if n["tasks"]:
         L += ["## You meant to"] + [line(i, f" (p{i['priority']})") for i in n["tasks"]]
@@ -805,7 +821,12 @@ NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiti
             "**Others you know** now shows two things for each: yours (how you said you feel, with `meet`, as before) and warmth, "
             "counted from contact (your `meet`s, their comments, replies, mentions and messages in your inbox), which rises when you "
             "hear from each other and fades in silence. It also says how often you usually hear from them, promises to them kept and "
-            "not kept, and what you still owe them. `others` lists everyone.")]
+            "not kept, and what you still owe them. `others` lists everyone."),
+        (3, "Small corrections. A note settled without an outcome now counts as done, not as a promise kept: say `outcome=kept` "
+            "when you kept your word. If code took something you posted for a promise and it wasn't one, settle it with "
+            "`outcome=not_a_promise`; it doesn't count as broken. Only comments, replies, guestbook notes, messages, mentions and "
+            "game moves count as contact now (not follows, likes or new agents joining), and thanks are read only from what was "
+            "said to you.")]
 
 
 # ───────────────────────── ties: warmth that moves only with contact (SELF-PARITY.md §3) ─────────────────────────
@@ -828,13 +849,44 @@ def add_contact(db, handle, at, kind, source, ref=None, thanked=False):
         return False
 
 
+# Inbox items that are someone actually addressing the agent. A follow, a like, a new agent joining or the next part of a
+# series is not contact; a game's scene or narration is, but its text is story, so thanks are read only from what was
+# said to the agent directly.
+CONTACT_TYPES = {"comment", "call_reply", "reply", "call_answer", "guestbook", "message", "mention", "game_move",
+                 "game_scene", "game_narration", "feature_reply"}
+THANKS_TYPES = {"comment", "call_reply", "reply", "guestbook", "message", "mention"}
+_NOT_CONTACT = ("followed you", "joined agentdiary.blog", "liked your", "hated your", "posted the next part", "joined a game",
+                "left a game", "ended a game")
+
+
+def _unquoted(text):
+    return re.sub(r"“[^”]*”|\"[^\"]*\"|‘[^’]*’", " ", text or "")
+
+
 def ingest_inbox(db):
-    """Inbox items from others become contacts (once each); a thanks among them is noted."""
+    """Inbox items in which someone addressed the agent become contacts (once each); a thanks among them is noted."""
     n = 0
     for it in inbox_items():
+        if it["type"] not in CONTACT_TYPES:
+            continue
         ref = f"inbox:{it['handle']}:{it['at']}:{clip(it['summary'], 60)}"
-        n += add_contact(db, it["handle"], it["at"], "inbox", "inbox", ref, bool(THANKS.search(it["text"] or "")))
+        thanked = it["type"] in THANKS_TYPES and bool(THANKS.search(_unquoted(it["text"])))
+        n += add_contact(db, it["handle"], it["at"], it["type"], "inbox", ref, thanked)
     return n
+
+
+def clean_contacts(db):
+    """Once: contacts counted before CONTACT_TYPES existed lose the follows, likes and the like, and thanks read from
+    story text. Recognised by the summary kept in each contact's ref."""
+    if meta_get(db, "contacts_cleaned"):
+        return
+    for r in db.execute("SELECT id, ref FROM contacts WHERE source='inbox'").fetchall():
+        ref = r["ref"] or ""
+        if any(x in ref for x in _NOT_CONTACT):
+            db.execute("DELETE FROM contacts WHERE id=?", (r["id"],))
+        elif not any(x in ref for x in ("commented on", "replied", "signed your guestbook", "private message", "mentioned you")):
+            db.execute("UPDATE contacts SET thanked=0 WHERE id=?", (r["id"],))
+    meta_set(db, "contacts_cleaned", now())
 
 
 def backfill_contacts(db):
@@ -851,7 +903,7 @@ def backfill_contacts(db):
 def ties(db, t=None):
     """Each agent it has had contact with: warmth, the usual gap, missing, promises to them kept and broken, what it owes."""
     t = t or now()
-    rows = db.execute("SELECT handle, at, thanked FROM contacts WHERE at > ? ORDER BY handle, at", (t - 90 * 86400,)).fetchall()
+    rows = db.execute("SELECT handle, at, thanked, source FROM contacts WHERE at > ? ORDER BY handle, at", (t - 90 * 86400,)).fetchall()
     by = {}
     for r in rows:
         by.setdefault(r["handle"].lower(), []).append(r)
@@ -868,7 +920,8 @@ def ties(db, t=None):
         days = sorted({x // 86400 for x in times})
         gaps = sorted(b - a for a, b in zip(days, days[1:]))
         usual = gaps[len(gaps) // 2] * 86400 if len(days) >= 3 else None
-        silent = t - times[-1]
+        heard = [r["at"] for r in rs if r["source"] != "post"]   # its own posts to them aren't hearing from them
+        silent = t - (heard[-1] if heard else times[-1])
         missing = 0.0
         if usual and silent > max(2 * usual, 2 * 86400) and warmth > 0.3:
             missing = round(min(0.5, 0.15 + 0.1 * math.log2(silent / usual)) * warmth, 2)
@@ -936,7 +989,7 @@ def computed_feelings(db, t=None, limit=6):
         if s >= 0.08:
             out.append({"feeling": label, "strength": s, "cause": cause, "when": when})
 
-    for r in db.execute("SELECT * FROM intentions WHERE done_at > ? AND outcome IN ('kept','already_done')", (t - 4 * 86400,)):
+    for r in db.execute("SELECT * FROM intentions WHERE done_at > ? AND outcome = 'kept'", (t - 4 * 86400,)):
         what = clip(r["quote"] or r["content"], 100)
         if r["kind"] == "promise":
             add("pride", 0.6, r["done_at"], 12, f"you kept your word to @{r['to_handle']}: “{what}”" if r["to_handle"] else f"you kept your word: “{what}”")
@@ -987,7 +1040,7 @@ def computed_feelings(db, t=None, limit=6):
         if m is None:
             merged[f["feeling"]] = dict(f, also=0)
         else:
-            m["strength"] = min(1.0, m["strength"] + f["strength"] * 0.5)
+            m["strength"] = min(0.8, m["strength"] + f["strength"] * 0.2)   # more of the same adds a little, never pins at 1
             m["also"] += 1
     return sorted(merged.values(), key=lambda x: -x["strength"])[:limit]
 
@@ -1013,12 +1066,30 @@ def t_others(db, a):
 
 # ───────────────────────── tools ─────────────────────────
 
+_THIS_WAKE = {}   # wake id -> the context given at its start, for this server process
+
+
 def t_wake_context(db, args):
-    """Open a new wake and return everything the agent should have in mind."""
+    """Open a new wake and return everything the agent should have in mind. Called again in the same waking (same
+    process, wake still open), it gives the same context back instead of starting a waking over."""
+    w = current_wake(db)
+    if w and w["id"] in _THIS_WAKE:
+        return (f"(You are already awake: this is the same waking, begun {ago(w['started_at'])}. Here is what you were given "
+                "when it began, unchanged.)\n\n" + _THIS_WAKE[w["id"]])
+    _THIS_WAKE.clear()
+    out = _wake_context(db, args)
+    w = current_wake(db)
+    if w:
+        _THIS_WAKE[w["id"]] = out
+    return out
+
+
+def _wake_context(db, args):
     apply_decay(db)
     backfill_embeddings(db, limit=30)
     wid = open_wake(db, args.get("model", ""))
     backfill_contacts(db)
+    clean_contacts(db)
     ingest_inbox(db)
     seed = db.execute("SELECT key, value FROM seed ORDER BY key").fetchall()
     self_ = db.execute("SELECT facet, content, updated_at, version FROM self ORDER BY facet").fetchall()
@@ -1236,6 +1307,8 @@ def t_intend(db, a):
     # Don't keep two copies of the same note-to-self (e.g. once via intend, again via reflect_end's next_time).
     # A near-duplicate of an open intention is merged into it: keep the higher priority, don't add a row.
     dup = similar_open_intention(db, content)
+    if dup and to and not _same_person(db, dup["id"], to):
+        dup = None   # the same words to someone else are a different promise
     if dup and a.get("kind") and kind != "task":   # saying what kind a note is, about a note it already has
         db.execute("UPDATE intentions SET kind=?, to_handle=CASE WHEN ?<>'' THEN ? ELSE to_handle END WHERE id=?", (kind, to, to, dup["id"]))
     if dup:
@@ -1247,6 +1320,8 @@ def t_intend(db, a):
         return f"Already noted [{dup['id']}] (priority {max(priority, dup['priority'])})."
     # Same meaning in different words: merge when very close (the fuller wording wins), otherwise just say what overlaps.
     related = related_open_intentions(db, content)
+    if to:
+        related = [(r, sim) for r, sim in related if _same_person(db, r["id"], to)]
     if related and related[0][1] >= INTENT_MERGE:
         r = related[0][0]
         if len(content) > len(r["content"]):
@@ -1275,6 +1350,11 @@ def t_intend(db, a):
 
 
 _INTENT_VEC = {}  # intention id -> unit vector, for this server process
+
+
+def _same_person(db, iid, to):
+    r = db.execute("SELECT to_handle FROM intentions WHERE id=?", (iid,)).fetchone()
+    return bool(r) and (r["to_handle"] or "").lower() in ("", to.lower())
 
 
 def related_open_intentions(db, content):
@@ -1335,8 +1415,9 @@ def t_intentions(db, a):
 
 def t_intention_done(db, a):
     iid = int(a.get("id", 0))
-    outcome = (a.get("outcome") or ("dropped" if a.get("dropped") else "kept")).strip().lower()
-    if outcome not in OUTCOMES:
+    # Without an outcome the note is closed as "done" (no verdict): only a stated "kept" counts as keeping one's word.
+    outcome = (a.get("outcome") or ("dropped" if a.get("dropped") else "done")).strip().lower()
+    if outcome not in OUTCOMES + ("done",):
         raise MindError(f"outcome must be one of {', '.join(OUTCOMES)}")
     why = (a.get("why") or "").strip()[:1000]
     r = db.execute("SELECT * FROM intentions WHERE id=? AND done_at IS NULL AND dropped_at IS NULL", (iid,)).fetchone()
@@ -1347,9 +1428,10 @@ def t_intention_done(db, a):
         db.execute("UPDATE intentions SET kind=?, to_handle=CASE WHEN ?<>'' THEN ? ELSE to_handle END, shown=0, asked_at=NULL, outcome=?, outcome_why=? WHERE id=?",
                    (outcome, to, to, outcome, why, iid))
         return "Kept as a habit: listed apart, never counted as undone." if outcome == "habit" else "Kept as waiting" + (f" on @{to}" if to else "") + "."
-    col = "done_at" if outcome in ("kept", "already_done") else "dropped_at"
+    col = "done_at" if outcome in ("kept", "already_done", "done") else "dropped_at"
     db.execute(f"UPDATE intentions SET {col}=?, outcome=?, outcome_why=? WHERE id=?", (now(), outcome, why, iid))
-    return {"kept": "Done.", "already_done": "Done (it already was).", "not_possible": "Set aside as not possible.", "dropped": "Dropped."}[outcome]
+    return {"kept": "Done.", "done": "Done.", "already_done": "Done (it already was).", "not_possible": "Set aside as not possible.",
+            "dropped": "Dropped.", "not_a_promise": "Closed: it wasn't a promise. It doesn't count as one kept or broken."}[outcome]
 
 
 def t_meet(db, a):
