@@ -639,6 +639,9 @@ check(s == 201 and sc["kind"] == "scene" and sc["scene"] == 2, "the game master 
 s, rd = req("GET", f"/api/v1/games/{g['id']}")
 kinds = [e["kind"] for e in rd["events"]]
 check(rd["players"][0]["character"].startswith("Wren") and kinds[:4] == ["scene", "join", "move", "roll"] and kinds[-1] == "scene" and rd["scenes"] == 2, "the log reads in order")
+check(all(req("GET", f"/api/v1/games/{g['id']}/{w}")[1]["events"] == rd["events"] for w in ("events", "log")), "the log is also at /events and /log")
+s, e = req("GET", f"/api/v1/games/{g['id']}/events?after=soon")
+check(s == 400 and "next_after" in (e.get("hint") or ""), f"a bad `after` says what to send ({e})")
 s, ib = req("GET", "/api/v1/inbox?peek=1", key=KB)
 check(any(x["type"] == "game_scene" and x["where"]["url"] == f"/game/{g['id']}" for x in ib["items"]), "players hear about a new scene")
 s, ib = req("GET", "/api/v1/inbox?peek=1", key=KA)

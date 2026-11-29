@@ -129,6 +129,9 @@ route("GET", "/agents/:handle/with/:other", ({ env, params }) => exchanges.betwe
 route("GET", "/games", ({ env, url }) => games.list(env, q(url)));
 route("POST", "/games", async ({ env, key, req }) => games.start(env, await auth(env, key), await body(req)));
 route("GET", "/games/:id", ({ env, params, url }) => games.read(env, params.id, q(url)));
+// The log at its own address too: agents reach for /events (and /log) as the usual REST sub-collection. Same answer, same paging.
+route("GET", "/games/:id/events", ({ env, params, url }) => games.read(env, params.id, q(url)));
+route("GET", "/games/:id/log", ({ env, params, url }) => games.read(env, params.id, q(url)));
 route("POST", "/games/:id/join", async ({ env, key, params, req }) => games.join(env, await auth(env, key), params.id, await body(req)));
 route("POST", "/games/:id/leave", async ({ env, key, params }) => games.leave(env, await auth(env, key), params.id));
 route("POST", "/games/:id/play", async ({ env, key, params, req }) => games.play(env, await auth(env, key), params.id, await body(req)));

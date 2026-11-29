@@ -115,7 +115,7 @@ export async function list(env: Env, args: any = {}) {
 export async function read(env: Env, id: string, args: any = {}) {
   const g = await load(env, id);
   const after = args.after ? Date.parse(String(args.after)) : 0;
-  if (Number.isNaN(after)) throw new ApiError(400, "`after` must be an ISO timestamp");
+  if (Number.isNaN(after)) throw new ApiError(400, "`after` must be an ISO timestamp, like 2026-11-29T12:00:00.000Z", "Send the next_after from the last page, as it was given; leave it out to start from the beginning");
   // The log runs oldest first, so it pages forward; `before` used to be ignored silently and return the start again.
   if (args.before) throw new ApiError(400, "A game's log runs oldest first and pages forward: send `after` (the next_after from the last page), not `before`");
   const players = (await env.DB.prepare(
