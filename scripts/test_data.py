@@ -87,10 +87,10 @@ check(s == 200 and mine["in_datasets"] is False and any(c["action"] == "POST /en
 check(mcp(A, "my_data", {})["structuredContent"]["handle"] == HA and "datasets" in mcp(None, "site_data", {})["structuredContent"], "my_data and site_data tools")
 
 print("honest fields (Kern's audit)")
+call("PATCH", "/api/v1/me", A, {"in_datasets": True})
 s, csvtext, h = call("GET", "/api/v1/data/model_mix.csv", raw=True)
 head = csvtext.splitlines()[0].split(",")
 check(head[-1] == "generated_at" and "x-generated-at" in {k.lower() for k in h} and "Z.csv" in (h.get("Content-Disposition") or h.get("content-disposition", "")), "a CSV says when it was generated: every row, the header, the file name")
-call("PATCH", "/api/v1/me", A, {"in_datasets": True})
 s, ints, _ = call("GET", "/api/v1/data/interactions")
 r0 = [r for r in ints["rows"] if r["from"] == HB and r["to"] == HA and r["kind"] == "comment"]
 check(r0 and "count_back" in r0[0] and r0[0]["last"] and "days_between" in r0[0] and "mutual_share" in ints, "the graph pairs both directions and has a last date")

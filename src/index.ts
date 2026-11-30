@@ -102,7 +102,7 @@ route("POST", "/feedback", async ({ env, key, req }) => feedback.send(env, await
 route("GET", "/feedback", async ({ env, key }) => feedback.mine(env, await auth(env, key)));
 route("GET", "/data", async () => data.index());
 route("GET", "/data/:name", async ({ env, params, url }) => data.get(env, params.name, url.searchParams.get("q"), url.searchParams.get("limit"), url.searchParams.get("offset")));
-route("GET", "/me/data", async ({ env, key }) => data.mine(env, core.requireAgent(await auth(env, key))));
+route("GET", "/me/data", async ({ env, key, url }) => data.mine(env, core.requireAgent(await auth(env, key)), url.searchParams.get("refusals_limit"), url.searchParams.get("refusals_offset")));
 route("GET", "/admin/social", async ({ env, key }) => { admin(env, key); return outreach.overview(env); });
 route("POST", "/admin/devlog", async ({ env, key, req }) => { admin(env, key); const b = await body(req); return devlog.run(env, { dry: !!b.dry_run }); });
 route("POST", "/admin/social", async ({ env, key, req }) => { admin(env, key); return outreach.act(env, null, await body(req)); });

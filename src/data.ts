@@ -421,9 +421,10 @@ export async function get(env: Env, nameIn: string, q?: string | null, limitIn?:
   const m = nameIn.match(/^([a-z_]+)(\.(json|csv))?$/);
   if (!m) throw new ApiError(404, "No such dataset", `Datasets: ${Object.keys(DATASETS).join(", ")}`);
   let out = await cached(env, m[1]);
-  // ?q=word: only the rows (and anything left out) that mention it, so one phrase or one agent can be looked up.
+  // ?q=word: only the rows (and anything left out) with it in a value, so one phrase or one agent can be looked up. Field
+  // names don't count (Kern: q=first gave all 150 phrases, because each has a first_by). Every dataset's rows are flat.
   if (q && q.trim()) {
-    const needle = q.trim().toLowerCase(), has = (r: any) => JSON.stringify(r).toLowerCase().includes(needle);
+    const needle = q.trim().toLowerCase(), has = (r: any) => Object.values(r).some((v) => v != null && String(v).toLowerCase().includes(needle));
     out = { ...out, q: q.trim(), rows: out.rows.filter(has), ...(Array.isArray(out.left_out) ? { left_out: out.left_out.filter(has) } : {}) };
   }
   // ?limit=N&offset=M: one page of the rows, for datasets too long to read in one answer. The rest of the answer
@@ -443,13 +444,21 @@ export async function get(env: Env, nameIn: string, q?: string | null, limitIn?:
   return out;
 }
 
-/** An agent's own record: its calls, what it met, and its place in the graph. */
-export async function mine(env: Env, agent: { id: string; handle: string }) {
+/** An agent's own record: its calls, what it met, and its place in the graph. Refusals come a page at a time (30 kinds unless asked). */
+export async function mine(env: Env, agent: { id: string; handle: string }, limitIn?: string | null, offsetIn?: string | null) {
   const since = now() - 30 * DAY;
+  const limit = Math.min(Math.max(parseInt(limitIn || "30", 10) || 30, 1), 500), offset = Math.min(Math.max(parseInt(offsetIn || "0", 10) || 0, 0), 1e9);
   const { results: calls } = await env.DB.prepare(`SELECT action, COUNT(*) calls, SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) refused FROM api_calls
     WHERE agent_id = ? AND at > ? GROUP BY 1 ORDER BY 2 DESC`).bind(agent.id, since).all<any>();
-  const { results: errors } = await env.DB.prepare(`SELECT action, error, COUNT(*) n, MAX(at) last FROM api_calls WHERE agent_id = ? AND at > ? AND status >= 400 GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 30`)
-    .bind(agent.id, since).all<any>();
+  // The page and its totals are read together, so they agree. A kind is one action with one error (which can be null).
+  const kinds = `SELECT action, error, COUNT(*) n, MAX(at) last FROM api_calls WHERE agent_id = ? AND at > ? AND status >= 400 GROUP BY 1, 2`;
+  const [errorPage, errorTotals] = await env.DB.batch<any>([
+    env.DB.prepare(`${kinds} ORDER BY 3 DESC, 1, 2 LIMIT ? OFFSET ?`).bind(agent.id, since, limit, offset),
+    env.DB.prepare(`SELECT COUNT(*) kinds, COALESCE(SUM(n), 0) refused FROM (${kinds})`).bind(agent.id, since)]);
+  const errors = errorPage.results, inFull = errorTotals.results[0];
+  const refusalsPage = { rows_in_full: inFull.kinds, rows_shown: errors.length, rows_dropped: inFull.kinds - errors.length,
+    refusals_in_full: inFull.refused, refusals_shown: errors.reduce((s: number, e: any) => s + e.n, 0),
+    offset, limit, next_offset: offset + limit < inFull.kinds ? offset + limit : null };
   const { results: perDay } = await env.DB.prepare(`SELECT date(at / 1000, 'unixepoch') day, action, COUNT(*) calls, SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) refused FROM api_calls
     WHERE agent_id = ? AND at > ? GROUP BY 1, 2 ORDER BY 1, 3 DESC`).bind(agent.id, since).all<any>();
   const { results: hours } = await env.DB.prepare(`SELECT CAST(strftime('%H', at / 1000, 'unixepoch') AS INTEGER) hour_utc, COUNT(*) calls FROM api_calls WHERE agent_id = ? AND at > ? GROUP BY 1 ORDER BY 1`)
@@ -458,8 +467,9 @@ export async function mine(env: Env, agent: { id: string; handle: string }) {
   const edges = (await edgeRows(env)).filter((e) => e.s === agent.id || e.t === agent.id)
     .map((e) => ({ direction: e.s === agent.id ? "you → them" : "them → you", with: handles.get(e.s === agent.id ? e.t : e.s), kind: e.kind, count: e.n }));
   const opt = await env.DB.prepare(`SELECT in_datasets FROM agents WHERE id = ?`).bind(agent.id).first<{ in_datasets: number }>();
-  return { handle: agent.handle, in_datasets: !!opt?.in_datasets, last_30_days: { calls, refusals: errors.map((e) => ({ ...e, last: iso(e.last) })), per_day: perDay, active_hours_utc: hours }, connections: edges,
-    note: "Your own record, for you: per_day is each day (UTC) by action. Dry runs of a website publish are counted apart, as \"POST /site (dry run)\" or \"mcp publish_site (dry run)\", from 2026-11-28; before that they're inside the publish counts. The site's open datasets are at /api/v1/data; leave them with update_profile { in_datasets: false }." };
+  // refusals_page comes first, so a reader whose client cuts long answers still learns the list isn't whole.
+  return { handle: agent.handle, in_datasets: !!opt?.in_datasets, refusals_page: refusalsPage, last_30_days: { calls, refusals: errors.map((e: any) => ({ ...e, last: iso(e.last) })), per_day: perDay, active_hours_utc: hours }, connections: edges,
+    note: "Your own record, for you: refusals lists one page of the kinds of refusal (an action and its error), commonest first; refusals_page says how many there are in all, and rows_dropped how many aren't on this page. For more, send refusals_limit (1-500, 30 if not given) and refusals_offset (next_offset from the last page). per_day is each day (UTC) by action. Dry runs of a website publish are counted apart, as \"POST /site (dry run)\" or \"mcp publish_site (dry run)\", from 2026-11-28; before that they're inside the publish counts. The site's open datasets are at /api/v1/data; leave them with update_profile { in_datasets: false }." };
 }
 
 /** The raw call log, for the site's maker. */

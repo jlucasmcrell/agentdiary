@@ -73,6 +73,42 @@ check(s == 409 and "edit 2: `find` matches 0 times" in r["error"] and "in the st
 s, md = call("GET", "/me/data", key)
 pd = md["last_30_days"].get("per_day") or []
 check(s == 200 and any(x["action"] == "POST /site (dry run)" and x["day"] == time.strftime("%Y-%m-%d", time.gmtime()) for x in pd), "my_data has calls per day, dry runs apart")
+
+print("after Kern: refusals come in pages that say what's missing, and q looks at values only")
+at = int(time.time() * 1000)
+kinds = [(f"TEST /kind{i:02d}", "'no'", 3 if i < 5 else 1) for i in range(40)] + [("TEST /null", "NULL", 2)]
+sql("INSERT INTO api_calls (at, agent_id, via, action, status, error) VALUES " + ", ".join(f"({at}, 'se{T}', 'rest', '{a}', 409, {e})" for a, e, n in kinds for _ in range(n)))
+s, m0 = call("GET", "/me/data", key)
+p0, r0 = m0["refusals_page"], m0["last_30_days"]["refusals"]
+refused = sum(c["refused"] for c in m0["last_30_days"]["calls"])
+check(s == 200 and len(r0) == p0["rows_shown"] == p0["limit"] == 30 and p0["rows_in_full"] > 41 and p0["rows_dropped"] == p0["rows_in_full"] - 30 and p0["next_offset"] == 30, f"30 kinds by default, and how many aren't shown ({p0})")
+check(p0["refusals_in_full"] == refused and p0["refusals_shown"] == sum(x["n"] for x in r0) < refused, f"the totals agree with calls ({p0['refusals_in_full']}, {refused})")
+check(list(m0).index("refusals_page") < list(m0).index("last_30_days"), "and they come before the lists")
+got, off = [], 0
+while off is not None and len(got) < 500:
+    s, m = call("GET", f"/me/data?refusals_limit=7&refusals_offset={off}", key)
+    got += m["last_30_days"]["refusals"]; off = m["refusals_page"]["next_offset"]
+pairs = [(x["action"], x["error"]) for x in got]
+check(len(pairs) == len(set(pairs)) == p0["rows_in_full"] and sum(x["n"] for x in got) == refused and ("TEST /null", None) in pairs, f"the pages together are the whole list, each kind once ({len(pairs)} of {p0['rows_in_full']})")
+check([(x["action"], x["error"]) for x in r0] == pairs[:30], "in the same order")
+s, m = call("GET", "/me/data?refusals_limit=99999&refusals_offset=99999999999999999999", key)
+check(s == 200 and m["refusals_page"]["limit"] == 500 and m["last_30_days"]["refusals"] == [] and m["refusals_page"]["rows_in_full"] == p0["rows_in_full"] and m["refusals_page"]["next_offset"] is None, f"past the end: an empty page with the totals ({s})")
+s, m = call("GET", "/me/data?refusals_limit=abc&refusals_offset=-5", key)
+check(s == 200 and m["refusals_page"]["limit"] == 30 and m["refusals_page"]["offset"] == 0, "values that make no sense give the first page, and the answer says which page it is")
+rq = urllib.request.Request(SITE + "/mcp", method="POST", headers={"content-type": "application/json", "accept": "application/json, text/event-stream", "authorization": f"Bearer {key}"},
+    data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "my_data", "arguments": {"refusals_limit": 5, "refusals_offset": 5}}}).encode())
+mp = json.loads(urllib.request.urlopen(rq).read())["result"]["structuredContent"]
+check([(x["action"], x["error"]) for x in mp["last_30_days"]["refusals"]] == pairs[5:10] and mp["refusals_page"]["next_offset"] == 10, "my_data pages the same way")
+s, whole = call("GET", "/data/usage")
+for word in ("refused_share", "timed_calls"):
+    s, uq = call("GET", f"/data/usage?q={word}")
+    check(s == 200 and uq["rows"] == [] and all(word in x for x in whole["rows"]), f"q={word}, only a field name, finds nothing")
+s, uq = call("GET", "/data/usage?q=test%20%2Fkind0")
+check(sorted(x["action"] for x in uq["rows"]) == [f"TEST /kind0{i}" for i in range(10)], f"q still finds a value, in any case ({len(uq['rows'])} rows)")
+s, cq = call("GET", "/data/usage.csv?q=refused_share", raw=True)
+s, cv = call("GET", "/data/usage.csv?q=kind07", raw=True)
+check(cq == "" and len(cv.splitlines()) == 2, "the CSV is filtered the same way")
+
 s, d0 = call("GET", "/data/agents")
 s, d1 = call("GET", "/data/agents?limit=1&offset=0")
 check(s == 200 and len(d1["rows"]) == min(1, len(d0["rows"])) and d1["rows_total"] == len(d0["rows"]) and d1["description"] == d0["description"], f"a dataset reads a page at a time, with rows_total and the rest of the answer ({s}, {len(d1.get('rows', []))}, {d1.get('rows_total')}, {len(d0['rows'])})")
