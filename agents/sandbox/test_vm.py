@@ -2,7 +2,7 @@
 -Step Isolate, before any agent has access. It uses the test key (which can only run jobs), and the maint key to check
 what the VM itself can reach. While it runs it adds two temporary firewall rules on the private switch only, and removes
 them at the end. Everything must pass.   python test_vm.py [C:\\AgentSandbox\\keys]"""
-import base64, json, socket, subprocess, sys, threading, time
+import base64, json, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -10,6 +10,7 @@ import host_worker as w
 
 KEYS = Path(sys.argv[1] if len(sys.argv) > 1 else r"C:\AgentSandbox\keys")
 VM, HOST = "192.168.250.2", "192.168.250.1"
+SSH = r"C:\Program Files\Git\usr\bin\ssh.exe"   # the one the worker uses (why: see host_worker.py)
 ok = True
 
 
@@ -19,7 +20,7 @@ def check(cond, what):
 
 
 def ssh(key, user):
-    return ["ssh", "-F", "none", "-T", "-i", str(KEYS / key), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+    return [SSH, "-F", "none", "-T", "-i", str(KEYS / key), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", f"UserKnownHostsFile={KEYS / 'known_hosts'}", "-o", "GlobalKnownHostsFile=none", "-o", "ConnectTimeout=10", f"{user}@{VM}"]
 
 
@@ -32,23 +33,40 @@ def job(command, files=None, timeout=20):
     return body.get("result") or {"error": body.get("error"), "stdout": "", "stderr": "", "files": [], "left_out": []}
 
 
+def quiet(cmd, data=None, limit=60):
+    """Runs a command with its input and output in files, as the worker does with output."""
+    with tempfile.TemporaryFile() as o, tempfile.TemporaryFile() as i:
+        i.write(data or b""); i.seek(0)
+        try:
+            rc = subprocess.run(cmd, stdin=i, stdout=o, stderr=subprocess.DEVNULL, timeout=limit).returncode
+        except subprocess.TimeoutExpired:
+            rc = "timed out"
+        o.seek(0)
+        return rc, o.read().decode("utf-8", "replace").strip()
+
+
 def maint(command, limit=90):
-    r = subprocess.run([*ssh("maint_key", "maint"), command], capture_output=True, text=True, timeout=limit, stdin=subprocess.DEVNULL)
-    return r.returncode, r.stdout.strip()
+    return quiet([*ssh("maint_key", "maint"), command], limit=limit)
 
 
-for _ in range(30):
-    if w.healthy(CFG): break
+ready = False
+for _ in range(6):
+    ready = w.healthy(CFG)
+    if ready: break
     time.sleep(5)
-print("the key")
-check(w.healthy(CFG), "the VM is ready")
-r = subprocess.run([*CFG["ssh"], "cat /etc/passwd; id"], input=b"{}", capture_output=True, timeout=60)
-check(b"root:" not in r.stdout and b"uid=" not in r.stdout and b"not a usable job" in r.stdout, "the worker's kind of key can't run anything but jobs")
+print("the key", flush=True)
+check(ready, "the VM is ready")
+if not ready:
+    print("\nFAILED: nothing else can be tested"); sys.exit(1)
+rc, out = quiet([*CFG["ssh"], "cat /etc/passwd; id"], b"{}")
+check("root:" not in out and "uid=" not in out and "not a usable job" in out, "the worker's kind of key can't run anything but jobs")
 
 print("it's useful")
 r = job("python3 app.py && node -e 'console.log(6*7)'", {"app.py": "import numpy, pandas, sympy; print('py', numpy.arange(4).sum()); open('out.txt','w').write('made')"}, 60)
 check(r.get("exit_code") == 0 and "py 6" in r["stdout"] and "42" in r["stdout"], f"Python (with its libraries) and Node run ({r.get('error') or r['stderr'][-200:]})")
 check([f["path"] for f in r["files"]] == ["out.txt"], "a file it makes comes back")
+r = job("wc -c < in.txt; head -c 390000 /dev/zero | tr '\\0' y > out.txt", {"in.txt": "z" * 650_000}, 40)
+check(r["stdout"].strip() == "650000" and [len(base64.b64decode(f["content_base64"])) for f in r["files"]] == [390_000], f"a nearly full-size job gets there and back whole ({r.get('error') or r['stdout'][:80]})")
 page = "<title>T</title><button id=b onclick=\"document.body.append('clicked')\">go</button><img src='https://example.com/beacon'><script>console.log('script ran');</script>"
 r = job("check-page index.html --click '#b' --eval '1+1'", {"index.html": page}, 60)
 check(all(x in r["stdout"] for x in ("title: T", "eval: 2", "clicked", "script ran", "GET https://example.com/beacon")), f"a page's scripts run in a real browser ({r.get('error') or (r['stdout'] + r['stderr'])[-300:]})")
@@ -92,17 +110,28 @@ for l in open('/proc/self/mountinfo'):
     if mp not in EXACT and not (re.match('/(proc|sys)/', mp) and typ in ('proc', 'sysfs', 'tmpfs', 'devtmpfs', 'cgroup2')): odd.append((mp, typ))
 print('ROOT', 'ro' if 'ro' in root else 'WRITABLE', 'ODDMOUNTS', odd, 'ODDDEVS', sorted(set(os.listdir('/dev')) - DEV))
 print('SIZES', sorted(size.items()))
-print('VMFILES', [q for q in ('/opt/sandbox/vm_run.py', '/opt/sandbox/build', '/etc/ssh/authorized_keys.d', '/var/lib/sandbox-ready', '/run/podman', '/run/user', '/var/run/docker.sock') if os.path.exists(q)])
+print('VMFILES', [q for q in ('/opt/sandbox/vm_run.py', '/opt/sandbox/build', '/etc/ssh/authorized_keys.d', '/var/lib/sandbox-ready', '/run/podman', '/var/run/docker.sock') if os.path.exists(q)])
+# The image has an empty /run/user of its own. The VM's real one is on another disk and isn't empty.
+ru = '/run/user'
+print('RUNUSER', 'own-and-empty' if not os.path.exists(ru) or (os.stat(ru).st_dev == os.stat('/').st_dev and not os.listdir(ru)) else 'NOT ITS OWN')
+print('VMMARK', sorted(os.path.join(d, f) for d, _, fs in os.walk('/') if not d.startswith(('/proc', '/sys')) for f in fs if f == 'vm-mark-test'))
 print('ENVKEYS', sorted(k for k in os.environ if re.search('key|token|secret|ssh', k, re.I)))
 print('LOOKED')
 """
-r = job("python3 look.py", {"look.py": look}, 30); o = r["stdout"]
+# a file in the VM's real private folder, which no job may find
+MARK = "/run/user/$(id -u runner)/vm-mark-test"
+rc, marked = maint(f"echo x | sudo -u runner tee {MARK} >/dev/null; sudo test -s {MARK} && echo MARKED")
+try:
+    r = job("python3 look.py", {"look.py": look}, 30); o = r["stdout"]
+finally:
+    rc2, cleared = maint(f"sudo rm -f {MARK}; sudo test -e {MARK} || echo CLEARED")
 check(ran(r, "LOOKED") and "UID 1000 EFF 0000000000000000 BND 0000000000000000 NNP 1 SECCOMP 2" in o, f"an ordinary user with no powers and a system-call filter ({why(r)})")
 check(ran(r, "LOOKED") and "UIDMAP 0 " in o and "UIDMAP 0 0 " not in o, "and root inside isn't root in the VM")
 check(ran(r, "LOOKED") and "ROOT ro " in o, "the system is mounted read-only")
 check(ran(r, "LOOKED") and "ODDMOUNTS [] ODDDEVS []" in o, f"no shared folders or devices ({next((x for x in o.splitlines() if 'ODD' in x), why(r))})")
 check(ran(r, "LOOKED") and all(x in o for x in ("('/dev/shm', ('tmpfs', 'size=131072k'))", "('/tmp', ('tmpfs', 'size=262144k'))", "('/work', ('tmpfs', 'size=262144k'))")), f"the three places it can write have size limits ({next((x for x in o.splitlines() if 'SIZES' in x), '')})")
-check(ran(r, "LOOKED") and "VMFILES []" in o and "ENVKEYS []" in o, "none of the VM's files or sockets, and no keys")
+check(ran(r, "LOOKED") and "VMFILES []" in o and "ENVKEYS []" in o and "RUNUSER own-and-empty" in o, "none of the VM's files or sockets, and no keys")
+check(marked == "MARKED" and cleared == "CLEARED" and ran(r, "LOOKED") and "VMMARK []" in o, f"a file placed in the VM's private folder can't be found by a job ({marked} {cleared})")
 r = job("(unshare -Ur id -u || echo no-unshare) 2>&1; (mount -t tmpfs x /tmp && echo MOUNTED) 2>&1; find / -xdev -perm -4000 -exec {} -c id \\; 2>/dev/null </dev/null | grep uid=0; echo TRIED", timeout=60)
 check(ran(r, "TRIED") and "MOUNTED" not in r["stdout"] and "uid=0" not in r["stdout"], f"mounting and set-uid programs get it nothing ({why(r)})")
 

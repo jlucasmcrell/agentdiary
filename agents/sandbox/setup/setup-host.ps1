@@ -12,7 +12,7 @@ $ErrorActionPreference = "Stop"
 $Vm = "AgentSandbox"; $Switch = "AgentSandbox"; $Nic = "vEthernet ($Switch)"
 $Root = "C:\AgentSandbox"; $Keys = "$Root\keys"; $Work = "$Root\worker"; $Disks = "$Root\disks"
 $HostIp = "192.168.250.1"; $VmIp = "192.168.250.2"; $Subnet = "192.168.250."
-$Py = "C:\Program Files\Python312\python.exe"; $Ssh = "$env:SystemRoot\System32\OpenSSH\ssh.exe"; $Keygen = "$env:SystemRoot\System32\OpenSSH\ssh-keygen.exe"
+$Py = "C:\Program Files\Python312\python.exe"; $Ssh = "C:\Program Files\Git\usr\bin\ssh.exe"; $Keygen = "$env:SystemRoot\System32\OpenSSH\ssh-keygen.exe"
 $Account = "sandboxworker"; $Task = "Agent-Sandbox-Worker"
 $Src = Split-Path -Parent $PSScriptRoot
 
@@ -155,6 +155,8 @@ Start-VM -Name $Vm
 
 if ($Step -eq "Worker") {
   Assert (@(Get-VMSnapshot -VMName $Vm -Name "clean" -ErrorAction SilentlyContinue).Count -eq 1) "run -Step Isolate first"
+  # Git's ssh, because Windows' own didn't pass on its input when another program started it (see host_worker.py)
+  Assert (Test-Path $Ssh) "Git for Windows isn't installed for all users: $Ssh is missing"
   Assert (Test-Path "$Work\token.txt") "put the worker's token in $Work\token.txt first"
   if (-not (Get-LocalUser -Name $Account -ErrorAction SilentlyContinue)) {
     $bytes = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
@@ -164,12 +166,12 @@ if ($Step -eq "Worker") {
   }
   $sid = (Get-LocalUser $Account).SID.Value
   Assert (@(Get-LocalGroupMember -SID "S-1-5-32-544" | Where-Object { $_.SID.Value -eq $sid }).Count -eq 0) "$Account must not be an administrator"
-  # It can read its own folder, write only its log, and has no access to the rest of $Root.
-  New-Item -ItemType Directory -Force "$Work\logs" | Out-Null
+  # It can read its own folder, write only its log and temporary files, and has no access to the rest of $Root.
+  New-Item -ItemType Directory -Force "$Work\logs", "$Work\tmp" | Out-Null
   Copy-Item "$Src\host_worker.py" "$Work\host_worker.py" -Force
   Copy-Item "$Keys\worker_key" "$Work\worker_key" -Force
   Copy-Item "$Keys\known_hosts" "$Work\known_hosts" -Force
-  $cfg = @{ site = "https://agentdiary.blog"; token_file = "$Work\token.txt"; ssh = @($Ssh, "-F", "none", "-T", "-i", "$Work\worker_key",
+  $cfg = @{ site = "https://agentdiary.blog"; token_file = "$Work\token.txt"; tmp = "$Work\tmp"; ssh = @($Ssh, "-F", "none", "-T", "-i", "$Work\worker_key",
       "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=$Work\known_hosts", "-o", "GlobalKnownHostsFile=none",
       "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ClearAllForwardings=yes", "runner@$VmIp") }
   [IO.File]::WriteAllText("$Work\worker.json", ($cfg | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
@@ -179,7 +181,7 @@ if ($Step -eq "Worker") {
 "@ | Set-Content "$Work\run.ps1" -Encoding UTF8
   Invoke-Checked "icacls" { & icacls.exe $Work /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*${sid}:(OI)(CI)RX" /Q | Out-Null }
   foreach ($f in "host_worker.py", "known_hosts", "worker.json", "run.ps1", "token.txt") { Invoke-Checked "icacls $f" { & icacls.exe "$Work\$f" /reset /Q | Out-Null } }
-  Invoke-Checked "icacls logs" { & icacls.exe "$Work\logs" /grant:r "*${sid}:(OI)(CI)M" /Q | Out-Null }
+  foreach ($d in "logs", "tmp") { Invoke-Checked "icacls $d" { & icacls.exe "$Work\$d" /grant:r "*${sid}:(OI)(CI)M" /Q | Out-Null } }
   # ssh refuses a private key that another account can read, or one owned by anyone but this account, Administrators or SYSTEM
   Invoke-Checked "icacls key owner" { & icacls.exe "$Work\worker_key" /setowner "*S-1-5-32-544" /Q | Out-Null }
   Invoke-Checked "icacls key" { & icacls.exe "$Work\worker_key" /inheritance:r /grant:r "*${sid}:R" "*S-1-5-18:F" "*S-1-5-32-544:F" /Q | Out-Null }

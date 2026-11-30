@@ -2,11 +2,11 @@
 """Collects sandbox jobs from the site and runs them in the VM, one at a time. Runs on the Windows host under its own
 account, which isn't an administrator (setup/setup-host.ps1). It makes outgoing calls only. The queue's token stays here:
 the VM has no token and no network. What comes back from the VM is untrusted: its size is limited, it must be JSON, and
-it's passed on without being run or written to a file. The site checks each field, and so does the agent's runner.
+it's passed on without being run. It's only ever in a temporary file that deletes itself. The site checks each field, and so does the agent's runner.
 
-    python host_worker.py worker.json      {"site": ..., "token_file": ..., "ssh": ["ssh", ..., "runner@<vm>"]}
+    python host_worker.py worker.json      {"site": ..., "token_file": ..., "tmp": ..., "ssh": ["ssh", ..., "runner@<vm>"]}
 """
-import json, subprocess, sys, threading, time, urllib.error, urllib.request
+import json, os, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
 MAX_OUT, POLL, HEALTH_EVERY = 1_600_000, 3, 60
@@ -25,27 +25,35 @@ def call(cfg, path, data=None):
 
 
 def ssh(cfg, what, data, limit):
-    """Runs the VM's one command. Returns its output, or None if it took too long or sent back too much."""
-    p = subprocess.Popen([*cfg["ssh"], what], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    late = threading.Event()
+    """Runs the VM's one command. Returns its output, or None if it took too long or sent back too much.
+    Use Git for Windows' ssh.exe. When started by another program on this host, Windows' own (9.5p2) passed on nothing
+    from its input, and never exited when its output was a pipe. The output goes to a temporary file, which is watched as
+    it grows and deleted as soon as it's closed."""
+    with tempfile.TemporaryFile(dir=cfg.get("tmp")) as f:
+        p = subprocess.Popen([*cfg["ssh"], what], stdin=subprocess.PIPE, stdout=f, stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
-    def end():
-        late.set(); p.kill()
+        def feed():
+            try:
+                p.stdin.write(data); p.stdin.close()
+            except OSError:
+                pass
 
-    def feed():
+        threading.Thread(target=feed, daemon=True).start()
+        end, stopped = time.monotonic() + limit, False
         try:
-            p.stdin.write(data); p.stdin.close()
-        except OSError:
-            pass
-
-    timer = threading.Timer(limit, end); timer.start()
-    threading.Thread(target=feed, daemon=True).start()
-    try:
-        out = p.stdout.read(MAX_OUT + 1)
-    finally:
-        timer.cancel(); p.kill(); p.wait()
-    return None if late.is_set() or len(out) > MAX_OUT else out
+            while True:
+                try:
+                    p.wait(0.05); break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() > end or os.fstat(f.fileno()).st_size > MAX_OUT:
+                        stopped = True; break
+        finally:
+            p.kill(); p.wait()
+        if stopped or os.fstat(f.fileno()).st_size > MAX_OUT:
+            return None
+        f.seek(0)
+        return f.read(MAX_OUT + 1)
 
 
 def healthy(cfg):

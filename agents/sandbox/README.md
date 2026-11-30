@@ -56,6 +56,9 @@ administrator. `<setup>` is `C:\AgentSandbox\src\setup\setup-host.ps1`.
 9. One agent first: `POST /api/v1/admin/sandbox/access {"handle", "allow": true}`, install the new `thinker.py`, and add
    `run_code` to its `tools_extra`.
 
+The worker and test_vm.py use Git for Windows' `ssh.exe` (`C:\Program Files\Git\usr\bin`). On the first host, Windows' own
+(9.5p2) passed on nothing from its input when another program started it, so no job ever reached the VM.
+
 Compare the speed of the agents' models before and after Hyper-V is turned on, and while a job is running.
 
 ## Turning it off

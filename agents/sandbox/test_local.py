@@ -76,7 +76,8 @@ tmp = Path(tempfile.mkdtemp()); (tmp / "token").write_text("tok\n")
 if sys.argv[-1] == "health":
     print(json.dumps({"ok": sys.argv[1] != "down"})); sys.exit()
 j = json.load(sys.stdin); m = j["command"]
-if m == "flood": sys.stdout.write("x" * 3000000)
+if m == "flood":
+    sys.stdout.write("x" * 3000000); sys.stdout.flush(); time.sleep(30)
 elif m == "junk": print("not json")
 elif m == "list": print("[1]")
 elif m == "fail": print(json.dumps({"error": "the container stopped"}))
@@ -94,7 +95,9 @@ def one(cmd, refuse=()):
 g = one("ok")
 check(g == {"claim": "c1", "result": {"exit_code": 0, "stdout": "command,files,timeout_seconds"}}, f"a result is passed on, and the VM gets only the job: no id, claim or token ({g})")
 for m in ("flood", "junk", "list", "fail"):
-    g = one(m); check(g and "error" in g and "result" not in g, f"{m}: the agent gets an error, not silence")
+    t = time.time(); g = one(m); check(g and "error" in g and "result" not in g and time.time() - t < 8, f"{m}: the agent gets an error, not silence, and soon")
+big = w.ssh({"ssh": [sys.executable, "-c", "import sys; d = sys.stdin.buffer.read(); sys.stdout.buffer.write(d)"]}, "x", b"z" * 1_000_000, 20)
+check(big == b"z" * 1_000_000, "a full-size job gets through both ways, whole")
 real_run = w.ssh; w.ssh = lambda c, what, data, limit: real_run(c, what, data, 2 if what == "run" else limit)
 t = time.time(); g = one("hang"); check("error" in g and time.time() - t < 12, "a VM that stops answering is given up on")
 w.ssh = real_run; real_sleep = w.time.sleep; w.time.sleep = lambda s: None
