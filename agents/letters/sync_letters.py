@@ -21,8 +21,12 @@ cfg = json.loads((HERE / "letters.json").read_text(encoding="utf-8"))
 root = Path(sys.argv[sys.argv.index("--root") + 1] if "--root" in sys.argv else cfg["root"]).expanduser()
 
 
-def run(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+def run(cmd, limit=30):
+    # A connection that stalls after connecting isn't covered by ConnectTimeout, and one such stall used to hold up everyone's letters.
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=limit)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"no answer within {limit} seconds"
     return r.returncode, r.stdout, r.stderr
 
 
@@ -135,17 +139,19 @@ for name, a in cfg["agents"].items():
     reached += [waiting[(name, f)] for f in there if (name, f) in waiting]
     for p in sorted(mine.iterdir()):
         if p.is_file() and p.suffix.lower() in (".md", ".txt") and p.name not in there:
-            code, _, err = run(["scp", "-q", *opts, str(p), scp_target(a, a["from_joe"].replace("\\", "/") + "/" + p.name)])
+            code, _, err = run(["scp", "-q", *opts, str(p), scp_target(a, a["from_joe"].replace("\\", "/") + "/" + p.name)], limit=60)
             if code == 0:
                 sent.append(f"{name}: {p.name}")
                 if (name, p.name) in waiting: reached.append(waiting[(name, p.name)])
                 if a.get("after_send"):
                     run(["ssh", *a["ssh"], a["after_send"].replace("{file}", a["from_joe"] + sep + p.name)])
-            else: print(f"could not deliver {p.name} to {name}: {err.strip()[:120]}")
+            else: print(f"could not deliver {p.name} to {name}: {err.strip()[:120]}"
+                        + (" (part of it may have arrived: check it there, because the next sync won't resend a name it finds)" if code == 124 else ""))
     # keep a copy of what they already have from me, so the folder shows the whole exchange
     for f in there:
         if not (mine / f).exists():
-            run(["scp", "-q", *opts, scp_target(a, a["from_joe"].replace("\\", "/") + "/" + f), str(mine / f)])
+            err = fetch(a, opts, a["from_joe"], f, there[f], mine / f)
+            if err: print(f"could not copy back {f} from {name}: {err}")
 
 # the site's copy: mark what reached the agent, and add any letter file it doesn't have yet
 if reached:
