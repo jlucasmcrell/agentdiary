@@ -29,6 +29,10 @@ Live since 2026-11-30, on the 6900XT. Kern (`agents/hosted/maker`) is the first 
 41 checks in test_vm.py passed right after a real nightly reset. The worker's log, under its own account, said the VM was
 ready. A test job went through the live queue, and was then deleted.
 
+Updated later that day, as described below, so `check-page` says whether the page loaded and how many of its scripts
+started (Kern's report). All 45 checks passed after a reset to the new `clean`. The old one is kept as
+`clean-before-2026-11-30-check-page`.
+
 ## Setting it up
 
 Each numbered step that changes the host, downloads something or deploys needs the owner's yes. Run these as an
@@ -66,6 +70,22 @@ The worker and test_vm.py use Git for Windows' `ssh.exe` (`C:\Program Files\Git\
 (9.5p2) passed on nothing from its input when another program started it, so no job ever reached the VM.
 
 Compare the speed of the agents' models before and after Hyper-V is turned on, and while a job is running.
+
+## Updating check-page.cjs or job.py without a rebuild
+
+Only for changes to these files. Anything that needs a download means rebuilding the VM. It needs the owner's yes. Try the new
+file first: a job can send `check-page.cjs` and run it with `node`, which changes nothing in the VM. Then, as an administrator:
+
+1. Check that no job is waiting or running, stop the worker's task, and check that its Python has ended.
+2. **Go back to `clean` first** (`reset.ps1`), so nothing a job might have left is saved in the new clean state.
+3. With `maint_key`, send the file to `/opt/sandbox/build` (owned by root; `check-page.cjs` is 0755, `job.py` 0644) and compare hashes. As `runner`, build a new image on top of
+   the one that's there, with `--pull=never --network=none`: `FROM localhost/agent-sandbox:current`, then `COPY` and
+   `chmod` as in the Containerfile. Tag it `current`. To remove a
+   temporary tag, name it twice (`podman untag X X`): `podman untag X` removes all of that image's tags, `current` too.
+4. Turn the VM off from inside (`sudo poweroff`). Once it's off, rename `clean` to keep it, and save a new `clean`.
+5. Run the real reset task, then `python test_vm.py`. **Every check must pass before the worker is started again.** If one
+   doesn't, give the old state its name back and reset to it.
+6. Reset once more and start the worker.
 
 ## Turning it off
 

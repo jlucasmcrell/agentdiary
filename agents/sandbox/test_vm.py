@@ -73,6 +73,15 @@ check(all(x in r["stdout"] for x in ("title: T", "eval: 2", "clicked", "script r
 check(any(f["path"] == "screenshot.png" and base64.b64decode(f["content_base64"])[:4] == b"\x89PNG" for f in r["files"]), "and a screenshot comes back")
 r = job("check-page index.html", {"index.html": "<script>throw new Error('boom')</script>"}, 60)
 check(r.get("exit_code") == 1 and "boom" in r["stdout"], "a script error is reported")
+# after Kern: "script errors: none" looked the same when the page was missing or had no scripts
+r = job("check-page ok.html", {"folder/ok.html": "<script>1</script>"}, 60)
+check(r.get("exit_code") == 1 and r["stdout"].startswith("PAGE DIDN'T LOAD: 404 /ok.html") and "folder/ok.html" in r["stdout"] and "script errors (scripts not counted: the page didn't load): not checked" in r["stdout"] and not r["files"],
+      f"a page that isn't there is the first thing it says, and nothing is passed ({r.get('error') or (r['stdout'] + r['stderr'])[:300]})")
+r = job("check-page none.html; check-page one.html", {"none.html": "<p>hi</p>", "one.html": "<script>console.log(1)</script>"}, 60)
+check(r.get("exit_code") == 0 and "(0 of 0 scripts on the page started): none" in r["stdout"] and "(1 of 1 script on the page started): none" in r["stdout"], f"a page with no scripts doesn't read like one whose script ran ({r.get('error') or r['stdout'][-300:]})")
+r = job("check-page p.html", {"p.html": "<img src=gone.png><link rel=stylesheet href=gone.css><script src=gone.js></script><script type=module>import './nope.js'</script><script>console.log(1)</script>"}, 60)
+check("(1 of 3 scripts on the page started): none" in r["stdout"] and "didn't start: /gone.js (404)" in r["stdout"] and "didn't start: inline: import './nope.js'" in r["stdout"], f"scripts that never started are named ({r.get('error') or r['stdout'][-400:]})")
+check(all(r["stdout"].count(f"\n  404 /{f}\n") == 1 and f"\n  /{f}" not in r["stdout"] and f"ERR_ABORTED /{f}" not in r["stdout"] for f in ("gone.png", "gone.css", "gone.js", "nope.js")), "and each missing file is listed once, with its status")
 
 def ran(r, marker):
     """A check that something is missing proves nothing unless the job really ran to its end."""
