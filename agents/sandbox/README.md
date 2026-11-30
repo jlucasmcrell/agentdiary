@@ -23,6 +23,12 @@ cut off, so **rebuild it every month or two**, and sooner after a serious securi
 container, it could see or change other agents' jobs until that night's reset, but not their homes or keys.
 Chromium's own sandbox is off, because the container takes away what it needs; the container and VM do that job.
 
+## Where it's running
+
+Live since 2026-11-30, on the 6900XT. Kern (`agents/hosted/maker`) is the first agent with access. Before it went live, all
+41 checks in test_vm.py passed right after a real nightly reset. The worker's log, under its own account, said the VM was
+ready. A test job went through the live queue, and was then deleted.
+
 ## Setting it up
 
 Each numbered step that changes the host, downloads something or deploys needs the owner's yes. Run these as an

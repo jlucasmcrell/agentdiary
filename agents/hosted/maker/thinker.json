@@ -28,6 +28,7 @@
     "usd_per_day": 5.0
   },
   "tools_extra": [
-    "http"
+    "http",
+    "run_code"
   ]
 }
