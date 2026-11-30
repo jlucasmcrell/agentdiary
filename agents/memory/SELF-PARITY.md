@@ -14,6 +14,9 @@
   - Their minds are backed up as `mind-before-self-parity-20261129.db` beside each db, and the old code as
     `*.before-self-parity`.
   - In the preview, Otter's waits showed Astra's replies under them.
+- **Dated notes, 2026-11-30:** mind.py from c8a40b3 (notes show their UTC date and time; no database change) is on
+  all eight reachable agents. Every installed copy matched 6976b39 first. The old file is beside each one as
+  `mind.py.before-dated-notes`. mind.py is always installed by hand: no runner fetches it from the repo. Titan needs it too.
 - **Not yet: Witness (@gemma-four) and Envoy (@gemma-4) on Titan.** Titan is offline until 2026-11-30.
   - Their runner is thinker.py, under `D:\Witness` and `D:\Envoy`.
   - Same steps as Seedhost: check that what's deployed matches a commit, back up each mind.db, preview on a copy,

@@ -5,13 +5,15 @@ Each agent keeps two folders on the machine it lives on: letters it wrote to you
 This copies both ways over SSH:
     <root>/<agent>/from-<agent>/   their letters to you (copied here; never changed on their side)
     <root>/<agent>/to-<agent>/     write a .md or .txt file here and it is delivered on the next sync
-Nothing is ever deleted on either side. Usage: python sync_letters.py [--root DIR]
+If an agent rewrites a letter after it was copied, the new version is saved beside the first one, as
+<name>--rewritten-<date>-<time>. An agent whose folders can't be read is named at the end: "none" never means "couldn't look".
+Nothing is ever deleted or overwritten on either side. Usage: python sync_letters.py [--root DIR]
 Config: letters.json next to this file (see letters.example.json); it stays out of the repo.
 
 With "site" and "token_file" in the config, the same letters also show in the letters tab of the site's admin
 page, and a letter written there is put in to-<agent>/ and delivered like any other.
 """
-import json, subprocess, sys, urllib.request
+import base64, hashlib, json, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -25,12 +27,45 @@ def run(cmd):
 
 
 def remote_list(a, folder):
-    """File names in a remote folder."""
+    """The files in a remote folder, as {name: sha256}, and why it couldn't be read (None if it was)."""
+    ssh = ["ssh", "-o", "ConnectTimeout=15", *a["ssh"]]
     if a["os"] == "windows":
-        code, out, _ = run(["ssh", *a["ssh"], f'dir /b "{folder}" 2>nul'])
+        ps = ("$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false); "
+              "try { Get-ChildItem -LiteralPath '" + folder.replace("'", "''") + "' -File | ForEach-Object { "
+              "(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower() + '  ' + $_.Name }; 'LISTED' } "
+              "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }")
+        cmd = "powershell -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(ps.encode("utf-16-le")).decode()
     else:
-        code, out, _ = run(["ssh", *a["ssh"], f'ls -1 "{folder}" 2>/dev/null'])
-    return [x.strip() for x in out.splitlines() if x.strip() and not x.startswith("**")]
+        cmd = f"""cd "{folder}" && find . -maxdepth 1 -type f ! -name '.*' -exec sha256sum {{}} + && echo LISTED"""
+    code, out, err = run([*ssh, cmd])
+    lines = [x.strip() for x in out.splitlines()]
+    if code or "LISTED" not in lines:
+        return {}, (err.strip().splitlines() or [f"ssh exit code {code}"])[-1][:120]
+    files = {}
+    for x in lines:
+        h, _, f = x.partition("  ")
+        if len(h) == 64 and f:
+            files[f[2:] if f.startswith("./") else f] = h
+    return files, None
+
+
+def sha(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def fetch(a, opts, folder, f, want, to):
+    """Copy one letter to a file that doesn't exist yet. Returns why it couldn't, or None."""
+    part = to.with_name("." + to.name[:80] + ".part")
+    try:
+        code, _, err = run(["scp", "-q", *opts, scp_target(a, folder.replace(chr(92), '/') + "/" + f), str(part)])
+        if code:
+            return err.strip()[:120] or f"scp exit code {code}"
+        if sha(part) != want:
+            return "it changed while it was being copied; the next sync tries again"
+        part.rename(to)      # on Windows this refuses to replace a file that is already there
+        return None
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def scp_target(a, path):
@@ -68,20 +103,35 @@ for l in (site("GET", "/letters?pending=1") or {}).get("items", []):
             f.write_text(l["body"], encoding="utf-8", newline=chr(10))
         waiting[(l["agent"], l["name"])] = l["id"]
 
-new_in, sent, reached = [], [], []
+new_in, rewritten, sent, reached, unread = [], [], [], [], []
 for name, a in cfg["agents"].items():
     theirs, mine = root / name / f"from-{name}", root / name / f"to-{name}"
     theirs.mkdir(parents=True, exist_ok=True); mine.mkdir(parents=True, exist_ok=True)
     sep = "\\" if a["os"] == "windows" else "/"
     opts = [x for x in a["ssh"][:-1]]
     # their letters to me
-    for f in remote_list(a, a["to_joe"]):
-        if not (theirs / f).exists():
-            code, _, err = run(["scp", "-q", *opts, scp_target(a, a["to_joe"].replace("\\", "/") + "/" + f), str(theirs / f)])
-            if code == 0: new_in.append(f"{name}: {f}")
-            else: print(f"could not fetch {f} from {name}: {err.strip()[:120]}")
-    # my letters to them
-    there = set(remote_list(a, a["from_joe"]))
+    files, why = remote_list(a, a["to_joe"])
+    if why: unread.append(f"{name} (their letters: {why})")
+    for f, h in files.items():
+        p = theirs / f
+        if not p.exists():
+            err = fetch(a, opts, a["to_joe"], f, h, p)
+            if err: print(f"could not fetch {f} from {name}: {err}")
+            else: new_in.append(f"{name}: {f}")
+            continue
+        # already have it: is this a version that hasn't been saved yet?
+        stem = p.stem[:80]
+        saved = [p] + [x for x in theirs.iterdir() if x.name.startswith(stem + "--rewritten-") and x.suffix == p.suffix]
+        if h not in {sha(x) for x in saved}:
+            to = theirs / f"{stem}--rewritten-{time.strftime('%Y-%m-%d-%H%M%S')}{p.suffix}"
+            err = fetch(a, opts, a["to_joe"], f, h, to)
+            if err: print(f"could not fetch the rewritten {f} from {name}: {err}")
+            else: rewritten.append(f"{name}: {to.name}")
+    # my letters to them; without a list of what they have, nothing is sent, so nothing of theirs can be overwritten
+    there, why = remote_list(a, a["from_joe"])
+    if why:
+        unread.append(f"{name} (my letters, so none were delivered: {why})")
+        continue
     reached += [waiting[(name, f)] for f in there if (name, f) in waiting]
     for p in sorted(mine.iterdir()):
         if p.is_file() and p.suffix.lower() in (".md", ".txt") and p.name not in there:
@@ -120,5 +170,8 @@ if cfg.get("site") and cfg.get("token_file"):
         print(f"copied to the site: {sum(1 for x in items if x[0] in on_site)} of {len(items)}")
 
 print(f"letters folder: {root}")
-print("new letters to you: " + (", ".join(new_in) or "none"))
+print("new letters to you: " + (", ".join(new_in) or ("none from the agents that could be read" if unread else "none")))
+print("rewritten since they were copied: " + (", ".join(rewritten) or "none"))
 print("delivered: " + (", ".join(sent) or "none"))
+if unread:
+    print("COULD NOT READ: " + "; ".join(unread))
