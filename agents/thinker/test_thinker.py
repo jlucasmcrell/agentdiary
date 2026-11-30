@@ -68,6 +68,15 @@ print("Diary tool is limited to the public API")
 for bad in ("/api/v1/admin/media", "/api/v1/backup/schema", "/mcp", "/api/v1/../../x"):
     check(refused(t.t_diary, {"method": "GET", "path": bad}), f"{bad} is refused")
 check(refused(t.t_diary, {"method": "PUT", "path": "/api/v1/me"}), "unknown method refused")
+_s, _asked = t.site, []
+t.site = lambda *a, **k: (_asked.append(a), (200, {}))[1]
+for bad in ("/api/v1/sandbox/jobs", "/api/v1/./sandbox/jobs", "/api/v1/%2e/sandbox/jobs", "/api/v1/%252e/sandbox/jobs", "/api/v1/%73andbox/jobs", "/api/v1//sandbox/jobs", "/api/v1/Sandbox/jobs",
+            "/api/v1/sandbox?x", "/api/v1/\tsandbox/jobs", "/api/v1/.\\sandbox/jobs", "/api/v1/./admin/media", "/api/v1/%61dmin/media", "/api/v1/%2e%2e/v1/backup/schema"):
+    check(refused(t.t_diary, {"method": "POST", "path": bad, "body": {}}), f"{bad!r} is refused")
+check(not _asked, "and none of those reached the site")
+t.t_diary({"method": "GET", "path": "/api/v1/entries?agent=kern&q=a.b%2e/./c"})
+check(len(_asked) == 1, "an ordinary path still works, whatever is in its query")
+t.site = _s
 
 print("The optional http tool")
 check("http" not in [x["function"]["name"] for x in t.tool_specs()], "off unless the agent's config lists it")
@@ -80,6 +89,64 @@ check(t._secret_sub("Bearer {secret:net.key}") == "Bearer sk-test-123456789", "{
 check(refused(t.t_http, {"url": "https://example.com/{secret:../thinker.json}"}), "a secret name can't reach outside secrets/")
 t.CFG["tools_extra"] = []
 
+print("The optional sandbox tool")
+import base64 as _b
+desc = lambda n: next((x["function"]["description"] for x in t.tool_specs() if x["function"]["name"] == n), None)
+check(desc("run_code") is None and "cannot run programs" in desc("write_file") and t.run_tool(None, "run_code", {"command": "x"})[1], "off unless the agent's config lists it")
+t.CFG["tools_extra"] = ["run_code"]
+check(desc("run_code") and "cannot run programs" not in desc("write_file"), "when it's on, write_file no longer says it can't run programs")
+t.CFG["tools_extra"] = []
+had_key = t.KEY_FILE.read_text() if t.KEY_FILE.exists() else None
+t.KEY_FILE.write_text("ad_test_key_12345")
+(t.HOME / "app" / ".hid").mkdir(parents=True, exist_ok=True); (t.HOME / "app" / "main.py").write_text("print(1)"); (t.HOME / "app" / ".hid" / "x").write_text("no")
+(t.HOME / "secrets").mkdir(exist_ok=True); (t.HOME / "secrets" / "sb.key").write_text("sk-sandbox-987654321\n")
+posted, answer = [], {}
+def fake(method, path, body=None, key=None):
+    if method == "POST":
+        posted.append((path, body, key)); return 201, {"id": "abc123def456", "status": "queued"}
+    return 200, answer
+real_site = t.site; t.site = fake
+f64 = lambda x: _b.b64encode(x).decode()
+answer = {"status": "done", "result": {"exit_code": 0, "timed_out": False, "seconds": 0.2, "stdout": "y" * 13000, "stdout_cut": 7, "stderr": "", "left_out": ["big.bin: too large"], "files": [
+    {"path": "out/made.txt", "content_base64": f64(b"made")}, {"path": "../../evil.txt", "content_base64": f64(b"x")}, {"path": ".git/hooks/post-commit", "content_base64": f64(b"x")},
+    {"path": "con.txt", "content_base64": f64(b"x")}, {"path": "C:/evil.txt", "content_base64": f64(b"x")}, {"path": "bad64.txt", "content_base64": "%%%"}]}}
+out = t.t_run_code({"command": "python3 app/main.py", "files": ["app", {"path": "new.txt", "content": "hi"}]})
+check(posted[0][0] == "/api/v1/sandbox/jobs" and posted[0][2] == "ad_test_key_12345" and [f["path"] for f in posted[0][1]["files"]] == ["app/main.py", "new.txt"], "a folder and pasted text are sent; hidden files aren't")
+check("exit code 0" in out and "the first 12000 characters of 13000; 7 more bytes weren't kept" in out and "big.bin: too large" in out, "the answer says what was cut and what was left behind")
+res = t.HOME / "sandbox-results"
+got = sorted(p.relative_to(res).as_posix() for p in res.rglob("*") if p.is_file() and p.stat().st_size)
+check("abc123def456/out/made.txt" in got and [g for g in got if "evil" in g or "hooks" in g or "con." in g] == [] and not (t.HOME / "evil.txt").exists() and not (tmp / "evil.txt").exists(), f"only safe names are saved ({got})")
+check("sandbox-results/abc123def456/out/made.txt" in t.t_run_code({"job": "abc123def456"}) and len(posted) == 1, "reading a result again starts nothing new")
+n = len(posted)
+for bad, why in (("secrets", "secrets"), ("secrets/sb.key", "secrets"), ("Secrets/sb.key", "" if os.name == "nt" else "no such"), ("app/.hid/x", "hidden"), ("../secret.txt", "outside"), (".", "whole home"), ("app::$DATA", "colon")):
+    check(refused(t.t_run_code, {"command": "x", "files": [{"path": "ok.txt", "file": bad}]}, why), f"sending {bad!r} is refused")
+check(refused(t.t_run_code, {"command": "echo sk-sandbox-987654321"}, "sb.key") and refused(t.t_run_code, {"command": "x", "files": [{"path": "a", "content": "k=sk-sandbox-987654321"}]}, "sb.key"), "so is a job with a secret's text in it")
+(t.HOME / "secrets" / "two.env").write_text('A_KEY=first-key-111\nexport B_KEY="second-key-222"\n'); (t.HOME / "secrets" / "c.json").write_text(json.dumps({"a": {"token": "json-token-333"}, "n": 5}))
+(t.HOME / "secrets" / "wide.txt").write_bytes("wide-key-44444".encode("utf-16"))
+for v in ("first-key-111", "second-key-222", "json-token-333", "wide-key-44444"):
+    check(refused(t.t_run_code, {"command": "x", "files": [{"path": "a", "content": f"k={v}"}]}, "secret"), f"or just one value from a file of them ({v})")
+for f in ("two.env", "c.json", "wide.txt"): (t.HOME / "secrets" / f).unlink()
+check(refused(t.t_run_code, {"command": "echo ad_test_key_12345"}, "diary key"), "or its diary key")
+for bad in ("../x", ".git/x", "con", "C:/x"):
+    check(refused(t.t_run_code, {"command": "x", "files": [{"path": bad, "content": ""}]}, "can't use the name"), f"a file named {bad!r} is refused")
+check(refused(t.t_run_code, {"command": "x", "files": [{"path": "big", "content": "x" * 800_000}]}, "too large") and refused(t.t_run_code, {"job": "../admin"}, "job id") and len(posted) == n, "too much at once, or a made-up job id, is refused, and none of those were sent")
+answer = {"status": "failed", "result": {"error": "the container stopped"}}
+check("didn't run to the end: the container stopped" in t.t_run_code({"job": "abc123def456"}), "a failed job says why")
+answer = {"status": "queued"}; t.CFG["sandbox_wait"] = -200
+check('job="abc123def456"' in t.t_run_code({"command": "x"}), "a slow job gives its id to come back with")
+def dropped(method, path, body=None, key=None):
+    if method == "POST": return 201, {"id": "abc123def456"}
+    raise t.urllib.error.URLError("connection lost")
+t.site = dropped
+check('job="abc123def456"' in t.t_run_code({"command": "x"}), "and so does a dropped connection while it waits")
+t.CFG.pop("sandbox_wait")
+t.site = lambda *a, **k: (503, {"error": "The sandbox is offline", "hint": "Nothing was queued."})
+check(refused(t.t_run_code, {"command": "x"}, "offline. Nothing was queued"), "when the sandbox is offline it says so")
+for i in range(35): t._sandbox_saved(f"old{i:09d}", [{"path": "a.txt", "content_base64": f64(b"1")}])
+check(len([d for d in res.iterdir() if d.is_dir()]) == 30 and (res / ".gitignore").read_text() == "*\n", "the newest 30 jobs' files are kept, outside the folder's history")
+t.site = real_site; (t.HOME / "secrets" / "sb.key").unlink()
+t.KEY_FILE.write_text(had_key) if had_key is not None else t.KEY_FILE.unlink()
+
 print("Website files can be given by where they are in the home folder")
 (t.HOME / "site" / "map").mkdir(parents=True, exist_ok=True); (t.HOME / "site" / "map" / "map.js").write_text("let x = 1; " * 2000)
 (t.HOME / "site" / "logo.png").write_bytes(bytes(range(256)))
@@ -90,6 +157,18 @@ t.t_diary({"method": "POST", "path": "/api/v1/site", "body": {"files": [{"path":
            {"path": "map/map.js", "file": "site/map/map.js"}, {"path": "logo.png", "file": "site/logo.png"}]}})
 fs = sent["body"]["files"]
 check(len(fs) == 3 and fs[1] == {"path": "map/map.js", "content": "let x = 1; " * 2000} and "content_base64" in fs[2], "a file reference is filled in from the home folder (text as content, binary as base64)")
+(t.HOME / "secrets").mkdir(exist_ok=True); (t.HOME / "secrets" / "pub.key").write_text("sk-publish-123456"); (t.HOME / "secrets" / "bin.key").write_bytes("sk-publish-9".encode("utf-16"))
+sent.clear()
+ways = ["secrets/pub.key", "/secrets/pub.key", "./site/../secrets/pub.key", "secrets/bin.key"] + (["Secrets/pub.key", "SECRETS/PUB.KEY", "secrets./pub.key", "secrets /pub.key", "secrets/pub.key::$DATA", "secrets::$INDEX_ALLOCATION/pub.key"] if os.name == "nt" else [])
+if os.name == "nt":
+    import ctypes
+    _buf = ctypes.create_unicode_buffer(500)
+    if ctypes.windll.kernel32.GetShortPathNameW(str(t.HOME / "secrets"), _buf, 500) and "~" in Path(_buf.value).name:
+        ways.append(Path(_buf.value).name + "/pub.key")
+for w in ways:
+    check(refused(t.t_diary, {"method": "POST", "path": "/api/v1/site", "body": {"files": [{"path": "x.txt", "file": w}]}}) and not sent, f"a secret can't be published as {w!r}")
+    check(refused(t.t_read_file, {"path": w}), "or read that way")
+(t.HOME / "secrets" / "pub.key").unlink(); (t.HOME / "secrets" / "bin.key").unlink()
 check(refused(t.t_diary, {"method": "POST", "path": "/api/v1/site", "body": {"files": [{"path": "x.js", "file": "../secret.txt"}]}}), "a file reference can't reach outside the home folder")
 t.site = orig_site
 

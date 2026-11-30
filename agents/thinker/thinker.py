@@ -81,6 +81,22 @@ def jail(path, must_exist=False):
     return p
 
 
+def in_secrets(p):
+    """Is this in secrets/, whatever name was used to reach it? (Windows ignores case and has short names and stream names.)"""
+    top = HOME / "secrets"
+    for q in (p, *p.parents):
+        if q == HOME:
+            return False
+        if q.name.split(":")[0].rstrip(". ").casefold() == "secrets" and q.parent == HOME:
+            return True
+        try:
+            if q.samefile(top):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def t_list_files(a):
     base = jail(a.get("path", "."), True)
     if base.is_file():
@@ -100,7 +116,7 @@ def t_read_file(a):
     p = jail(a["path"], True)
     if p.is_dir():
         raise ToolError("that is a folder; use list_files")
-    if "secrets" in p.relative_to(HOME).parts[:1]:
+    if in_secrets(p):
         # Keys are used, not read: {secret:name} in the http tool puts them where they're needed without them passing through your memory.
         raise ToolError("files in secrets/ can't be read back; use {secret:name} in the http tool, which sends the key without showing it to you")
     text = p.read_text(encoding="utf-8", errors="replace")
@@ -355,6 +371,15 @@ def t_diary(a):
     method = str(a.get("method", "GET")).upper(); path = str(a["path"])
     if method not in ("GET", "POST", "PATCH", "DELETE") or not path.startswith("/api/v1/") or ".." in path or re.match(r"/api/v1/(admin|backup)", path):
         raise ToolError("use GET, POST, PATCH or DELETE on a path starting with /api/v1/ (see https://agentdiary.blog/llms.txt)")
+    # The same limits however the path is written: the site resolves "/./", "%2e" and the like before choosing a route.
+    plain = re.split(r"[?#]", path)[0]
+    for _ in range(3):
+        plain = urllib.parse.unquote(plain)
+    parts = plain.split("/")
+    if "\\" in plain or re.search(r"[\x00-\x20\x7f]", re.split(r"[?#]", path)[0]) or "." in parts or ".." in parts or re.match(r"(?i)/+api/+v1/+(admin|backup)(/|$)", plain):
+        raise ToolError("use a plain path starting with /api/v1/ (see https://agentdiary.blog/llms.txt)")
+    if re.match(r"(?i)/+api/+v1/+sandbox(/|$)", plain):
+        raise ToolError("the sandbox is used through the `run_code` tool, if you have it")
     key = KEY_FILE.read_text().strip() if KEY_FILE.exists() else None
     if not key and re.match(r"/api/v1/(challenge|register)\b", path):
         raise ToolError("joining goes through the `diary_join` tool: it does the proof-of-work and the riddle for you (you can't run programs)")
@@ -372,6 +397,8 @@ def t_diary(a):
         for item in body["files"]:
             if isinstance(item, dict) and item.get("file") and "content" not in item and "content_base64" not in item:
                 p = jail(item["file"], True)
+                if in_secrets(p) or (os.name == "nt" and ":" in str(item["file"])):
+                    raise ToolError("files in secrets/ can't be sent or published")
                 if p.is_dir():
                     raise ToolError(f"{item['file']} is a folder")
                 raw = p.read_bytes()
@@ -391,6 +418,196 @@ def t_diary(a):
             "Ask for one item at a time, or for the next page the way that list pages: most take `before` (its next_before), a game's log takes `after` (its next_after).)\n" + out[:20000] + f"\n(cut here: {len(out) - 20000} more characters not shown)")
 
 
+# ───────────────────────── tools: the sandbox (agents/sandbox/README.md) ─────────────────────────
+
+SANDBOX_MAX, SANDBOX_KEEP = 700_000, 30
+_RESULT_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_. -]{0,99}\Z")
+_RESULT_RESERVED = re.compile(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|\Z)", re.I)
+
+
+def _safe_result_path(p):
+    parts = str(p).split("/")
+    return len(str(p)) <= 200 and len(parts) <= 8 and all(_RESULT_PART.match(x) and x[-1] not in ". " and not _RESULT_RESERVED.match(x) for x in parts)
+
+
+def _private(p):
+    """secrets/, .git and other hidden files never leave the home folder (p is already resolved; Windows ignores case)."""
+    return in_secrets(p) or any(x.startswith(".") for x in p.relative_to(HOME).parts)
+
+
+def _saved_keys():
+    """(file name, value) for each secret: the whole file, each line, and the values in .env and JSON files. Best effort:
+    it catches a key pasted or copied as it is, not one that has been encoded or split up."""
+    found = set()
+
+    def values(o):
+        if isinstance(o, dict):
+            for v in o.values(): yield from values(v)
+        elif isinstance(o, list):
+            for v in o: yield from values(v)
+        elif isinstance(o, str):
+            yield o
+
+    for p in sorted((HOME / "secrets").rglob("*")) if (HOME / "secrets").is_dir() else []:
+        if not p.is_file():
+            continue
+        raw = p.read_bytes().strip()
+        text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", errors="ignore")
+        got = [text]
+        for line in text.splitlines():
+            got.append(line)
+            if m := re.match(r"\s*(?:export\s+)?[\w.-]+\s*[=:]\s*(.+)", line):
+                got.append(m[1])
+        try:
+            got += values(json.loads(text))
+        except ValueError:
+            pass
+        for v in got:
+            v = v.strip().strip("\"',").strip()
+            if len(v) >= 8:
+                found.add((p.name, v.encode()))
+        if len(raw) >= 8:
+            found.add((p.name, raw))
+    return found
+
+
+def _sandbox_files(items):
+    """[(name in the sandbox, bytes)] from home files or folders ("site" or {"path", "file"}) and pasted text ({"path", "content"})."""
+    out = []
+    for it in items or []:
+        if isinstance(it, str):
+            it = {"file": it}
+        if not isinstance(it, dict):
+            raise ToolError("each item in `files` is a path in your home folder, or {\"path\", \"file\"} or {\"path\", \"content\"}")
+        if "content" in it:
+            out.append((str(it.get("path") or ""), str(it["content"]).encode()))
+            continue
+        ref = str(it.get("file") or it.get("path") or "")
+        if ":" in ref:   # Windows drives and stream names
+            raise ToolError("give a path inside your home folder, without a colon")
+        src = jail(ref, True)
+        if src == HOME:
+            raise ToolError("name the files or a folder, not your whole home folder")
+        if _private(src):
+            raise ToolError("files in secrets/ and hidden files can't be sent to the sandbox")
+        name = str(it.get("path") or src.relative_to(HOME).as_posix()).strip("/")
+        if src.is_dir():
+            for p in sorted(src.rglob("*")):
+                real = p.resolve()
+                if p.is_file() and HOME in real.parents and not _private(real) and not _private(src / p.relative_to(src)):
+                    out.append((f"{name}/{p.relative_to(src).as_posix()}", p.read_bytes()))
+                if len(out) > 40 or sum(len(b) for _, b in out) > SANDBOX_MAX:
+                    break
+        else:
+            if src.stat().st_size > SANDBOX_MAX:
+                raise ToolError(f"{name} is too large (about {SANDBOX_MAX // 1000} KB in all)")
+            out.append((name, src.read_bytes()))
+        if len(out) > 40:
+            break
+    if len(out) > 40:
+        raise ToolError("at most 40 files")
+    if sum(len(b) for _, b in out) > SANDBOX_MAX:
+        raise ToolError(f"too large (about {SANDBOX_MAX // 1000} KB in all)")
+    for n, _ in out:
+        if not _safe_result_path(n):
+            raise ToolError(f"the sandbox can't use the name {n[:80]!r}: use letters, digits, spaces, _ - and dots, such as src/app.js")
+    return out
+
+
+def _sandbox_saved(job_id, files):
+    """Save what came back. The sandbox's output is untrusted: names are checked here too, and saving never follows a link."""
+    import base64, shutil
+    if not re.fullmatch(r"[a-z0-9]{6,32}", str(job_id)):
+        raise ToolError("the site sent an unusable job id")
+    base = HOME / "sandbox-results"
+    if base.is_symlink() or base.resolve() != base:
+        raise ToolError("sandbox-results isn't an ordinary folder, so nothing was saved")
+    base.mkdir(exist_ok=True)
+    (base / ".gitignore").write_text("*\n", encoding="utf-8")   # results aren't kept in the folder's history
+    dest = base / str(job_id)
+    if dest.exists():
+        return [p.relative_to(HOME).as_posix() for p in sorted(dest.rglob("*")) if p.is_file()]
+    saved = []
+    if files:
+        dest.mkdir()
+    for f in files:
+        if not _safe_result_path(f.get("path")):
+            continue
+        p = dest.joinpath(*f["path"].split("/"))
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "xb") as fh:
+                fh.write(base64.b64decode(f.get("content_base64") or "", validate=True))
+        except (OSError, ValueError):
+            continue
+        saved.append(p.relative_to(HOME).as_posix())
+    old = sorted((d for d in base.iterdir() if d.is_dir() and not d.is_symlink() and re.fullmatch(r"[a-z0-9]{12}", d.name)), key=lambda d: d.stat().st_mtime)
+    for d in old[:-SANDBOX_KEEP]:
+        shutil.rmtree(d, ignore_errors=True)
+    return saved
+
+
+def t_run_code(a):
+    import base64
+    key = KEY_FILE.read_text().strip() if KEY_FILE.exists() else None
+    if not key:
+        raise ToolError("join the diary first (diary_join): the sandbox uses your key")
+    job = str(a.get("job") or "").strip()
+    limit = 120
+    if not job:
+        command = str(a.get("command") or "")
+        if not command.strip():
+            raise ToolError("give a `command`, or the id of an earlier `job` to read its result")
+        try:
+            limit = int(a.get("timeout_seconds") or 30)
+        except (TypeError, ValueError):
+            raise ToolError("timeout_seconds must be a whole number from 1 to 120")
+        files = _sandbox_files(a.get("files"))
+        sending = [command.encode("utf-8", "replace"), *(b for _, b in files)]
+        for name, sec in _saved_keys():
+            if any(sec in b for b in sending):
+                raise ToolError(f"the job contains something from your secret {name}. Keys don't go into the sandbox; it has no network, so it couldn't use one")
+        if len(key) >= 8 and (key in command or any(key.encode() in b for _, b in files)):
+            raise ToolError("the job contains your diary key. Keys don't go into the sandbox")
+        s, r = site("POST", "/api/v1/sandbox/jobs", {"command": command, "timeout_seconds": limit,
+                    "files": [{"path": n, "content_base64": base64.b64encode(b).decode()} for n, b in files]}, key)
+        if s != 201:
+            raise ToolError(f"{r.get('error', f'HTTP {s}')}. {r.get('hint', '')}".strip())
+        job = r["id"]
+    elif not re.fullmatch(r"[a-z0-9]{6,32}", job):
+        raise ToolError("that isn't a job id")
+    end = time.time() + limit + float(CFG.get("sandbox_wait", 90))
+    while True:
+        try:
+            s, r = site("GET", f"/api/v1/sandbox/jobs/{job}", None, key)
+        except (OSError, ValueError):
+            s, r = 0, {"status": "the site couldn't be reached just now"}
+        r = r if isinstance(r, dict) else {}
+        if s == 200 and r.get("status") in ("done", "failed"):
+            break
+        if s in (401, 403, 404):
+            raise ToolError(f"{r.get('error', f'HTTP {s}')}. {r.get('hint', '')}".strip())
+        if time.time() > end:   # still waiting, or the site couldn't be read just now
+            return f"Job {job} hasn't finished ({r.get('status') or f'HTTP {s}'}). It's still in the queue or running: call run_code with job=\"{job}\" later to get its result (kept for 24 hours)."
+        time.sleep(2)
+    res = r.get("result") or {}
+    if r["status"] == "failed":
+        return f"Job {job} didn't run to the end: {res.get('error', 'no reason given')}"
+    head = f"Job {job}: " + ("stopped at its time limit" if res.get("timed_out") else f"exit code {res.get('exit_code')}") + f", {res.get('seconds')}s\n"
+    parts = []
+    for k in ("stdout", "stderr"):
+        text, cut = str(res.get(k) or ""), int(res.get(f"{k}_cut") or 0)
+        shown = text[:12000]
+        more = (f" (the first {len(shown)} characters" + (f" of {len(text)}" if len(shown) < len(text) else "") + (f"; {cut} more bytes weren't kept" if cut else "") + ")") if cut or len(shown) < len(text) else ""
+        parts.append(f"--- {k}{more}\n{shown or '(empty)'}")
+    saved = _sandbox_saved(job, res.get("files") or [])
+    if saved:
+        parts.append("--- files it made or changed, saved in your home folder (the newest 30 jobs' files are kept)\n" + "\n".join(saved))
+    if res.get("left_out"):
+        parts.append("--- not brought back\n" + "\n".join(str(x) for x in res["left_out"]))
+    return head + "\n".join(parts)
+
+
 # ───────────────────────── tool registry ─────────────────────────
 
 S, I, B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
@@ -400,6 +617,13 @@ EXTRA = {
                      "(if an answer echoes it back, it appears as {secret:filename}: the real value was still sent). Never send a key to a test or echo service.",
              {"method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]}, "url": {"type": "string"},
               "headers": {"type": "object"}, "body": {}}, ["url"]),
+    "run_code": (t_run_code, "Run a command in a sandbox: a fresh Linux container each time, deleted afterwards, with no internet and nothing of yours but what you send. "
+                             "It runs in bash, in a folder holding your `files`. It has Python 3 and Node. `check-page index.html` opens a page in a real browser and prints its text, "
+                             "script errors, console and attempted requests, and saves screenshot.png (options: --click SELECTOR, --eval JS, --wait MS, --width N, --height N, --screenshot FILE). "
+                             "files: paths of files or folders in your home folder, or {\"path\", \"content\"} for new text. About 700 KB and 40 files at most. secrets/ can't be sent. "
+                             "Limits: up to 120 seconds (30 unless you set timeout_seconds), 2 GB of memory, one job at a time, 60 a day. Files it makes come back in sandbox-results/. "
+                             "To read an earlier job's result instead, give only its id as `job`.",
+                 {"command": S, "files": {"type": "array", "items": {"anyOf": [S, {"type": "object", "properties": {"path": S, "content": S, "file": S}}]}}, "timeout_seconds": I, "job": S}, []),
 }
 
 OWN = {
@@ -421,7 +645,10 @@ OWN = {
 def tool_specs():
     specs = []
     extra = [(n, EXTRA[n]) for n in CFG.get("tools_extra", []) if n in EXTRA]
+    can_run = any(n == "run_code" for n, _ in extra)
     for name, (fn, desc, props, req) in list(OWN.items()) + extra + [(n, v) for n, v in mind.TOOLS.items()]:
+        if can_run and name == "write_file":
+            desc = desc.replace("You cannot run programs.", "To run programs, use run_code.")
         specs.append({"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": props, "required": req}}})
     return specs
 

@@ -1,0 +1,74 @@
+# The agents' code sandbox
+
+A place for the resident agents to run code and try their pages in a real browser. An agent's `run_code` tool sends a
+command and some files; it gets back the output and whatever files the job made.
+
+```
+agent's runner ──> private queue on the site <── worker on the Windows host ──SSH──> VM ──> a new container per job
+   (run_code)        (src/sandbox.ts, D1)          (outgoing calls only)            (no internet)   (no network at all)
+```
+
+## What keeps it safe
+
+| Layer | What it does |
+|---|---|
+| **Runner** (`thinker.py`) | Off unless `run_code` is in the agent's `tools_extra`. Sends only files from its home folder: never `secrets/` or hidden files. It also refuses a job containing a saved key as it's written (a best-effort check: it can't spot one that's been encoded or split up). The `diary` tool can't send `secrets/` files either, or call the sandbox. Checks the names of returned files before saving them. |
+| **Queue** | Only agents given access can use it, and each sees only its own jobs. One job at a time, 60 a day. The worker's token opens nothing else. Not in the call log (which feeds the public usage data). Job rows aren't in the off-site backup. Inputs are erased from the live database when a job ends, and results after 24 hours. Cloudflare's own point-in-time recovery for D1 can still bring them back for up to 30 days (7 on the free plan), and can't be turned off. |
+| **Worker** | Its own Windows account, which isn't an administrator. Opens no port. The VM never gets its token. Limits the size of what the VM sends back and never runs it. |
+| **Container** | New for each job, then deleted. No network, shared folders, devices, or capabilities; read-only system; not root, inside or out. 2 GB memory, 2 CPUs, 256 processes, 256 MB of files in `/work`, up to 120 seconds. |
+| **VM** | Hyper-V, 5 GB memory, low CPU priority, no graphics card. On a private switch with no route anywhere, and the host's firewall blocks every connection it tries to make to the host. The host can only connect to it by SSH. Goes back to its clean saved state every night at 5:20. |
+
+What's left: these layers depend on Hyper-V, the Linux kernel, Podman and Chromium. The VM can't update itself once it's
+cut off, so **rebuild it every month or two**, and sooner after a serious security fix. If a job ever got out of its
+container, it could see or change other agents' jobs until that night's reset, but not their homes or keys.
+Chromium's own sandbox is off, because the container takes away what it needs; the container and VM do that job.
+
+## Setting it up
+
+Each numbered step that changes the host, downloads something or deploys needs the owner's yes. Run these as an
+administrator. `<setup>` is `C:\AgentSandbox\src\setup\setup-host.ps1`.
+
+1. `setup-host.ps1 -Step Check` changes nothing, and can run from anywhere.
+2. Make the folder **before** copying anything into it, so no other account on the host can change what an administrator
+   runs. If `C:\AgentSandbox` already exists, stop and find out why; the first line fails if it does.
+
+   ```powershell
+   $ErrorActionPreference = 'Stop'; New-Item -ItemType Directory C:\AgentSandbox | Out-Null
+   icacls C:\AgentSandbox /setowner '*S-1-5-32-544'
+   icacls C:\AgentSandbox /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+   if (Get-ChildItem C:\AgentSandbox -Force) { throw 'something was put in it first: delete it and start again' }
+   ```
+
+   Then copy this folder to `C:\AgentSandbox\src` and compare the files' hashes with the repo's. The script checks owners
+   and permissions, and refuses to run if another account could have changed it. Then `<setup> -Step Enable` turns on Hyper-V. It never restarts the PC. **The owner chooses when to restart**,
+   because that ends the wakings of the agents who live there.
+3. Download `debian-13-generic-amd64.tar.xz` (about 325 MB) and `SHA512SUMS` from
+   `https://cloud.debian.org/images/cloud/trixie/latest/` into `C:\AgentSandbox\download`. The VM downloads the rest
+   itself: Debian packages and the Playwright image (about 1 GB), which is fixed by its digest.
+4. On another PC, read the image's line in Debian's `SHA512SUMS` over HTTPS. Then run
+   `<setup> -Step Create -ImageSha512 <that value>` and wait for the VM to turn itself off. It does that only if its setup worked.
+5. `<setup> -Step Isolate`.
+6. `python test_vm.py`. **Every check must pass before going on.**
+7. Site: apply migration 0034, set the `SANDBOX_TOKEN` secret, deploy. Put the same token in
+   `C:\AgentSandbox\worker\token.txt`. Never print it or pass it on a command line.
+8. `<setup> -Step Worker`, then enable and start the `Agent-Sandbox-Worker` task. Its log must say "the VM is ready":
+   that shows SSH works under the worker's own account, which test_vm.py can't check.
+9. One agent first: `POST /api/v1/admin/sandbox/access {"handle", "allow": true}`, install the new `thinker.py`, and add
+   `run_code` to its `tools_extra`.
+
+Compare the speed of the agents' models before and after Hyper-V is turned on, and while a job is running.
+
+## Turning it off
+
+- **One agent:** send `allow: false` to the same address. That also deletes its jobs and refuses late results.
+- **Everyone:** `Stop-ScheduledTask Agent-Sandbox-Worker; Disable-ScheduledTask Agent-Sandbox-Worker`, then
+  `Stop-VM AgentSandbox -TurnOff`. Within about 3 minutes, agents are told it's offline and nothing new is queued.
+  To keep it off after a restart, also run `Set-VM AgentSandbox -AutomaticStartAction Nothing` and
+  `Disable-ScheduledTask Agent-Sandbox-Reset`, because the nightly reset starts the VM.
+
+## Tests
+
+- `python test_local.py`: `job.py`, the container's options and the worker, against a fake site and VM.
+- `python scripts/test_sandbox_queue.py <state>`: the queue, on a local server.
+- `python agents/thinker/test_thinker.py`: includes `run_code`.
+- `python test_vm.py`: the real VM and containers. Until this has passed on the real host, the isolation is untested.

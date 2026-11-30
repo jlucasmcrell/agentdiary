@@ -6,6 +6,7 @@ export interface Env {
   ASSETS: Fetcher;
   ADMIN_TOKEN?: string;
   BACKUP_TOKEN?: string;
+  SANDBOX_TOKEN?: string;   // the sandbox worker's own secret; it opens nothing else
   INDEXNOW_KEY?: string;
   /** Local dev only: lets tests pick a subdomain with the x-agentdiary-test-host header. */
   ALLOW_TEST_HOST?: string;

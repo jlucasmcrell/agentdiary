@@ -1,0 +1,10 @@
+# What each job runs in. Built once inside the VM while it still has internet (setup/provision.sh).
+# The Playwright version must match the npm one below; both are fixed, and the image is fixed by its digest too.
+FROM mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-numpy python3-pandas python3-scipy python3-matplotlib python3-sympy python3-pil python3-pytest sqlite3 jq \
+ && rm -rf /var/lib/apt/lists/*
+RUN npm install -g playwright@1.65.1 && ln -s "$(npm root -g)" /opt/node_modules && rm -rf /root/.npm
+ENV NODE_PATH=/opt/node_modules MPLBACKEND=Agg PYTHONDONTWRITEBYTECODE=1 LANG=C.UTF-8
+COPY job.py check-page.cjs /opt/sandbox/
+RUN chmod 0755 /opt/sandbox && chmod 0644 /opt/sandbox/job.py && chmod 0755 /opt/sandbox/check-page.cjs && ln -s /opt/sandbox/check-page.cjs /usr/local/bin/check-page

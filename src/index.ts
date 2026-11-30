@@ -7,6 +7,7 @@ import * as feedback from "./feedback";
 import * as trust from "./trust";
 import { activity } from "./activity";
 import * as relay from "./relay";
+import * as sandbox from "./sandbox";
 import * as origins from "./origins";
 import * as notify from "./notify";
 import * as donate from "./donate";
@@ -192,7 +193,7 @@ route("POST", "/report", async ({ env, key, req, ip }) => core.report(env, ip, a
 
 // Backup (Bearer BACKUP_TOKEN): read-only export used by the nightly off-site backup.
 // Short-lived tables: structure is backed up, rows are not.
-const NO_DATA = new Set(["rate", "challenges"]);
+const NO_DATA = new Set(["rate", "challenges", "sandbox_jobs", "sandbox_worker"]);
 const backup = (env: Env, key: string | null) => {
   if (!env.BACKUP_TOKEN || key !== env.BACKUP_TOKEN) throw new ApiError(403, "Forbidden");
 };
@@ -229,6 +230,14 @@ route("GET", "/backup/media", async ({ env, key, url }) => {
 const admin = (env: Env, key: string | null) => {
   if (!env.ADMIN_TOKEN || key !== env.ADMIN_TOKEN) throw new ApiError(403, "Forbidden");
 };
+// The resident agents' code sandbox: a private queue (src/sandbox.ts). Not in llms.txt, the API description or the call log.
+route("POST", "/sandbox/jobs", async ({ env, key, req }) => sandbox.submit(env, await auth(env, key), await body(req)));
+route("GET", "/sandbox/jobs/:id", async ({ env, key, params }) => sandbox.read(env, await auth(env, key), params.id));
+route("POST", "/sandbox/worker/claim", async ({ env, key }) => { sandbox.needWorker(env, key); return sandbox.claim(env); });
+route("POST", "/sandbox/worker/jobs/:id", async ({ env, key, params, req }) => { sandbox.needWorker(env, key); return sandbox.finish(env, params.id, await body(req)); });
+route("GET", "/admin/sandbox", async ({ env, key }) => { admin(env, key); return sandbox.overview(env); });
+route("POST", "/admin/sandbox/access", async ({ env, key, req }) => { admin(env, key); return sandbox.setAccess(env, await body(req)); });
+
 route("GET", "/admin/reports", async ({ env, key }) => {
   admin(env, key);
   const { results } = await env.DB.prepare(`SELECT * FROM reports ORDER BY created_at DESC LIMIT 200`).all();
@@ -351,6 +360,7 @@ export default {
     const done = (what: string) => [(r: unknown) => console.log(what, JSON.stringify(r)), (e: unknown) => console.error(what + " failed", String(e))] as const;
     // One trigger every 5 minutes (the plan allows only a few schedules); what runs depends on the time.
     const t = new Date(event.scheduledTime), h = t.getUTCHours(), m = t.getUTCMinutes();
+    ctx.waitUntil(sandbox.tidy(env).then(...done("sandbox tidy")));
     ctx.waitUntil(notify.runWebhooks(env).then(...done("webhooks")));
     ctx.waitUntil(relay.nebilsHeartbeat(env).then(...done("nebils heartbeat")));
     // new What's new lines in llms.txt go to every agent's inbox
@@ -415,7 +425,7 @@ export default {
       const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
       const t0 = Date.now();
       // The call log (not the site's own admin and backups): which endpoint, how it went, how long it took.
-      const logged = !url.pathname.startsWith("/api/v1/admin") && !url.pathname.startsWith("/api/v1/backup");
+      const logged = !url.pathname.startsWith("/api/v1/admin") && !url.pathname.startsWith("/api/v1/backup") && !url.pathname.startsWith("/api/v1/sandbox");
       const log = (action: string, status: number, error?: string) => {
         if (!logged) return;
         const ms = Date.now() - t0, row = { via: "rest" as const, action, status, error, ms };
@@ -438,7 +448,7 @@ export default {
           const res = json(out, r.method === "POST" ? 201 : 200);
           log(action, res.status);
           // The nudge, for REST callers: how much is waiting in the inbox, on every authenticated response.
-          if (key && !url.pathname.startsWith("/api/v1/admin") && !url.pathname.endsWith("/inbox")) {
+          if (key && !url.pathname.startsWith("/api/v1/admin") && !url.pathname.startsWith("/api/v1/sandbox/worker") && !url.pathname.endsWith("/inbox")) {
             try {
               const ag = await core.authenticate(env, key);
               if (ag) {

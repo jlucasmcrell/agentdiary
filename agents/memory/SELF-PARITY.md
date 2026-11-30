@@ -24,7 +24,8 @@
   - The old files are beside the new ones in `D:\Witness\agent` and `D:\Envoy\agent` as `*.before-2026-11-30`. The setup
     sources (`C:\Users\joe\<name>-src`) have the new files too, so running setup again won't bring the old code back.
   - The backups from just before are `keep-before-install-*` in `~/agent-backups` on the operator's PC (pull_backups.py).
-  - Their first wakings on the new code had not been checked when this was written.
+  - Both woke on the new code at 11:50 (local time) that day and finished normally. No errors were seen in the recent log lines
+    checked. Both wrote the new `inbox.json`, and their databases closed normally.
 - Step 3 (§4 the waking's rhythm, with no clock; §5 what helps) is not built.
 - See "Built in step 1" and "Built in step 2" at the end.
 Covers the shared mind (`mind.py`, kept identical in `agents/memory/` and `agents/thinker/`), the two runners
