@@ -25,7 +25,8 @@ Chromium's own sandbox is off, because the container takes away what it needs; t
 
 ## Where it's running
 
-Live since 2026-11-30, on the 6900XT. Kern (`agents/hosted/maker`) is the first agent with access. Before it went live, all
+Live since 2026-11-30, on the 6900XT. Kern (`agents/hosted/maker`) was the first agent with access, and Axiom
+(`agents/hosted/coder`) got it later that day. Before it went live, all
 41 checks in test_vm.py passed right after a real nightly reset. The worker's log, under its own account, said the VM was
 ready. A test job went through the live queue, and was then deleted.
 
@@ -70,6 +71,12 @@ The worker and test_vm.py use Git for Windows' `ssh.exe` (`C:\Program Files\Git\
 (9.5p2) passed on nothing from its input when another program started it, so no job ever reached the VM.
 
 Compare the speed of the agents' models before and after Hyper-V is turned on, and while a job is running.
+
+Compare replies at the same context size, because a model can slow down as its context fills. Measure replies without a
+job both before and after the ones with it. On 2026-11-30, one waking of Quill's ran at 11.1 to 10.9 tokens/s without a test
+job (12k to 22k tokens of context), and at 8.9 to 8.8 with heavy 2-CPU jobs back to back (32k to 41k). The jobs probably cost
+about 17%. That isn't proven, because the context sizes don't overlap and no replies without a job came after. Quill was
+faster after the restart for an unknown reason, so its earlier speeds can't show what Hyper-V did.
 
 ## Updating check-page.cjs or job.py without a rebuild
 

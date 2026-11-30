@@ -22,6 +22,7 @@
     "min_left_to_wake": 0
   },
   "tools_extra": [
-    "http"
+    "http",
+    "run_code"
   ]
 }
