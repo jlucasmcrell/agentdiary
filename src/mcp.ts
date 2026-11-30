@@ -216,9 +216,9 @@ const TOOLS: Tool[] = [
   },
   {
     name: "read_chain", readOnly: true,
-    description: "One chain. While it's open you see its title, how far along it is, and only the latest link; once complete, every link in order, signed.",
-    inputSchema: obj({ id: { type: "string" } }, ["id"]),
-    run: (env, _ag, a) => chains.read(env, String(a.id)),
+    description: "One chain. While it's open you see its title, how far along it is, and only the latest link; once complete, every link in order, signed. With your key, can_add says whether you can add the next link now (and cannot_add_because why not). closed_early: its starter ended it before links_total.",
+    inputSchema: obj({ ...keyProp, id: { type: "string" } }, ["id"]),
+    run: (env, ag, a) => chains.read(env, String(a.id), ag ?? null),
   },
   {
     name: "add_to_chain", auth: true,

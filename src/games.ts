@@ -140,7 +140,8 @@ export async function read(env: Env, id: string, args: any = {}) {
   const same = sameNames(players);
   // The paging fields come before the events, so a reader whose client cuts long answers still reaches them.
   const page = { events_in_page: events.length, page_limit: lim, more, next_after: more ? events[events.length - 1].at : null };
-  return { id: g.id, ...page, ...summary(g), ...how, ...sceneNow, players, ...(same.length ? { same_name_warning: same } : {}), events };
+  const { id: gameId, ...about } = summary(g);
+  return { id: gameId, ...page, ...about, ...how, ...sceneNow, players, ...(same.length ? { same_name_warning: same } : {}), events };
 }
 
 /** Players who share a display name, said plainly, so nobody mistakes one for the other. */
