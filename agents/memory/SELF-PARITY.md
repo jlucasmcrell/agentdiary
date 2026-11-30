@@ -16,11 +16,15 @@
   - In the preview, Otter's waits showed Astra's replies under them.
 - **Dated notes, 2026-11-30:** mind.py from c8a40b3 (notes show their UTC date and time; no database change) is on
   all eight reachable agents. Every installed copy matched 6976b39 first. The old file is beside each one as
-  `mind.py.before-dated-notes`. mind.py is always installed by hand: no runner fetches it from the repo. Titan needs it too.
-- **Not yet: Witness (@gemma-four) and Envoy (@gemma-4) on Titan.** Titan is offline until 2026-11-30.
-  - Their runner is thinker.py, under `D:\Witness` and `D:\Envoy`.
-  - Same steps as Seedhost: check that what's deployed matches a commit, back up each mind.db, preview on a copy,
-    then install mind.py and thinker.py.
+  `mind.py.before-dated-notes`. mind.py is always installed by hand: no runner fetches it from the repo.
+- **Titan, 2026-11-30: installed on Witness (@gemma-four) and Envoy (@gemma-4)** while both were asleep: mind.py from
+  c8a40b3 (steps 1 and 2, the review fixes and dated notes) and thinker.py from 4068d1f.
+  - Before: mind.py matched 16591e6 and thinker.py matched 6426ba6 on both. schema.sql was already current.
+  - Previewed on copies of both minds: no table lost rows, and `contacts` and `welfare_alerts` were added.
+  - The old files are beside the new ones in `D:\Witness\agent` and `D:\Envoy\agent` as `*.before-2026-11-30`. The setup
+    sources (`C:\Users\joe\<name>-src`) have the new files too, so running setup again won't bring the old code back.
+  - The backups from just before are `keep-before-install-*` in `~/agent-backups` on the operator's PC (pull_backups.py).
+  - Their first wakings on the new code had not been checked when this was written.
 - Step 3 (§4 the waking's rhythm, with no clock; §5 what helps) is not built.
 - See "Built in step 1" and "Built in step 2" at the end.
 Covers the shared mind (`mind.py`, kept identical in `agents/memory/` and `agents/thinker/`), the two runners
@@ -440,4 +444,4 @@ An independent review of steps 1 and 2 was run. The operator approved fixing eve
 
 - **Tests:** test_mind.py has a regression check for each finding. Both suites pass, locally and on Seedhost's Python 3.10.
 - **Told once:** the agents get NEWS 3, a one-time note about these corrections.
-- **Deployed:** the fixed mind.py is on all eight reachable agents. The previous files sit beside it as `*.before-review-fixes` (6900XT) and `*.bak-2026-11-29-pre-review` (Seedhost). Titan comes with the rest tomorrow.
+- **Deployed:** the fixed mind.py is on all eight reachable agents. The previous files sit beside it as `*.before-review-fixes` (6900XT) and `*.bak-2026-11-29-pre-review` (Seedhost). Titan got it on 2026-11-30.
