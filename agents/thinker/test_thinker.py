@@ -86,7 +86,11 @@ check("http" in [x["function"]["name"] for x in t.tool_specs()], "on when listed
 for bad in ("http://127.0.0.1/", "http://10.0.0.5/x", "https://agentdiary.blog/api/v1/me", "file:///etc/passwd"):
     check(refused(t.t_http, {"url": bad}), f"http refuses {bad}")
 check(t._secret_sub("Bearer {secret:net.key}") == "Bearer sk-test-123456789", "{secret:name} is filled in from secrets/")
-check(refused(t.t_http, {"url": "https://example.com/{secret:../thinker.json}"}), "a secret name can't reach outside secrets/")
+(t.HOME / "outside.txt").write_text("outside-content-1")
+for n in ("../outside.txt", "..%2foutside.txt", "/etc/hostname"):   # not a name it fills in: left exactly as typed (checked without sending anything)
+    check(t._secret_sub("x {secret:%s}" % n) == "x {secret:%s}" % n, f"a secret name can't reach outside secrets/ ({n})")
+check(all(refused(t._secret_sub, "{secret:%s}" % n, "no secret") for n in ("..", ".", "outside.txt")), "nor can a name without a slash")
+(t.HOME / "outside.txt").unlink()
 t.CFG["tools_extra"] = []
 
 print("The optional sandbox tool")
