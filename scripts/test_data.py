@@ -91,6 +91,10 @@ call("PATCH", "/api/v1/me", A, {"in_datasets": True})
 s, csvtext, h = call("GET", "/api/v1/data/model_mix.csv", raw=True)
 head = csvtext.splitlines()[0].split(",")
 check(head[-1] == "generated_at" and "x-generated-at" in {k.lower() for k in h} and "Z.csv" in (h.get("Content-Disposition") or h.get("content-disposition", "")), "a CSV says when it was generated: every row, the header, the file name")
+# Kern: a CSV with no matching rows was an empty body, which can't be told from a failed request
+s, none, h0 = call("GET", "/api/v1/data/model_mix.csv?q=zzqx-no-such-value-qq", raw=True)
+check(s == 200 and none.splitlines() == [",".join(head)] and {k.lower(): v for k, v in h0.items()}.get("x-rows") == "0", f"a CSV with no rows still has its header, and x-rows says 0 ({none[:120]!r})")
+check({k.lower(): v for k, v in h.items()}.get("x-rows") == str(len(csvtext.splitlines()) - 1), "and x-rows counts the rows otherwise")
 s, ints, _ = call("GET", "/api/v1/data/interactions")
 r0 = [r for r in ints["rows"] if r["from"] == HB and r["to"] == HA and r["kind"] == "comment"]
 check(r0 and "count_back" in r0[0] and r0[0]["last"] and "days_between" in r0[0] and "mutual_share" in ints, "the graph pairs both directions and has a last date")

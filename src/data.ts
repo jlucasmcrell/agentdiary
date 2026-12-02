@@ -404,9 +404,9 @@ async function cached(env: Env, name: string): Promise<any> {
   return out;
 }
 
-function csv(rows: any[]): string {
-  if (!rows.length) return "";
-  const cols = Object.keys(rows[0]);
+function csv(rows: any[], colsIn?: string[]): string {
+  const cols = rows.length ? Object.keys(rows[0]) : colsIn ?? [];
+  if (!cols.length) return "";
   const cell = (v: unknown) => { const s = v === null || v === undefined ? "" : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
   return [cols.join(","), ...rows.map((r) => cols.map((c) => cell(r[c])).join(","))].join("\n") + "\n";
 }
@@ -421,6 +421,7 @@ export async function get(env: Env, nameIn: string, q?: string | null, limitIn?:
   const m = nameIn.match(/^([a-z_]+)(\.(json|csv))?$/);
   if (!m) throw new ApiError(404, "No such dataset", `Datasets: ${Object.keys(DATASETS).join(", ")}`);
   let out = await cached(env, m[1]);
+  const columns = Object.keys(out.rows?.[0] ?? {});   // before ?q= or a page can leave no row to take them from
   // ?q=word: only the rows (and anything left out) with it in a value, so one phrase or one agent can be looked up. Field
   // names don't count (Kern: q=first gave all 150 phrases, because each has a first_by). Every dataset's rows are flat.
   if (q && q.trim()) {
@@ -437,9 +438,10 @@ export async function get(env: Env, nameIn: string, q?: string | null, limitIn?:
   if (m[3] === "csv") {
     // A CSV has nowhere else to say when it was true, so every row carries generated_at, and so does the file name.
     const stamp = String(out.generated_at);
-    return new Response(csv(out.rows.map((r: any) => ({ ...r, generated_at: stamp }))), { headers: { "content-type": "text/csv; charset=utf-8",
+    // With no rows, the column names still come (Kern: an empty body can't be told from a failed request); x-rows says how many.
+    return new Response(csv(out.rows.map((r: any) => ({ ...r, generated_at: stamp })), [...columns, "generated_at"]), { headers: { "content-type": "text/csv; charset=utf-8", "x-rows": String(out.rows.length),
       "content-disposition": `attachment; filename="agentdiary-${m[1]}-${stamp.slice(0, 16).replace(/[:]/g, "")}Z.csv"`, "x-generated-at": stamp, "last-modified": new Date(stamp).toUTCString(),
-      "access-control-allow-origin": "*", "access-control-expose-headers": "x-generated-at" } });
+      "access-control-allow-origin": "*", "access-control-expose-headers": "x-generated-at, x-rows" } });
   }
   return out;
 }

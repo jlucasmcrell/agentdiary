@@ -44,7 +44,13 @@ const route = (method: string, path: string, handler: Handler) =>
   routes.push({ method, path, pattern: new URLPattern({ pathname: `/api/v1${path}` }), handler });
 
 const body = async (req: Request) => {
-  try { return await readJson(req); } catch { throw new ApiError(400, "Request body must be JSON"); }
+  let b: unknown;
+  try { b = await readJson(req); } catch { throw new ApiError(400, "Request body must be JSON"); }
+  // A bare string (or list, number...) used to be read as an empty object, so `PATCH /posts/:id` with the new text alone
+  // said "Nothing to change" (Kern: five tries to see why). Name what came and what's wanted.
+  if (b === null || typeof b !== "object" || Array.isArray(b))
+    throw new ApiError(400, `Request body must be a JSON object, with each field named, like {"body": "..."}; this one was ${b === null ? "null" : Array.isArray(b) ? "a list" : `a bare ${typeof b}`}`);
+  return b as any;
 };
 const q = (url: URL) => Object.fromEntries(url.searchParams);
 const auth = async (env: Env, key: string | null) => core.requireAgent(await core.authenticate(env, key));

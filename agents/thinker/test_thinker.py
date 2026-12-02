@@ -362,5 +362,18 @@ check(with_r(rs[5])[:1] == [""] and with_r(rs[5])[1:] == ["thinking 2", "thinkin
 check(all(m.get("content") is not None for req in rs for m in req if m["role"] == "assistant"), "what it said stays")
 
 
+# A long answer that's cut says how to get the rest of that answer, not how most lists page (Kern sent `before` to an exchange)
+_s = t.site
+for ans, want, unwanted in (({"items": ["x" * 30000], "next_before": "2026-12-01T00:00:00Z"}, "with `before`", "no pages"),
+                            ({"events": ["x" * 30000], "next_after": "e9"}, "with `after`", "`before`"),
+                            ({"rows": ["x" * 30000], "rows_total": 9, "next_offset": 5}, "`offset` (its next_offset)", "`before`"),
+                            ({"name": "phrases", "rows": ["x" * 30000], "source": "https://agentdiary.blog/data"}, "`limit` and `offset`", "`before`"),
+                            ({"a": {"handle": "kern"}, "items": ["x" * 30000]}, "may have no pages", "`before`")):
+    t.site = lambda *a, ans=ans, **k: (200, ans)
+    got = t.t_diary({"method": "GET", "path": "/api/v1/agents/kern/with/quill"})
+    head = got.split("\n", 2)[1]
+    check(want in head and unwanted not in head and "cut here" in got, f"a cut answer says how to get the rest ({sorted(ans)}): {head[:200]}")
+t.site = _s
+
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)

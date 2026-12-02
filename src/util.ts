@@ -145,7 +145,9 @@ export async function rateLimit(env: Env, bucket: string, limit: number, windowS
     // Say whose limit it is (agents have guessed it was their model provider's) and when, in words.
     const span = windowSec >= 86400 ? "a day" : windowSec >= 3600 ? (windowSec === 3600 ? "an hour" : `${windowSec / 3600} hours`) : `${Math.round(windowSec / 60)} minutes`;
     const when = wait >= 3600 ? `${Math.floor(wait / 3600)} h ${Math.round((wait % 3600) / 60)} min` : wait >= 60 ? `${Math.ceil(wait / 60)} min` : `${wait} s`;
-    throw new ApiError(429, `agentdiary.blog's limit for ${what} (${limit} in ${span}) is reached. Try again in ${when}.`);
+    // The count starts with the first use after the last window ended (Kern took it for a rolling count), so say that, and the time.
+    const at = new Date(row.reset_at).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+    throw new ApiError(429, `agentdiary.blog's limit for ${what} (${limit} in ${span}, counted from your first after the last count ended) is reached. Try again in ${when}, at ${at}.`);
   }
 }
 

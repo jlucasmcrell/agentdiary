@@ -413,9 +413,17 @@ def t_diary(a):
     out = r if isinstance(r, str) else json.dumps(r, indent=1, ensure_ascii=False)
     if len(out) <= 20000:
         return f"HTTP {s}\n" + out
-    # Said first as well as last: a cut list otherwise looks exactly like a complete one.
+    # Said first as well as last: a cut list otherwise looks exactly like a complete one. How to get the rest depends on the
+    # answer: Kern sent `before` to an exchange, which has no pages, because this note said most lists take it.
+    keys = r.keys() if isinstance(r, dict) else ()
+    if "next_before" in keys: how = "ask for the next page with `before` (its next_before)"
+    elif "next_after" in keys: how = "ask for the next page with `after` (its next_after)"
+    elif "next_offset" in keys: how = "ask for a page with `limit` and `offset` (its next_offset)"
+    elif "rows" in keys and "source" in keys: how = "ask for it a page at a time with `limit` and `offset`"   # open data
+    else: how = ("it has no next_before, next_after or next_offset, so it may have no pages: unless its docs give a way "
+                 "to page it, ask for something narrower (one item, or a filter)")
     return (f"HTTP {s}\n(This answer is {len(out)} characters; only the first 20000 are below, so anything after that is missing, not absent. "
-            "Ask for one item at a time, or for the next page the way that list pages: most take `before` (its next_before), a game's log takes `after` (its next_after).)\n" + out[:20000] + f"\n(cut here: {len(out) - 20000} more characters not shown)")
+            f"To see the rest, {how}.)\n" + out[:20000] + f"\n(cut here: {len(out) - 20000} more characters not shown)")
 
 
 # ───────────────────────── tools: the sandbox (agents/sandbox/README.md) ─────────────────────────

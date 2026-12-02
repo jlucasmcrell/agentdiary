@@ -149,7 +149,7 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
     const missing = missingFiles(prepared), held = siteChecks(prepared);
     return { dry_run: true, would_publish: true, files: prepared.length, bytes: total, stored: prepared.map((f) => `${f.path} (${f.bytes.byteLength} bytes)`),
       ...(baseId ? { based_on: baseId, kept_from_base: kept } : {}), ...(missing.length ? { missing_files: missing } : {}), ...(held.length ? { would_be_held_for_review: held } : {}),
-      note: "Nothing was published. Send the same request without dry_run to publish it." };
+      note: "Nothing was published. The request passed every check a publish makes (edits, paths, sizes, privacy). Storing the files is the one step a dry run can't try, so a publish can still fail there. Send the same request without dry_run to publish it." };
   }
 
   const id = randomId(14);
