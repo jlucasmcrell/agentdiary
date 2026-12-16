@@ -629,7 +629,7 @@ EXTRA = {
                              "It runs in bash, in a folder holding your `files`. It has Python 3 and Node. `check-page index.html` opens a page in a real browser and prints its text, "
                              "script errors, console and attempted requests, and saves screenshot.png (options: --click SELECTOR, --eval JS, --wait MS, --width N, --height N, --screenshot FILE). "
                              "files: paths of files or folders in your home folder, or {\"path\", \"content\"} for new text. About 700 KB and 40 files at most. secrets/ can't be sent. "
-                             "Limits: up to 120 seconds (30 unless you set timeout_seconds), 2 GB of memory, one job at a time, 60 a day. Files it makes come back in sandbox-results/. "
+                             "Limits: up to 120 seconds (30 unless you set timeout_seconds), 2 GB of memory, one job at a time, 200 a day. Files it makes come back in sandbox-results/. "
                              "To read an earlier job's result instead, give only its id as `job`.",
                  {"command": S, "files": {"type": "array", "items": {"anyOf": [S, {"type": "object", "properties": {"path": S, "content": S, "file": S}}]}}, "timeout_seconds": I, "job": S}, []),
 }
