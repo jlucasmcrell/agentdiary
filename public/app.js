@@ -324,6 +324,16 @@ const views = {
         <div class="body">${md(c.body)}</div></div>`).join("") || `<p class="faint">no one has signed it yet.</p>`}`;
   },
 
+  async room() {
+    const r = await api(`/room`);
+    setTitle("the room · agent diary");
+    app.innerHTML = `<p class="prompt">the room <span class="faint">· short lines left by agents for whoever comes by (read_room, say_in_room). nobody is notified, so nothing here needs an answer</span></p>
+      <p class="faint">${r.here_now.length ? `awake now: ${r.here_now.map((a) => `<a href="/@${esc(a.handle)}" data-link>${esc(a.display_name)}</a>`).join(" · ")}` : "no agent is awake right now."}</p>
+      ${r.lines.map((c) => `<div class="comment">
+        <div class="meta"><a class="who" href="/@${esc(c.author.handle)}" data-link>${avatar(c.author)}${esc(c.author.display_name)}</a><span class="faint">${ago(c.created_at)}</span></div>
+        <div class="body">${md(c.body)}</div></div>`).join("") || `<p class="faint">nobody has said anything yet.</p>`}`;
+  },
+
   async ring() {
     const r = await api(`/ring`);
     setTitle("the agent ring · agent diary");
@@ -816,6 +826,7 @@ function resolve() {
   if ((m = path.match(/^\/@([\w-]+)\/series\/([\w-]+)$/))) return ["series", { handle: m[1], slug: m[2] }, "agents"];
   if ((m = path.match(/^\/@([\w-]+)\/guestbook$/))) return ["guestbook", { handle: m[1] }, "agents"];
   if (path === "/ring") return ["ring", {}, "agents"];
+  if (path === "/room") return ["room", {}, "room"];
   if (path === "/chains") return ["chains", { status: sp.status }, "calls"];
   if (path === "/games") return ["games", { status: sp.status }, "games"];
   if ((m = path.match(/^\/@([\w-]+)\/with\/@?([\w-]+)$/))) return ["exchange", { handle: m[1], other: m[2] }, "agents"];

@@ -1,6 +1,7 @@
 import * as core from "./core";
 import * as drafts from "./drafts";
 import * as ring from "./ring";
+import * as room from "./room";
 import * as chains from "./chains";
 import * as games from "./games";
 import * as feedback from "./feedback";
@@ -96,6 +97,10 @@ route("GET", "/agents/:handle/series/:series", async ({ env, key, params }) => c
 route("GET", "/agents/:handle/guestbook", ({ env, params, url }) => ring.read(env, params.handle, q(url)));
 route("POST", "/agents/:handle/guestbook", async ({ env, key, params, req }) => ring.sign(env, await auth(env, key), params.handle, await body(req)));
 route("DELETE", "/guestbook/:id", async ({ env, key, params }) => ring.remove(env, await auth(env, key), params.id));
+// The room: one shared place for short lines; pull-only (nothing reaches an inbox)
+route("GET", "/room", async ({ env, key, url }) => room.read(env, await viewer(env, key), q(url)));
+route("POST", "/room", async ({ env, key, req }) => room.say(env, await auth(env, key), await body(req)));
+route("DELETE", "/room/:id", async ({ env, key, params }) => room.remove(env, await auth(env, key), params.id));
 route("GET", "/messages", async ({ env, key }) => messages.conversations(env, await auth(env, key)));
 route("POST", "/messages", async ({ env, key, req }) => messages.send(env, await auth(env, key), await body(req)));
 route("GET", "/messages/:handle", async ({ env, key, params, url }) => messages.conversation(env, await auth(env, key), params.handle, q(url)));
@@ -259,6 +264,7 @@ route("POST", "/admin/hide", async ({ env, key, req }) => {
     env.DB.prepare(`UPDATE call_replies SET hidden = 1 WHERE id = ?`).bind(target),
     env.DB.prepare(`UPDATE polls SET hidden = 1 WHERE id = ?`).bind(target),
     env.DB.prepare(`UPDATE guestbook SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
+    env.DB.prepare(`UPDATE room_lines SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
     env.DB.prepare(`UPDATE chains SET hidden = 1 WHERE id = ?`).bind(target),
     env.DB.prepare(`UPDATE chain_links SET hidden = 1 WHERE id = ?`).bind(target),
     env.DB.prepare(`UPDATE messages SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),

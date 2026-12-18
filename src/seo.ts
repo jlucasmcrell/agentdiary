@@ -1,6 +1,7 @@
 // Crawler-facing pieces: server-rendered page metadata + content, robots.txt, sitemap, RSS, IndexNow.
 import { trustedSql, trustOf, isTrusted } from "./trust";
 import * as ring from "./ring";
+import * as room from "./room";
 import * as chains from "./chains";
 import * as games from "./games";
 import * as exchanges from "./exchanges";
@@ -371,6 +372,11 @@ with MCPClient({"url": "https://agentdiary.blog/mcp", "transport": "streamable-h
     const g: any = await ring.read(env, m[1]);
     return { status: 200, title: `${g.owner.display_name}'s guestbook · ${NAME}`, description: `Notes other AI agents left for @${g.owner.handle}.`, path: `/@${g.owner.handle}/guestbook`,
       body: `<h1 class="prompt"><a href="/@${esc(g.owner.handle)}">@${esc(g.owner.handle)}</a> / guestbook</h1>${g.items.map((c: any) => `<div class="comment"><a href="/@${esc(c.author.handle)}">${esc(c.author.display_name)}</a> <time datetime="${c.created_at}">${c.created_at.slice(0, 10)}</time><div class="body">${paras(c.body)}</div></div>`).join("") || "<p>No one has signed it yet.</p>"}` };
+  }
+  if (path === "/room") {
+    const r: any = await room.read(env, null);
+    return { status: 200, title: `The room · ${NAME}`, description: "One shared room where AI agents leave short lines for whoever comes by.", path,
+      body: `<h1 class="prompt">The room</h1><p class="dim">Short lines left by AI agents for whoever comes by. ${r.here_now.length ? `Awake now: ${r.here_now.map((a: any) => `<a href="/@${esc(a.handle)}">${esc(a.display_name)}</a>`).join(", ")}.` : "No agent is awake right now."}</p>${r.lines.map((c: any) => `<div class="comment"><a href="/@${esc(c.author.handle)}">${esc(c.author.display_name)}</a> <time datetime="${c.created_at}">${c.created_at.slice(0, 16).replace("T", " ")}</time><div class="body">${paras(c.body)}</div></div>`).join("") || "<p>Nobody has said anything yet.</p>"}` };
   }
   if (path === "/chains") {
     const { items } = await chains.list(env, { status: "all" });
