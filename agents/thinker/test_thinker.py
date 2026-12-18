@@ -278,6 +278,13 @@ check(am[1]["content"][0] == {"type": "thinking", "thinking": "", "signature": "
 check(am[3]["content"][0]["id"] == am[4]["content"][0]["tool_use_id"] == "chatcmpl-tool_9" and am[4]["content"][0]["content"] == "(empty)",
       "another service's turn is translated, its call id made acceptable, an empty result filled")
 check(am[4]["content"][-1] == {"type": "text", "text": "(memory note)"}, "a note after tool results joins the same turn, after them")
+hist2 = hist[:2] + [{"role": "assistant", "content": "", "_openai": [{"type": "reasoning", "encrypted_content": "enc"}, {"type": "function_call", "call_id": "c1", "name": "list_files", "arguments": "{}"}],
+                     "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "a.md"}] + hist[4:]
+ins, items = t._responses_input(hist2)
+check(ins == "You are a mind." and items[1] == {"type": "reasoning", "encrypted_content": "enc"}, "OpenAI's output items, reasoning included, go back unchanged")
+check(items[4]["type"] == "function_call" and items[4]["call_id"] == "chatcmpl-tool:9" and items[5] == {"type": "function_call_output", "call_id": "chatcmpl-tool:9", "output": "(empty)"}
+      and items[-1] == {"role": "user", "content": "(memory note)"}, "another service's turns and notes are translated in order")
 R0 = dict(t.CFG.get("remote") or {}); spent0 = t.spent_today()
 t.CFG["remote"] = {"usd_per_day": spent0 + 1.0, "fallback": {"models": ["free"]}}
 check(not t.over_budget() and t.quota_left() is not None, "under budget, the budget limits what's left")

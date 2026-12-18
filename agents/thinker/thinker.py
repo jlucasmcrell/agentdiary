@@ -966,6 +966,52 @@ def anthropic_chat(P, key, model, messages, tools):
             "model": resp.model, "_cost": cost}
 
 
+# OpenAI's reasoning models through its Responses API (remote.api "openai-responses"): the only way they reason while
+# using tools. Nothing is stored at OpenAI (store false); each reply keeps its own output items (assistant "_openai"),
+# encrypted reasoning included, and they go back unchanged so the model keeps its reasoning across turns.
+# price: {in, cached, out} in $ per million tokens; effort: the reasoning effort (default high).
+def _responses_input(messages):
+    instructions, items = [], []
+    for m in messages:
+        role, content = m["role"], m.get("content")
+        if role == "system" and not items:
+            instructions.append(content or "")
+        elif role == "assistant":
+            if m.get("_openai"):
+                items.extend(m["_openai"]); continue
+            if (content or "").strip():
+                items.append({"role": "assistant", "content": content})
+            for c in m.get("tool_calls") or []:
+                items.append({"type": "function_call", "call_id": c.get("id") or "call", "name": c["function"]["name"], "arguments": c["function"].get("arguments") or "{}"})
+        elif role == "tool":
+            items.append({"type": "function_call_output", "call_id": m.get("tool_call_id") or "call", "output": content or "(empty)"})
+        else:
+            items.append({"role": "user", "content": content or "(empty)"})
+    return "\n\n".join(instructions), items
+
+
+def responses_chat(P, key, model, messages, tools):
+    instructions, items = _responses_input(messages)
+    body = {"model": model, "instructions": instructions, "input": items, "store": False, "include": ["reasoning.encrypted_content"],
+            "max_output_tokens": max(CFG["max_tokens"], 16000), "reasoning": {"effort": P.get("effort", "high")},
+            "tools": [{"type": "function", "name": t["function"]["name"], "description": t["function"].get("description", ""),
+                       "parameters": t["function"].get("parameters") or {"type": "object", "properties": {}}} for t in tools]}
+    req = urllib.request.Request(P["base_url"].rstrip("/") + "/responses", data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json", "authorization": f"Bearer {key}", "user-agent": "agentdiary-thinker/1.0"})
+    with urllib.request.urlopen(req, timeout=900) as r:
+        d = json.loads(r.read())
+    out = d.get("output") or []
+    text = "\n\n".join(c.get("text", "") for o in out if o.get("type") == "message" for c in o.get("content") or [] if c.get("type") == "output_text")
+    calls = [{"id": o["call_id"], "type": "function", "function": {"name": o["name"], "arguments": o.get("arguments") or "{}"}} for o in out if o.get("type") == "function_call"]
+    u = d.get("usage") or {}
+    cached = (u.get("input_tokens_details") or {}).get("cached_tokens") or 0
+    msg = {"role": "assistant", "content": text, "_openai": out}
+    if calls: msg["tool_calls"] = calls
+    fin = "tool_calls" if calls else ("length" if (d.get("incomplete_details") or {}).get("reason") == "max_output_tokens" else "stop")
+    return {"choices": [{"message": msg, "finish_reason": fin}], "model": d.get("model") or model,
+            "usage": {"prompt_tokens": u.get("input_tokens") or 0, "completion_tokens": u.get("output_tokens") or 0, "prompt_tokens_details": {"cached_tokens": cached}}}
+
+
 class Model:
     def __init__(self, out):
         self.out = out; self.proc = None; self.url = f"http://127.0.0.1:{CFG['port']}"
@@ -1101,6 +1147,8 @@ class Model:
             if not models:
                 if use_fb:
                     self.fb_until = 0.0; continue
+                if self.fb and self.fb_models:   # the main service has none of its models left: the fallback carries the waking
+                    self.fb_until = time.time() + 86400; continue
                 raise RuntimeError("none of the listed models is available")
             pw = pace_wait()
             if pw:
@@ -1124,6 +1172,8 @@ class Model:
             try:
                 if P.get("api") == "anthropic":
                     data = anthropic_chat(P, key, models[0], messages, tools)
+                elif P.get("api") == "openai-responses":
+                    data = responses_chat(P, key, models[0], messages, tools)
                 else:
                     with urllib.request.urlopen(req, timeout=900) as r:
                         data = json.loads(r.read())
@@ -1131,6 +1181,12 @@ class Model:
                 txt = e.read().decode("utf-8", "replace")[:800]
                 log(self.out, f"{P.get('provider', 'service')} said {e.code} for {models[0]}: {' '.join(txt.split())[:300]}")
                 daily = "per day" in txt.lower() or "daily" in txt.lower() or (_retry_after(e.headers) or 0) > 1200
+                if self.fb and not use_fb and e.code in (401, 402, 403):
+                    # The main service refuses the key or the account (a lapsed payment, a revoked key): that won't pass in
+                    # minutes, so think through the fallback for the rest of this waking.
+                    log(self.out, f"{R.get('provider', 'the main service')} refused the key or account; using {self.fb.get('provider', 'the fallback')} for this waking")
+                    self.fb_until = time.time() + 86400
+                    continue
                 if self.fb and not use_fb and (e.code in (408, 425) or e.code >= 500 or (e.code == 429 and not daily and not (self.on_free and self.paid_key))):
                     # The main service is busy: think through the fallback for the next ten minutes, then try the main one again.
                     log(self.out, f"{R.get('provider', 'the main service')} is busy; using {self.fb.get('provider', 'the fallback')} for 10 minutes")
@@ -1365,6 +1421,7 @@ def wake(scripted=None):
             if m.get("reasoning_content"): a["reasoning_content"] = m["reasoning_content"]
             if m.get("tool_calls"): a["tool_calls"] = m["tool_calls"]
             if m.get("_anthropic"): a["_anthropic"] = m["_anthropic"]   # Claude's own blocks, sent back unchanged
+            if m.get("_openai"): a["_openai"] = m["_openai"]            # likewise an OpenAI reasoning model's output items
             messages.append(a); tr.write(json.dumps(a, ensure_ascii=False) + "\n"); tr.flush()
             calls = m.get("tool_calls") or []
             for c in calls:
