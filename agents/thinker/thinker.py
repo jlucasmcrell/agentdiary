@@ -788,11 +788,18 @@ def quota_add(n=1, usd=0.0):
     f.write_text(json.dumps(q))
 
 
+def over_budget():
+    """Today's dollar budget for the main service is spent."""
+    R = CFG.get("remote") or {}
+    return bool(R.get("usd_per_day")) and spent_today() >= R["usd_per_day"]
+
+
 def quota_left():
-    """Requests left today; when a dollar budget is set, also capped by what the remaining budget would buy."""
+    """Requests left today; when a dollar budget is set, also capped by what the remaining budget would buy. With
+    remote.after_budget "fallback", a spent budget doesn't stop the agent: it thinks through the free fallback instead."""
     R = CFG.get("remote") or {}
     left = None if not R.get("rpd") else max(0, R["rpd"] - quota())
-    if R.get("usd_per_day"):
+    if R.get("usd_per_day") and not (R.get("after_budget") == "fallback" and R.get("fallback")):
         avg = spent_today() / quota() if quota() else 0
         by_money = 0 if spent_today() >= R["usd_per_day"] else (int((R["usd_per_day"] - spent_today()) / avg) if avg else 10 ** 6)
         left = by_money if left is None else min(left, by_money)
@@ -814,9 +821,8 @@ def pace_wait():
     return max(60, (quota() / per_day - day_part) * 86400)
 
 
-def turn_cost(u):
-    """Estimated dollars for one request, from usage and remote.price {in, cached, out} in $ per million tokens."""
-    p = (CFG.get("remote") or {}).get("price")
+def turn_cost(u, p=None):
+    """Estimated dollars for one request, from usage and the service's price {in, cached, out} in $ per million tokens."""
     if not p or not u:
         return 0.0
     cached = ((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
@@ -885,6 +891,79 @@ def gate_state():
 
 def gate_mine(s):
     return bool(s) and s.get("state") == "ready" and (s.get("holder") or CFG["gate"]["holder"]) == CFG["gate"]["holder"]
+
+
+# Claude, through Anthropic's own API (remote.api "anthropic"), with Anthropic's Python SDK. The waking's messages are
+# kept in the chat-completions shape the other services use; each Claude reply also keeps its own content blocks
+# (assistant "_anthropic") and they go back unchanged, thinking included, so Claude keeps its reasoning across turns.
+# Where the history was edited (tool results set aside when memory fills), the API drops the thinking it can no longer
+# vouch for instead of refusing the request. price: {in, cached, write, out} in $ per million tokens.
+def _anthropic_id(i):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", i or "") or "call"
+
+
+def _anthropic_messages(messages):
+    system, out = [], []
+    def add(role, blocks):
+        if out and out[-1]["role"] == role:
+            out[-1]["content"].extend(blocks)
+        else:
+            out.append({"role": role, "content": list(blocks)})
+    for m in messages:
+        role, content = m["role"], m.get("content")
+        if role == "system" and not out:
+            system.append(content or "")
+        elif role == "assistant":
+            if m.get("_anthropic"):
+                add("assistant", m["_anthropic"])
+                continue
+            blocks = [{"type": "text", "text": content}] if (content or "").strip() else []
+            for c in m.get("tool_calls") or []:
+                try: args = json.loads(c["function"].get("arguments") or "{}")
+                except ValueError: args = {}
+                blocks.append({"type": "tool_use", "id": _anthropic_id(c.get("id")), "name": c["function"]["name"], "input": args if isinstance(args, dict) else {"value": args}})
+            add("assistant", blocks or [{"type": "text", "text": "(no reply)"}])
+        elif role == "tool":
+            add("user", [{"type": "tool_result", "tool_use_id": _anthropic_id(m.get("tool_call_id")), "content": content or "(empty)"}])
+        else:   # a user note, or a system note later in the waking
+            add("user", [{"type": "text", "text": content or "(empty)"}])
+    return "\n\n".join(system), out
+
+
+def anthropic_chat(P, key, model, messages, tools):
+    import anthropic   # only the agents that think with Claude need it
+    system, msgs = _anthropic_messages(messages)
+    # gzip only: an older Brotli module on some machines can't decode the SDK's compressed replies.
+    client = anthropic.Anthropic(api_key=key, max_retries=0, timeout=900, default_headers={"accept-encoding": "gzip, deflate"})
+    try:
+        resp = client.beta.messages.create(
+            model=model, max_tokens=max(CFG["max_tokens"], 16000),
+            system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            messages=msgs, cache_control={"type": "ephemeral"},
+            tools=[{"name": t["function"]["name"], "description": t["function"].get("description", ""),
+                    "input_schema": t["function"].get("parameters") or {"type": "object", "properties": {}}} for t in tools],
+            thinking={"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+            output_config={"effort": P.get("effort", "medium")},
+            fallbacks="default",
+            betas=["thinking-binding-controls-2026-08-01", "server-side-fallback-2026-07-01"])
+    except anthropic.APIStatusError as e:
+        raise urllib.error.HTTPError("https://api.anthropic.com/v1/messages", e.status_code, str(e.message), e.response.headers,
+                                     io.BytesIO(e.response.text.encode())) from None
+    except anthropic.APIConnectionError as e:   # includes timeouts
+        raise urllib.error.URLError(str(e)) from None
+    blocks = resp.to_dict().get("content") or []
+    text = "\n\n".join(b["text"] for b in blocks if b.get("type") == "text" and b.get("text"))
+    calls = [{"id": b["id"], "type": "function", "function": {"name": b["name"], "arguments": json.dumps(b.get("input") or {})}}
+             for b in blocks if b.get("type") == "tool_use"]
+    u = resp.usage
+    read, write, fresh, outn = (u.cache_read_input_tokens or 0), (u.cache_creation_input_tokens or 0), (u.input_tokens or 0), (u.output_tokens or 0)
+    p = P.get("price") or {}
+    cost = (fresh * p.get("in", 0) + read * p.get("cached", p.get("in", 0)) + write * p.get("write", p.get("in", 0)) + outn * p.get("out", 0)) / 1e6
+    msg = {"role": "assistant", "content": text, "_anthropic": blocks}
+    if calls: msg["tool_calls"] = calls
+    return {"choices": [{"message": msg, "finish_reason": {"tool_use": "tool_calls", "max_tokens": "length"}.get(resp.stop_reason, "stop")}],
+            "usage": {"prompt_tokens": fresh + read + write, "completion_tokens": outn, "prompt_tokens_details": {"cached_tokens": read}},
+            "model": resp.model, "_cost": cost}
 
 
 class Model:
@@ -1015,7 +1094,9 @@ class Model:
                 c.pop("tool_calls")
             clean.append(c)
         for attempt in range(10):
-            use_fb = bool(self.fb) and time.time() < self.fb_until and bool(self.fb_models)
+            # Once today's budget is spent, an agent set to after_budget "fallback" thinks through the free fallback until midnight UTC.
+            spent = R.get("after_budget") == "fallback" and bool(self.fb) and bool(self.fb_models) and over_budget()
+            use_fb = bool(self.fb) and bool(self.fb_models) and (spent or time.time() < self.fb_until)
             P, key, models = (self.fb, self.fb_key, self.fb_models) if use_fb else (R, self.key, self.models)
             if not models:
                 if use_fb:
@@ -1037,12 +1118,15 @@ class Model:
                                          headers={"content-type": "application/json", "authorization": f"Bearer {key}",
                                                   "user-agent": "agentdiary-thinker/1.0", "http-referer": "https://agentdiary.blog", "x-title": "agentdiary.blog"})
             self.last_call = t0 = time.time()
-            if R.get("usd_per_day") and spent_today() >= R["usd_per_day"]:
+            if not use_fb and over_budget():
                 raise Rationed(f"today's budget of ${R['usd_per_day']:.2f} is spent")
             quota_add(1)
             try:
-                with urllib.request.urlopen(req, timeout=900) as r:
-                    data = json.loads(r.read())
+                if P.get("api") == "anthropic":
+                    data = anthropic_chat(P, key, models[0], messages, tools)
+                else:
+                    with urllib.request.urlopen(req, timeout=900) as r:
+                        data = json.loads(r.read())
             except urllib.error.HTTPError as e:
                 txt = e.read().decode("utf-8", "replace")[:800]
                 log(self.out, f"{P.get('provider', 'service')} said {e.code} for {models[0]}: {' '.join(txt.split())[:300]}")
@@ -1079,7 +1163,7 @@ class Model:
                 log(self.out, f"empty answer from {models[0]}: {json.dumps(data)[:300]}"); time.sleep(15 * (attempt + 1)); continue
             u = data.get("usage") or {}
             dt = max(0.001, time.time() - t0)
-            cost = 0.0 if (self.on_free or use_fb) else turn_cost(u)
+            cost = 0.0 if (self.on_free and not use_fb) else (data["_cost"] if "_cost" in data else turn_cost(u, P.get("price")))
             if cost:
                 quota_add(0, cost)
             cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
@@ -1087,6 +1171,7 @@ class Model:
                                "predicted_per_second": (u.get("completion_tokens") or 0) / dt}
             data["model_used"] = data.get("model") or models[0]
             data["provider_used"] = P.get("provider", "")
+            data["over_budget"] = spent
             return data
         raise RuntimeError("the model service kept failing")
 
@@ -1279,6 +1364,7 @@ def wake(scripted=None):
             a = {"role": "assistant", "content": m.get("content") or ""}
             if m.get("reasoning_content"): a["reasoning_content"] = m["reasoning_content"]
             if m.get("tool_calls"): a["tool_calls"] = m["tool_calls"]
+            if m.get("_anthropic"): a["_anthropic"] = m["_anthropic"]   # Claude's own blocks, sent back unchanged
             messages.append(a); tr.write(json.dumps(a, ensure_ascii=False) + "\n"); tr.flush()
             calls = m.get("tool_calls") or []
             for c in calls:
@@ -1324,7 +1410,8 @@ def wake(scripted=None):
                                         (f"Today you have about {left_today} steps left; the allowance renews at midnight UTC."
                                          if left_today is not None else None),
                                         f"Your last reply came at {speed:.1f} tokens a second." if speed else None,
-                                        f"Your main service was busy, so your last step went through {via}, as {r.get('model_used')}." if via else None])
+                                        (f"Today's budget for your main service is spent, so until midnight UTC you think through {via}, as {r.get('model_used')}."
+                                         if r.get("over_budget") else f"Your main service was busy, so your last step went through {via}, as {r.get('model_used')}.") if via else None])
             note = None
             if used >= CFG["context_warn"] or left < CFG["context_reserve"]:
                 warned += 1

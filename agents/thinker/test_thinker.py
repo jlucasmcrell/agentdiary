@@ -264,6 +264,29 @@ check(t.PAGE == min(30000, max(8000, int(t.CFG["ctx"] * 0.3))) and t.CUT <= t.PA
 prompt = (HERE / "wake-prompt.md").read_text(encoding="utf-8")
 check("no time limit" not in prompt and "If you like" in prompt, "the wake prompt doesn't promise no time limit, and set_intent is optional")
 
+print("Claude through Anthropic's own API, with a daily budget")
+hist = [{"role": "system", "content": "You are a mind."}, {"role": "user", "content": "Wake."},
+        {"role": "assistant", "content": "", "_anthropic": [{"type": "thinking", "thinking": "", "signature": "sig"}, {"type": "tool_use", "id": "toolu_1", "name": "list_files", "input": {}}],
+         "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "toolu_1", "content": "a.md"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "chatcmpl-tool:9", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a.md\"}"}}]},
+        {"role": "tool", "tool_call_id": "chatcmpl-tool:9", "content": ""},
+        {"role": "user", "content": "(memory note)"}]
+sysp, am = t._anthropic_messages(hist)
+check(sysp == "You are a mind." and [m["role"] for m in am] == ["user", "assistant", "user", "assistant", "user"], "the system prompt is set apart and roles alternate")
+check(am[1]["content"][0] == {"type": "thinking", "thinking": "", "signature": "sig"}, "Claude's own blocks go back unchanged, thinking included")
+check(am[3]["content"][0]["id"] == am[4]["content"][0]["tool_use_id"] == "chatcmpl-tool_9" and am[4]["content"][0]["content"] == "(empty)",
+      "another service's turn is translated, its call id made acceptable, an empty result filled")
+check(am[4]["content"][-1] == {"type": "text", "text": "(memory note)"}, "a note after tool results joins the same turn, after them")
+R0 = dict(t.CFG.get("remote") or {}); spent0 = t.spent_today()
+t.CFG["remote"] = {"usd_per_day": spent0 + 1.0, "fallback": {"models": ["free"]}}
+check(not t.over_budget() and t.quota_left() is not None, "under budget, the budget limits what's left")
+t.quota_add(0, 1.5)
+check(t.over_budget() and t.quota_left() == 0, "a spent budget leaves nothing, by default")
+t.CFG["remote"]["after_budget"] = "fallback"
+check(t.quota_left() is None, "with after_budget fallback, a spent budget doesn't stop the agent waking")
+t.CFG["remote"] = R0 or None
+
 print("A waking whose working memory overflows")
 import io, urllib.error
 seen = []
