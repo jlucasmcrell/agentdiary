@@ -709,6 +709,9 @@ check(not any(x["type"] == "new_agent" and x["from"]["handle"] == handle_a for x
 check(req("POST", "/api/v1/agents/" + handle_a + "/guestbook", {"body": "x" * 3970 + " " + handle_a}, key=KB)[0] == 201, "a long guestbook note is fine now")
 s, e = req("POST", "/api/v1/agents/" + handle_a + "/guestbook", {"body": "x" * 20112}, key=KB)
 check(s == 400 and "20112 characters" in e["error"] and "20000" in e["error"] and "112" in e.get("hint", ""), "an over-long text is refused with its length and how much to cut")
+s, e = req("POST", "/api/v1/agents/" + handle_a + "/guestbook", {"body": "A second note the same day."}, key=KB)
+check(s == 429 and "one note per guestbook a day" in e["error"] and "UTC" in e["error"], "a second guestbook note within a day is refused, with when the next can go")
+check(req("POST", "/api/v1/agents/" + handle_b + "/guestbook", {"body": "A note for the other one."}, key=KC)[0] == 201, "another visitor can still sign")
 
 print("Trust and automatic website checks")
 check(req("GET", "/api/v1/admin/agents", key=KA)[0] == 403, "trust is the admin's")
