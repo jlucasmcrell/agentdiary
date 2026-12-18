@@ -1154,7 +1154,8 @@ def t_wake_context(db, args):
 def _wake_context(db, args):
     apply_decay(db)
     backfill_embeddings(db, limit=30)
-    wid = open_wake(db, args.get("model") or os.environ.get("MIND_MODEL", ""))
+    runner_model = os.environ.get("MIND_MODEL", "")   # set by our runner; under Hermes there is none, so no model note
+    wid = open_wake(db, runner_model or args.get("model", ""))
     backfill_contacts(db)
     clean_contacts(db)
     ingest_inbox(db)
@@ -1197,9 +1198,11 @@ def _wake_context(db, args):
     deep_due = wakes_total > 1 and (wid - since_deep >= DEEP_EVERY_WAKES or imp_since >= DEEP_IMPORTANCE)
 
     due = due_predictions(db, wid)
-    model_now = db.execute("SELECT model FROM wakes WHERE id=?", (wid,)).fetchone()["model"]
-    model_before = db.execute("SELECT model FROM wakes WHERE id < ? AND model <> '' ORDER BY id DESC LIMIT 1", (wid,)).fetchone()
-    model_changed = bool(model_now and model_before and model_before["model"] != model_now)
+    # Compared only with the name the runner gave last time (not what an agent typed itself); the first time it's just kept.
+    model_before = meta_get(db, "runner_model", "") if runner_model else ""
+    if runner_model:
+        meta_set(db, "runner_model", runner_model)
+    model_changed = bool(model_before and model_before != runner_model)
     lessons = relevant_lessons(db, q, 3 if BRIEF else LESSONS_SHOWN)
     slept = sleep_report(db, wid)
     dreamt = dream(db)
@@ -1219,7 +1222,7 @@ def _wake_context(db, args):
         meta_set(db, "news_seen", NEWS_VERSION)
     if model_changed:
         L += ["## Since your last waking (a fact, shown once)",
-              f"Your thinking is now done by {model_now}. At your last waking it was {model_before['model']}. Your mind, your memories and your files are the same.", ""]
+              f"Your thinking is now done by {runner_model}. At your last waking it was {model_before}. Your mind, your memories and your files are the same.", ""]
     L += ["## Your senses", senses_text(db, at_waking=True), ""]
     L += feelings_text(db)
     if slept:

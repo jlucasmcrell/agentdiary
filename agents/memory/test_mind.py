@@ -688,7 +688,7 @@ s.call("lesson", mistake="I promised a game move I couldn't make.", instead="Loo
 s.call("intend", content="Publish the new tide table for the harbour.")
 s.call("reflect_end", summary="Worked on the tide table."); s.close()
 env0 = os.environ.get("MIND_MODEL")
-os.environ["MIND_MODEL"] = "model-a"; s = Server(ldb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context"); s.call("reflect_end", summary="On model a."); s.close()
+os.environ["MIND_MODEL"] = "model-a"; s = Server(ldb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context", model="what I call myself"); s.call("reflect_end", summary="On model a."); s.close()
 check("Lessons you've kept" in ctx and "tide table before checking" in ctx and "(when: publishing tide tables)" in ctx, "kept lessons are shown at waking, with when they apply")
 check(ctx.index("tide table before checking") < ctx.index("game move"), "the one that fits what it's doing comes first")
 check("Since your last waking" not in ctx, "no model note when the earlier waking didn't record one")
