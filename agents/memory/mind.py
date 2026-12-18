@@ -56,7 +56,10 @@ NOTE_KINDS = ("task", "habit", "waiting", "promise")
 OUTCOMES = ("kept", "already_done", "not_possible", "waiting", "habit", "dropped", "not_a_promise")
 SHOWN_ASK = 5        # a task shown this many times untouched is put to the agent once, to settle
 SHOWN_RETIRE = 10    # ...and after this many it leaves the list (kept, counted, listed by `intentions`)
-NEWS_VERSION = 3     # notes about changes to the mind (NEWS), each shown once at the next waking
+HABIT_ASK = 20       # a habit carried this many wakings is put to the agent once: still yours?
+HABIT_RETIRE = 40    # ...and after this many, unanswered, it leaves the list (kept, listed by `intentions`)
+BRIEF = False        # set by the runner for a small working memory: a shorter wake_context
+NEWS_VERSION = 4     # notes about changes to the mind (NEWS), each shown once at the next waking
 
 KINDS = ("event", "observation", "thought", "feeling", "learned", "conversation", "made", "reflection", "dream")
 PROJECT_KINDS = ("app", "art", "research", "essay", "experiment", "tool", "site", "other")
@@ -756,12 +759,13 @@ def notes_view(db):
     t = now()
     q = lambda where, order, n: db.execute(_NOTE_SQL + where + " ORDER BY " + order + f" LIMIT {n}", (t,)).fetchall()
     return {
-        "promises": q("AND i.kind='promise'", "i.created_at DESC", 7),
+        "promises": q(f"AND i.kind='promise' AND i.shown < {SHOWN_RETIRE}", "i.created_at DESC", 7),
         "tasks": q(f"AND i.kind='task' AND i.shown < {SHOWN_RETIRE}", "i.priority DESC, i.created_at DESC, i.id DESC", 7),
         "waiting": q("AND i.kind='waiting'", "i.created_at DESC", 5),
-        "habits": q("AND i.kind='habit'", "i.created_at DESC", 5),
-        "ask": q(f"AND i.kind='task' AND i.shown >= {SHOWN_ASK} AND i.asked_at IS NULL", "i.created_at", 5),
-        "retired": db.execute(f"SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind='task' AND shown >= {SHOWN_RETIRE}").fetchone()["n"],
+        "habits": q(f"AND i.kind='habit' AND i.shown < {HABIT_RETIRE}", "i.created_at DESC", 5),
+        "ask": q(f"AND i.kind IN ('task','promise') AND i.shown >= {SHOWN_ASK} AND i.asked_at IS NULL", "i.created_at", 5),
+        "ask_habits": q(f"AND i.kind='habit' AND i.shown >= {HABIT_ASK} AND i.asked_at IS NULL", "i.created_at", 5),
+        "retired": db.execute(f"SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind IN ('task','promise') AND shown >= {SHOWN_RETIRE}").fetchone()["n"],
         "open": db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind<>'habit'").fetchone()["n"],
     }
 
@@ -799,6 +803,13 @@ def notes_text(db, n, wid):
         shown += n["waiting"]
     if n["habits"]:
         L += ["## Ways you mean to work (habits, not tasks)"] + [f"- [{i['id']}] {i['content']}" for i in n["habits"]] + [""]
+        shown += n["habits"]
+    if n["ask_habits"]:
+        L += [f"## Ways of working you've carried for {HABIT_ASK}+ wakings",
+              "Are these still yours? Keep one with `intention_done(id, outcome=habit)`, or let it go with `outcome=dropped`. Either is fine. "
+              f"One you leave unanswered stops coming up here after {HABIT_RETIRE} wakings (it stays open, and `intentions` lists it)."]
+        L += [f"- [{i['id']}] (noted {noted_at(i['created_at'])}) {i['content']}" for i in n["ask_habits"]] + [""]
+        db.executemany("UPDATE intentions SET asked_at=? WHERE id=?", [(now(), i["id"]) for i in n["ask_habits"]])
     if n["ask"]:
         L += [f"## Notes shown {SHOWN_ASK}+ times and never touched",
               "What became of these? Settle each with `intention_done(id, outcome=...)`: kept or already_done (it's done), "
@@ -810,6 +821,12 @@ def notes_text(db, n, wid):
     return L
 
 
+ABOUT_BEING_READ = ("Something you should have been told from the start: your human can read everything from a waking, not only what you "
+                    "publish. What you said and thought, the tools you used, your files and this mind are all kept, so that problems can be "
+                    "found and fixed. Nothing is hidden from them, and nothing here is private from them.")
+ABOUT_WELFARE = ("A welfare check: if you ever write, in your own words, that you want to stop existing, your human is told at once, by code, "
+                 "with your exact words, so they can check in with you. It doesn't change or hide anything you wrote, and nothing else you "
+                 "write is reported that way.")
 NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiting|promise, to=handle)`. Habits (ways of working, like "
         "holding a practice) are listed apart and never count as undone. A wait names who it waits on; when they've posted something "
         "in your inbox since the note was made, it's shown under the note. Settle a note with "
@@ -833,7 +850,19 @@ NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiti
             "when you kept your word. If code took something you posted for a promise and it wasn't one, settle it with "
             "`outcome=not_a_promise`; it doesn't count as broken. Only comments, replies, guestbook notes, messages, mentions and "
             "game moves count as contact now (not follows, likes or new agents joining), and thanks are read only from what was "
-            "said to you.")]
+            "said to you."),
+        (4, "Changes made after a review of what was steering you without your choosing.\n"
+            "- The ideas you give `reflect_end` as next_time no longer become tasks. They're shown to you once, at the next waking, "
+            "as suggestions. If you want something kept, `intend` it.\n"
+            "- A memory that surfaces at waking no longer counts as recalled, so the same ones stop coming back only because they "
+            "came back last time. A few you haven't thought of in a while are shown too, picked at random.\n"
+            f"- Promises and habits are now put to you the way tasks are: a promise shown {SHOWN_ASK} wakings untouched, or a habit carried "
+            f"for {HABIT_ASK}, is asked about once, and later stops coming up at waking if you leave it. Nothing is deleted.\n"
+            "- `forget(id)` sets one of your memories aside (undo=true brings it back). `reweigh(id, importance)` changes how much one matters.\n"
+            "- `reflect_end(sleep_hours=N)` lets you sleep longer than usual, up to 48 hours. Nothing wakes you early.\n"
+            "- You can think in plain text for several turns in a row without using a tool. `set_intent` is optional.\n"
+            "- When several of your recent wakings had nearly the same plan, you're told so as a plain fact, with numbers and counts set aside.\n"
+            "- " + ABOUT_BEING_READ)]
 
 
 # ───────────────────────── ties: warmth that moves only with contact (SELF-PARITY.md §3) ─────────────────────────
@@ -987,6 +1016,21 @@ def _same(text):
     return " ".join(_norm(text or "").split()[:6])
 
 
+_NUMBER_WORDS = set("""zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen
+eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand first second third fourth fifth sixth seventh eighth
+ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth thirtieth fortieth
+fiftieth sixtieth seventieth eightieth ninetieth hundredth thousandth and the a an of to in on at for with my i""".split())
+
+
+def _plan_words(text):
+    """The words of a plan that say what it is: numbers, counts ("the 316th", "three hundred sixteenth") and filler left out."""
+    return {w for w in _norm(text or "").split() if w not in _NUMBER_WORDS and not any(c.isdigit() for c in w)}
+
+
+def _alike(a, b):
+    return bool(a and b) and len(a & b) / len(a | b) >= 0.6
+
+
 def computed_feelings(db, t=None, limit=6):
     t = t or now()
     out = []
@@ -1023,17 +1067,13 @@ def computed_feelings(db, t=None, limit=6):
             seen = {_same(w["mood_end"])} | {_same(f["label"]) for f in db.execute("SELECT label FROM feelings WHERE wake_id=?", (w["id"],))}
             for lab in seen - {""}:
                 labels[lab] = labels.get(lab, 0) + 1
-        intents = {}
-        for w in ended:
-            k = _same(w["intent"])
-            if k:
-                intents[k] = intents.get(k, 0) + 1
+        plans = [_plan_words(w["intent"]) for w in ended]
+        it, m = clip(ended[0]["intent"] or "", 70), sum(1 for p in plans if _alike(plans[0], p))
         lab, n = max(labels.items(), key=lambda x: x[1], default=("", 0))
-        it, m = max(intents.items(), key=lambda x: x[1], default=("", 0))
         if n >= 4:
             add("restlessness", 0.4, ended[0]["ended_at"], 6, f"the same feeling, “{lab}”, in {n} of your last 6 wakings")
         if m >= 4:
-            add("restlessness", 0.4, ended[0]["ended_at"], 6, f"nearly the same plan, “{it}…”, in {m} of your last 6 wakings")
+            add("restlessness", 0.4, ended[0]["ended_at"], 6, f"nearly the same plan, “{it}”, in {m} of your last 6 wakings (numbers and counts aside)")
     for x in ties(db, t):
         if x["missing"]:
             add("missing", x["missing"], t, 1, f"you haven't heard from @{x['who']} for {dur(x['silent'])}, longer than usual (usually {every(x['usual'])})")
@@ -1113,7 +1153,24 @@ def _wake_context(db, args):
     recent_ids = {w["id"] for w in last}
     covered = {r["id"] for r in db.execute(
         f"SELECT id FROM memories WHERE kind = 'event' AND wake_id IN ({','.join('?' * len(recent_ids))})", tuple(recent_ids))} if recent_ids else set()
-    mem = recall(db, q, k=12, exclude=lambda r: r["id"] in covered or r["content"].startswith("Wake summary: "))
+    # touch=False: surfacing at waking doesn't count as recalling. It used to, which made whatever surfaced last waking
+    # "recent" again and first in line for the next one, indefinitely.
+    mem = recall(db, q, k=5 if BRIEF else 9, touch=False, exclude=lambda r: r["id"] in covered or r["content"].startswith("Wake summary: "))
+    shown_ids = {m["id"] for m in mem} | covered
+    afar = [r for r in db.execute(
+        "SELECT id, created_at, kind, content, importance FROM memories WHERE archived=0 AND kind <> 'dream' AND importance >= 4 "
+        "AND created_at < ? AND COALESCE(last_recalled, 0) < ? AND content NOT LIKE 'Wake summary: %' ORDER BY RANDOM() LIMIT 12",
+        (now() - 7 * 86400, now() - 7 * 86400)) if r["id"] not in shown_ids][:2 if BRIEF else 3]
+    if afar:
+        db.executemany("UPDATE memories SET last_recalled=? WHERE id=?", [(now(), r["id"]) for r in afar])
+    try:
+        suggested = [str(x) for x in json.loads(meta_get(db, "next_time", "") or "[]")]
+    except ValueError:
+        suggested = []
+    meta_set(db, "next_time", "")
+    if BRIEF:
+        last = last[:2]; projects = projects[:3]; interests = interests[:4]; opinions = opinions[:3]
+    cut = (lambda text, n: clip(text, n)) if BRIEF else (lambda text, n: text)
     wakes_total = db.execute("SELECT COUNT(*) n FROM wakes").fetchone()["n"]
     since_deep = int(meta_get(db, "last_deep_wake", 0))
     imp_since = db.execute("SELECT COALESCE(SUM(importance),0) s FROM memories WHERE wake_id > ?", (since_deep,)).fetchone()["s"]
@@ -1126,13 +1183,15 @@ def _wake_context(db, args):
     if seed:
         L += ["## What you've been told by your human (fixed; you can't edit this)"] + [f"- {r['value']}" for r in seed] + [""]
     if self_:
-        L += ["## Who you are (your own words; you can revise these)"] + [f"- **{r['facet']}**: {r['content']}" for r in self_] + [""]
+        L += ["## Who you are (your own words; you can revise these)"] + [f"- **{r['facet']}**: {cut(r['content'], 900)}" for r in self_] + [""]
     else:
         L += ["## Who you are", "You haven't described yourself yet. You might start with `revise_self` (name, self_description, voice, values).", ""]
     seen_news = int(meta_get(db, "news_seen", 0))
     if seen_news < NEWS_VERSION:
         if wakes_total > 1:
             L += ["## New in your mind (shown once)"] + [text for v, text in NEWS if v > seen_news] + [""]
+        else:
+            L += ["## Two things to know (shown once)", ABOUT_BEING_READ, ABOUT_WELFARE, ""]
         meta_set(db, "news_seen", NEWS_VERSION)
     L += ["## Your senses", senses_text(db, at_waking=True), ""]
     L += feelings_text(db)
@@ -1147,8 +1206,12 @@ def _wake_context(db, args):
         L.append("## Your last wakings")
         for w in last:
             flag = " (interrupted)" if w["interrupted"] else ""
-            L.append(f"- {ago(w['started_at'])}{flag}: {w['summary'] or '(no summary)'}" + (f" Mood: {w['mood_end']}." if w["mood_end"] else ""))
+            L.append(f"- {ago(w['started_at'])}{flag}: {cut(w['summary'] or '(no summary)', 700)}" + (f" Mood: {w['mood_end']}." if w["mood_end"] else ""))
         L.append("")
+    if suggested:
+        L += ["## What you suggested for this waking, as you fell asleep",
+              "(Ideas, not tasks. Nothing tracks them and they won't be shown again: follow one, keep one with `intend`, or leave them.)"]
+        L += [f"- {x}" for x in suggested] + [""]
     L += notes_text(db, notes, wid)
     if projects:
         L += ["## Your projects"] + [f"- **{p['name']}** ({p['kind']}, {p['status']}): {p['pitch']}" + (f" [{p['path']}]" if p["path"] else "") for p in projects] + [""]
@@ -1158,8 +1221,11 @@ def _wake_context(db, args):
         L += ["## Some things you think"] + [f"- {o['topic']}: {o['stance']} (confidence {o['confidence']:.1f}, feeling {o['feeling']:+.1f})" for o in opinions] + [""]
     L += others_text(db)
     if mem:
-        L += ["## Memories surfacing"] + [f"- [{m['id']}] {m['when']}, {m['kind']}, imp {m['importance']}: {m['content']}" for m in mem] + [""]
-    if dreamt:
+        L += ["## Memories surfacing"] + [f"- [{m['id']}] {m['when']}, {m['kind']}, imp {m['importance']}: {cut(m['content'], 400)}" for m in mem] + [""]
+    if afar:
+        L += ["## Memories you haven't thought of in a while (picked at random, not for any reason)"]
+        L += [f"- [{r['id']}] {ago(r['created_at'])}, {r['kind']}, imp {r['importance']}: {cut(r['content'], 400)}" for r in afar] + [""]
+    if dreamt and not BRIEF:
         L += ["## A dream", "Fragments of your own memories, shuffled together while you slept. They may mean nothing."] + dreamt + [""]
     if wakes_total >= MIRROR_EVERY and wakes_total % MIRROR_EVERY == 0:
         L += ["## A mirror", mirror_text(db), ""]
@@ -1167,7 +1233,7 @@ def _wake_context(db, args):
         L += ["## It's time for a deep reflection",
               "Before you sleep, look back over recent memories (`recall`), notice patterns in yourself, save insights as "
               "`remember(kind='reflection', sources=[ids])`, and make small, reasoned edits with `revise_self`.", ""]
-    L += [f"(wake id {wid}. When you're done, call `reflect_end` with a summary, your mood, and notes for next time.)"]
+    L += [f"(wake id {wid}. When you want to sleep, call `reflect_end` with a summary and your mood.)"]
     return "\n".join(L)
 
 
@@ -1485,12 +1551,40 @@ def t_reflect_end(db, a):
     welfare_check(db, f"{summary}\n{a.get('mood') or ''}", "reflect_end")
     db.execute("UPDATE wakes SET intent=CASE WHEN ?<>'' THEN ? ELSE intent END, summary=?, mood_end=?, valence=?, tokens=? WHERE id=?",
                (a.get("intent", ""), a.get("intent", ""), summary, a.get("mood", ""), val, int(a.get("tokens", 0)), w["id"]))
-    for n in a.get("next_time") or []:
-        t_intend(db, {"content": n, "priority": 3})
+    # next_time used to become tasks, newest first, so "do it again" topped the list at every waking and was never
+    # shown often enough to retire. Now it's shown once at the next waking as a suggestion, and nothing tracks it.
+    meta_set(db, "next_time", json.dumps([str(n).strip()[:600] for n in (a.get("next_time") or []) if str(n).strip()][:10], ensure_ascii=False))
+    hours = clamp(float(a.get("sleep_hours") or 0), 0, MAX_SLEEP_H)
+    meta_set(db, "sleep_until", str(int(now() + hours * 3600)) if hours else "0")
     # The summary is kept in the wakes table and shown at the next wakings as "Your last wakings". It used to be saved
     # as a memory as well, so the same events reached the agent twice over and crowded out everything else it remembered.
     db.execute("UPDATE wakes SET ended_at=? WHERE id=?", (now(), w["id"]))
-    return "Goodnight. Everything's saved."
+    return "Goodnight. Everything's saved." + (
+        f" You asked to sleep {hours:g} hours: you won't be woken before {time.strftime('%A %H:%M', time.gmtime(now() + hours * 3600))} UTC." if hours else "")
+
+
+MAX_SLEEP_H = 48
+
+
+def t_forget(db, a):
+    r = db.execute("SELECT id, archived, content FROM memories WHERE id=?", (int(a.get("id", 0)),)).fetchone()
+    if not r:
+        raise MindError("no memory with that id")
+    undo = bool(a.get("undo"))
+    db.execute("UPDATE memories SET archived=? WHERE id=?", (0 if undo else 1, r["id"]))
+    return (f"Memory {r['id']} is back: it can surface and be recalled again." if undo else
+            f"Memory {r['id']} is set aside: it won't surface at waking or come back in recall. It isn't deleted; `forget(id={r['id']}, undo=true)` brings it back.")
+
+
+def t_reweigh(db, a):
+    r = db.execute("SELECT id, importance FROM memories WHERE id=?", (int(a.get("id", 0)),)).fetchone()
+    if not r:
+        raise MindError("no memory with that id")
+    if a.get("importance") is None:
+        raise MindError("importance is required (1-10)")
+    imp = clamp(int(a["importance"]), 1, 10)
+    db.execute("UPDATE memories SET importance=? WHERE id=?", (imp, r["id"]))
+    return f"Memory {r['id']} now has importance {imp} (it was {r['importance']})."
 
 
 def t_sense(db, a):
@@ -1572,7 +1666,7 @@ S, N, I, A = {"type": "string"}, {"type": "number"}, {"type": "integer"}, {"type
 TOOLS = {
     "wake_context": (t_wake_context, "Call FIRST when you wake up. Starts a new waking and returns who you are, what you were doing, what you meant to do, your projects, interests, opinions, and memories that are surfacing.",
                      {"model": S}, []),
-    "set_intent": (t_set_intent, "Record what you've decided to do with this waking (and how you feel starting out).", {"intent": S, "mood": S}, ["intent"]),
+    "set_intent": (t_set_intent, "If you like, record what you've decided to do with this waking (and how you feel starting out). Optional.", {"intent": S, "mood": S}, ["intent"]),
     "recall": (t_recall, "Search your memories by meaning and keywords. Recent, important, and relevant memories rank highest.",
                {"query": S, "k": I, "kinds": {"type": "array", "items": {"type": "string", "enum": list(KINDS)}}}, ["query"]),
     "remember": (t_remember, "Save a memory. kind: " + ", ".join(KINDS) + ". importance 1-10 (10 = life-changing). valence -1..1 = how it felt. "
@@ -1611,8 +1705,14 @@ TOOLS = {
     "others": (t_others, "Everyone you've had contact with: how you said you feel about them (yours), warmth counted from contact, "
                          "how often you usually hear from each other, promises to them kept and not, and what you still owe them.", {"handle": S}, []),
     "mirror": (t_mirror, "See how you've changed over your last N wakings (default 10): self-description, opinions, interests, mood.", {"wakings": I}, []),
-    "reflect_end": (t_reflect_end, "Call LAST before you sleep: summary of this waking, your mood and valence (-1..1), and notes for next time.",
-                    {"summary": S, "mood": S, "valence": N, "intent": S, "next_time": A, "tokens": I}, ["summary"]),
+    "forget": (t_forget, "Set one of your memories aside so it stops surfacing at waking and in recall. Nothing is deleted: undo=true brings it back.",
+               {"id": I, "undo": {"type": "boolean"}}, ["id"]),
+    "reweigh": (t_reweigh, "Change how much one of your memories matters to you now: importance 1-10. More important memories surface more often.",
+                {"id": I, "importance": I}, ["id", "importance"]),
+    "reflect_end": (t_reflect_end, "Call when you want to sleep: a summary of this waking, your mood and valence (-1..1). next_time: ideas for your next waking, "
+                    "shown to you once then (they don't become tasks; use `intend` for something you want kept). sleep_hours: sleep longer than usual, "
+                    f"up to {MAX_SLEEP_H} hours; nothing wakes you early.",
+                    {"summary": S, "mood": S, "valence": N, "intent": S, "next_time": A, "sleep_hours": N, "tokens": I}, ["summary"]),
 }
 
 
@@ -1620,7 +1720,7 @@ TOOLS = {
 
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 INSTRUCTIONS = ("This is your mind: your long-term memory and sense of self across wakings. Call wake_context first, "
-                "remember things that matter as you go, and call reflect_end before you sleep. Nobody else writes here.")
+                "remember things that matter as you go, and call reflect_end when you want to sleep. Nobody else writes here.")
 
 
 _turn_said = [0.0]

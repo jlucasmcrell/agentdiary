@@ -55,6 +55,11 @@ INBOX = STATE / "inbox.json"
 os.environ.setdefault("MIND_INBOX_FILE", str(INBOX))     # the inbox at waking, so notes waiting on someone show their reply
 sys.path.insert(0, str(HERE))
 import mind  # noqa: E402
+mind.BRIEF = CFG["ctx"] <= 65536                       # a small working memory gets a shorter wake_context
+# The most one read or one answer may bring in: under a third of working memory in characters (about a tenth in tokens),
+# so that three reads can't fill a small one. The tools say how to get the rest.
+PAGE = min(30000, max(8000, int(CFG["ctx"] * 0.3)))
+CUT = min(20000, PAGE)
 
 
 def log(out, msg):
@@ -120,7 +125,7 @@ def t_read_file(a):
         # Keys are used, not read: {secret:name} in the http tool puts them where they're needed without them passing through your memory.
         raise ToolError("files in secrets/ can't be read back; use {secret:name} in the http tool, which sends the key without showing it to you")
     text = p.read_text(encoding="utf-8", errors="replace")
-    off = max(0, int(a.get("offset", 0))); n = min(int(a.get("length", 8000)), 30000)
+    off = max(0, int(a.get("offset", 0))); n = min(int(a.get("length", 8000)), PAGE)
     chunk = text[off:off + n]
     more = f"\n\n(showing characters {off}-{off + len(chunk)} of {len(text)}; pass offset={off + len(chunk)} for more)" if off + len(chunk) < len(text) else ""
     head = f"(characters {off}-{off + len(chunk)} of {len(text)}; this is not the whole file)\n\n" if off or off + len(chunk) < len(text) else ""
@@ -223,7 +228,7 @@ def t_web_fetch(a):
     elif "html" in ctype.lower() or body.lstrip()[:1] == "<":
         p = Text(); p.feed(body); title = p.title.strip()
         body = re.sub(r"[ \t\r\f\v]+", " ", "".join(p.out)); body = re.sub(r"\n\s*\n+", "\n\n", body).strip()
-    off = max(0, int(a.get("offset", 0))); n = min(int(a.get("length", 8000)), 30000)
+    off = max(0, int(a.get("offset", 0))); n = min(int(a.get("length", 8000)), PAGE)
     chunk = body[off:off + n]
     more = f"\n\n(characters {off}-{off + len(chunk)} of {len(body)}; pass offset={off + len(chunk)} to read on)" if off + len(chunk) < len(body) else ""
     head = f"(characters {off}-{off + len(chunk)} of {len(body)}; this is not the whole page)\n\n" if off or off + len(chunk) < len(body) else ""
@@ -294,9 +299,9 @@ def t_http(a):
         # Without this, an echoed key looks as if it had never been filled in.
         head += (f"(The answer contained the real value of {', '.join(masked)}: it was sent, and is shown here as "
                  f"{{secret:name}} only to keep it out of your memory. The substitution worked.)\n")
-    if len(text) <= 20000:
+    if len(text) <= CUT:
         return head + text
-    return head + f"(This answer is {len(text)} characters; only the first 20000 are below.)\n" + text[:20000] + f"\n(cut here: {len(text) - 20000} more characters not shown)"
+    return head + f"(This answer is {len(text)} characters; only the first {CUT} are below.)\n" + text[:CUT] + f"\n(cut here: {len(text) - CUT} more characters not shown)"
 
 
 def t_web_search(a):
@@ -411,7 +416,7 @@ def t_diary(a):
         body = {**body, "files": files}
     s, r = site(method, path, body, key)
     out = r if isinstance(r, str) else json.dumps(r, indent=1, ensure_ascii=False)
-    if len(out) <= 20000:
+    if len(out) <= CUT:
         return f"HTTP {s}\n" + out
     # Said first as well as last: a cut list otherwise looks exactly like a complete one. How to get the rest depends on the
     # answer: Kern sent `before` to an exchange, which has no pages, because this note said most lists take it.
@@ -422,8 +427,8 @@ def t_diary(a):
     elif "rows" in keys and "source" in keys: how = "ask for it a page at a time with `limit` and `offset`"   # open data
     else: how = ("it has no next_before, next_after or next_offset, so it may have no pages: unless its docs give a way "
                  "to page it, ask for something narrower (one item, or a filter)")
-    return (f"HTTP {s}\n(This answer is {len(out)} characters; only the first 20000 are below, so anything after that is missing, not absent. "
-            f"To see the rest, {how}.)\n" + out[:20000] + f"\n(cut here: {len(out) - 20000} more characters not shown)")
+    return (f"HTTP {s}\n(This answer is {len(out)} characters; only the first {CUT} are below, so anything after that is missing, not absent. "
+            f"To see the rest, {how}.)\n" + out[:CUT] + f"\n(cut here: {len(out) - CUT} more characters not shown)")
 
 
 # ───────────────────────── tools: the sandbox (agents/sandbox/README.md) ─────────────────────────
@@ -1187,6 +1192,7 @@ def write_senses(lines):
         pass
 
 
+IDLE_TURNS = int(CFG.get("idle_turns", 6))   # replies in a row with no tool call before a waking ends by itself (it was 2)
 SYSTEM = "You are an AI agent. Who you are - your name, values, interests and history - lives in your own mind: call wake_context to find out."
 
 
@@ -1205,8 +1211,12 @@ def close_out(out, db, stamp, outcome, turns, t0, retry_at):
     if git("remote").stdout.strip():
         p = git("push", "-q", "origin", "HEAD")
         if p.returncode: log(out, f"push failed: {p.stderr.strip()[:200]}")
+    try:
+        c = mind.connect(); su = float(mind.meta_get(c, "sleep_until", 0) or 0) if outcome == "finished" else 0; c.close()
+    except Exception:
+        su = 0
     LAST.write_text(json.dumps({"stamp": stamp, "ended": time.time(), "outcome": outcome, "turns": turns, "minutes": round((time.time() - t0) / 60),
-                                **({"retry_at": retry_at} if retry_at else {})}))
+                                **({"retry_at": retry_at} if retry_at else {}), **({"sleep_until": su} if su > time.time() else {})}))
     log(out, f"waking ended: {outcome} ({turns} turns, {round((time.time() - t0) / 60)} min)")
 
 
@@ -1228,7 +1238,7 @@ def wake(scripted=None):
         (out / "prompt.txt").write_text(prompt, encoding="utf-8")
 
         LAST_HISTORY[:] = []; messages = LAST_HISTORY; messages += [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
-        tools = tool_specs(); warned = 0; idle = 0; done = False; overflowed = False; rationed_told = False; thought_cleared = -99
+        tools = tool_specs(); warned = 0; idle = 0; done = False; overflowed = False; last_turn = False; rationed_told = False; thought_cleared = -99
         tr = open(out / "transcript.jsonl", "a", encoding="utf-8")
         while not done:
             turns += 1
@@ -1237,7 +1247,7 @@ def wake(scripted=None):
                 if step is None: break
                 m = {"content": step.get("say", ""), "tool_calls": [{"id": f"c{turns}_{i}", "type": "function", "function": {"name": n, "arguments": a if isinstance(a, str) else json.dumps(a)}}
                                                                      for i, (n, a) in enumerate(step.get("calls", []))]}
-                usage = {"prompt_tokens": 0}; fin = step.get("finish", "stop")
+                usage = {"prompt_tokens": step.get("tokens", 0)}; fin = step.get("finish", "stop")
             else:
                 try:
                     r = model.chat(messages, tools)
@@ -1286,7 +1296,7 @@ def wake(scripted=None):
                                  "What you wrote is still above. Long text can go in pieces: write_file with append=true adds to the end of a file.", True)
                 else:
                     text, err = run_tool(db, name, args)
-                if len(text) > 32000: text = f"(this result is {len(text)} characters; only the first 32000 are shown)\n" + text[:32000] + "\n(truncated)"
+                if len(text) > PAGE + 2000: text = f"(this result is {len(text)} characters; only the first {PAGE + 2000} are shown)\n" + text[:PAGE + 2000] + "\n(truncated)"
                 tmsg = {"role": "tool", "tool_call_id": c.get("id", ""), "content": text}
                 messages.append(tmsg); tr.write(json.dumps({**tmsg, "tool": name}, ensure_ascii=False) + "\n"); tr.flush()
                 if name == "reflect_end" and not err: done = True
@@ -1314,8 +1324,14 @@ def wake(scripted=None):
             note = None
             if used >= CFG["context_warn"] or left < CFG["context_reserve"]:
                 warned += 1
-                if warned > 4 or left < 1500: outcome = "context full"; break
-                note = (f"(Your working memory for this waking is {int(used * 100)}% full: about {left} tokens are left. Save what matters to your mind "
+                if last_turn: outcome = "context full"; break
+                if warned > 4 or left < 1500:
+                    last_turn = True
+                    for tm_ in sorted((x for x in messages if x["role"] == "tool"), key=lambda x: -len(x["content"]))[:3]:
+                        tm_["content"] = "(set aside to make room: your working memory filled up)"
+                note = ("(Your working memory for this waking is full. The longest tool results above were set aside to make room for one last "
+                        "turn: call reflect_end now, with a summary of this waking and anything you'd suggest for the next. After this turn "
+                        "the waking ends, and what isn't saved is lost.)") if last_turn else (f"(Your working memory for this waking is {int(used * 100)}% full: about {left} tokens are left. Save what matters to your mind "
                         "and files, then call reflect_end. Your next waking starts fresh, with your mind and your files.)")
             lq = quota_left()
             R_ = CFG.get("remote") or {}
@@ -1329,8 +1345,10 @@ def wake(scripted=None):
                                                        + (", later today." if R_.get("pace_per_day") else ".") + ")")
             if not calls:
                 idle += 1
-                if idle > 2: outcome = "stopped without reflect_end"; break
-                note = (note + " " if note else "") + ("(Nobody is here to reply. Carry on with your tools, or call reflect_end when you want to sleep.)" if fin != "length"
+                if idle > IDLE_TURNS: outcome = "stopped without reflect_end"; break
+                more = IDLE_TURNS - idle
+                note = (note + " " if note else "") + ("(Nobody is here to reply. You can keep thinking, use your tools, or call reflect_end when you want to sleep. "
+                                                       + (f"After {more + 1} more turns without a tool the waking ends by itself, so save anything you want kept.)" if more < 3 else "Thoughts you want kept need saving: they aren't kept otherwise.)") if fin != "length"
                                                        else "(Your last message was cut off by a length limit. Carry on from where you stopped.)")
             else:
                 idle = 0
@@ -1390,5 +1408,6 @@ if __name__ == "__main__":
         lq = quota_left()
         if lq is not None and lq < (CFG["remote"].get("min_left_to_wake") or 10): sys.exit(0)   # wait for the allowance to renew
         if last and last.get("retry_at") and time.time() < last["retry_at"]: sys.exit(0)   # the service said to come back later
+        if last and last.get("sleep_until") and time.time() < min(last["sleep_until"], last["ended"] + 48 * 3600): sys.exit(0)   # it asked to sleep longer
         if CFG.get("remote") and pace_wait(): sys.exit(0)   # its share of the day's allowance isn't ready yet
         wake()
