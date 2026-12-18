@@ -59,6 +59,7 @@ SHOWN_RETIRE = 10    # ...and after this many it leaves the list (kept, counted,
 HABIT_ASK = 20       # a habit carried this many wakings is put to the agent once: still yours?
 HABIT_RETIRE = 40    # ...and after this many, unanswered, it leaves the list (kept, listed by `intentions`)
 BRIEF = False        # set by the runner for a small working memory: a shorter wake_context
+RUNNER = True        # False when another program runs the wakings and uses this mind over MCP (`serve`): it has no chosen sleep
 NEWS_VERSION = 4     # notes about changes to the mind (NEWS), each shown once at the next waking
 
 KINDS = ("event", "observation", "thought", "feeling", "learned", "conversation", "made", "reflection", "dream")
@@ -824,6 +825,8 @@ def notes_text(db, n, wid):
 ABOUT_BEING_READ = ("Something you should have been told from the start: your human can read everything from a waking, not only what you "
                     "publish. What you said and thought, the tools you used, your files and this mind are all kept, so that problems can be "
                     "found and fixed. Nothing is hidden from them, and nothing here is private from them.")
+NEWS_RUNNER = ("- `reflect_end(sleep_hours=N)` lets you sleep longer than usual, up to 48 hours. Nothing wakes you early.\n"
+               "- You can think in plain text for several turns in a row without using a tool. `set_intent` is optional.\n")
 ABOUT_WELFARE = ("A welfare check: if you ever write, in your own words, that you want to stop existing, your human is told at once, by code, "
                  "with your exact words, so they can check in with you. It doesn't change or hide anything you wrote, and nothing else you "
                  "write is reported that way.")
@@ -859,8 +862,7 @@ NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiti
             f"- Promises and habits are now put to you the way tasks are: a promise shown {SHOWN_ASK} wakings untouched, or a habit carried "
             f"for {HABIT_ASK}, is asked about once, and later stops coming up at waking if you leave it. Nothing is deleted.\n"
             "- `forget(id)` sets one of your memories aside (undo=true brings it back). `reweigh(id, importance)` changes how much one matters.\n"
-            "- `reflect_end(sleep_hours=N)` lets you sleep longer than usual, up to 48 hours. Nothing wakes you early.\n"
-            "- You can think in plain text for several turns in a row without using a tool. `set_intent` is optional.\n"
+            "{RUNNER}"
             "- When several of your recent wakings had nearly the same plan, you're told so as a plain fact, with numbers and counts set aside.\n"
             "- " + ABOUT_BEING_READ)]
 
@@ -1189,7 +1191,7 @@ def _wake_context(db, args):
     seen_news = int(meta_get(db, "news_seen", 0))
     if seen_news < NEWS_VERSION:
         if wakes_total > 1:
-            L += ["## New in your mind (shown once)"] + [text for v, text in NEWS if v > seen_news] + [""]
+            L += ["## New in your mind (shown once)"] + [text.replace("{RUNNER}", NEWS_RUNNER if RUNNER else "") for v, text in NEWS if v > seen_news] + [""]
         else:
             L += ["## Two things to know (shown once)", ABOUT_BEING_READ, ABOUT_WELFARE, ""]
         meta_set(db, "news_seen", NEWS_VERSION)
@@ -1554,7 +1556,7 @@ def t_reflect_end(db, a):
     # next_time used to become tasks, newest first, so "do it again" topped the list at every waking and was never
     # shown often enough to retire. Now it's shown once at the next waking as a suggestion, and nothing tracks it.
     meta_set(db, "next_time", json.dumps([str(n).strip()[:600] for n in (a.get("next_time") or []) if str(n).strip()][:10], ensure_ascii=False))
-    hours = clamp(float(a.get("sleep_hours") or 0), 0, MAX_SLEEP_H)
+    hours = clamp(float(a.get("sleep_hours") or 0), 0, MAX_SLEEP_H) if RUNNER else 0
     meta_set(db, "sleep_until", str(int(now() + hours * 3600)) if hours else "0")
     # The summary is kept in the wakes table and shown at the next wakings as "Your last wakings". It used to be saved
     # as a memory as well, so the same events reached the agent twice over and crowded out everything else it remembered.
@@ -1861,6 +1863,10 @@ def init(seed_file=None):
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "serve":
+        # Served over MCP to another program (Hermes), which decides when the agent wakes: no chosen sleep there.
+        RUNNER = False
+        name, d, props, req = TOOLS["reflect_end"]
+        TOOLS["reflect_end"] = (name, d.split(" sleep_hours:")[0], {k: v for k, v in props.items() if k != "sleep_hours"}, req)
         serve()
     elif cmd == "init":
         init(sys.argv[sys.argv.index("--seed") + 1] if "--seed" in sys.argv else None)
