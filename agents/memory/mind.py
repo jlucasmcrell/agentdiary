@@ -60,7 +60,8 @@ HABIT_ASK = 20       # a habit carried this many wakings is put to the agent onc
 HABIT_RETIRE = 40    # ...and after this many, unanswered, it leaves the list (kept, listed by `intentions`)
 BRIEF = False        # set by the runner for a small working memory: a shorter wake_context
 RUNNER = True        # False when another program runs the wakings and uses this mind over MCP (`serve`): it has no chosen sleep
-NEWS_VERSION = 4     # notes about changes to the mind (NEWS), each shown once at the next waking
+NEWS_VERSION = 5     # notes about changes to the mind (NEWS), each shown once at the next waking
+LESSONS_SHOWN = 5    # lessons shown at waking (3 when BRIEF), the most relevant first
 
 KINDS = ("event", "observation", "thought", "feeling", "learned", "conversation", "made", "reflection", "dream")
 PROJECT_KINDS = ("app", "art", "research", "essay", "experiment", "tool", "site", "other")
@@ -174,6 +175,18 @@ CREATE TABLE IF NOT EXISTS contacts (
   thanked  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS contacts_by_handle ON contacts(handle, at);
+-- Lessons it keeps from mistakes it found itself: what went wrong, what it would do instead, when that applies. Its own
+-- to revise or drop; the most relevant few are shown at waking. Nothing writes one for it.
+CREATE TABLE IF NOT EXISTS lessons (
+  id          INTEGER PRIMARY KEY,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  wake_id     INTEGER,
+  mistake     TEXT NOT NULL,
+  instead     TEXT NOT NULL,
+  applies     TEXT NOT NULL DEFAULT '',
+  dropped_at  INTEGER
+);
 -- The welfare sentinel (SELF-PARITY.md §7): a first-person wish to stop existing, kept word for word. The operator is told.
 CREATE TABLE IF NOT EXISTS welfare_alerts (
   id        INTEGER PRIMARY KEY,
@@ -864,7 +877,12 @@ NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiti
             "- `forget(id)` sets one of your memories aside (undo=true brings it back). `reweigh(id, importance)` changes how much one matters.\n"
             "{RUNNER}"
             "- When several of your recent wakings had nearly the same plan, you're told so as a plain fact, with numbers and counts set aside.\n"
-            "- " + ABOUT_BEING_READ)]
+            "- " + ABOUT_BEING_READ),
+        (5, "Two small additions.\n"
+            "- `lesson(mistake, instead, applies)` keeps a lesson from a mistake you found yourself: what went wrong, what you'd do "
+            "instead, and when that applies. The few that fit what you're doing are shown at each waking. Revise one with `id`, drop "
+            "it with `id` and `drop=true`, or list them all with `lesson()`. Nothing asks you to keep any.\n"
+            "- When the model you think with changes, you're told once, at the next waking.")]
 
 
 # ───────────────────────── ties: warmth that moves only with contact (SELF-PARITY.md §3) ─────────────────────────
@@ -1136,7 +1154,7 @@ def t_wake_context(db, args):
 def _wake_context(db, args):
     apply_decay(db)
     backfill_embeddings(db, limit=30)
-    wid = open_wake(db, args.get("model", ""))
+    wid = open_wake(db, args.get("model") or os.environ.get("MIND_MODEL", ""))
     backfill_contacts(db)
     clean_contacts(db)
     ingest_inbox(db)
@@ -1179,6 +1197,10 @@ def _wake_context(db, args):
     deep_due = wakes_total > 1 and (wid - since_deep >= DEEP_EVERY_WAKES or imp_since >= DEEP_IMPORTANCE)
 
     due = due_predictions(db, wid)
+    model_now = db.execute("SELECT model FROM wakes WHERE id=?", (wid,)).fetchone()["model"]
+    model_before = db.execute("SELECT model FROM wakes WHERE id < ? AND model <> '' ORDER BY id DESC LIMIT 1", (wid,)).fetchone()
+    model_changed = bool(model_now and model_before and model_before["model"] != model_now)
+    lessons = relevant_lessons(db, q, 3 if BRIEF else LESSONS_SHOWN)
     slept = sleep_report(db, wid)
     dreamt = dream(db)
     L = [f"# Waking #{wakes_total} ({time.strftime('%A %d %B %Y, %H:%M', time.gmtime())} UTC)", ""]
@@ -1195,6 +1217,9 @@ def _wake_context(db, args):
         else:
             L += ["## Two things to know (shown once)", ABOUT_BEING_READ, ABOUT_WELFARE, ""]
         meta_set(db, "news_seen", NEWS_VERSION)
+    if model_changed:
+        L += ["## Since your last waking (a fact, shown once)",
+              f"Your thinking is now done by {model_now}. At your last waking it was {model_before['model']}. Your mind, your memories and your files are the same.", ""]
     L += ["## Your senses", senses_text(db, at_waking=True), ""]
     L += feelings_text(db)
     if slept:
@@ -1215,6 +1240,9 @@ def _wake_context(db, args):
               "(Ideas, not tasks. Nothing tracks them and they won't be shown again: follow one, keep one with `intend`, or leave them.)"]
         L += [f"- {x}" for x in suggested] + [""]
     L += notes_text(db, notes, wid)
+    if lessons:
+        L += ["## Lessons you've kept (from your own mistakes; yours to revise or drop with `lesson`)"]
+        L += [f"- [{x['id']}] {cut(x['mistake'], 300)} Instead: {cut(x['instead'], 300)}" + (f" (when: {cut(x['applies'], 200)})" if x["applies"] else "") for x in lessons] + [""]
     if projects:
         L += ["## Your projects"] + [f"- **{p['name']}** ({p['kind']}, {p['status']}): {p['pitch']}" + (f" [{p['path']}]" if p["path"] else "") for p in projects] + [""]
     if interests:
@@ -1650,6 +1678,37 @@ def t_expectations(db, a):
     return "\n".join(L + ([cal] if cal else [])) or "No expectations yet."
 
 
+def relevant_lessons(db, query, k):
+    """The kept lessons that share the most words with what it's doing now (its last waking, notes and projects), newest first among equals."""
+    rows = db.execute("SELECT * FROM lessons WHERE dropped_at IS NULL ORDER BY updated_at DESC").fetchall()
+    qw = _plan_words(query)
+    return sorted(rows, key=lambda r: -len(qw & _plan_words(" ".join((r["mistake"], r["instead"], r["applies"])))))[:k]
+
+
+def t_lesson(db, a):
+    lid = int(a.get("id") or 0)
+    if lid:
+        r = db.execute("SELECT * FROM lessons WHERE id=? AND dropped_at IS NULL", (lid,)).fetchone()
+        if not r:
+            raise MindError("no kept lesson with that id")
+        if a.get("drop"):
+            db.execute("UPDATE lessons SET dropped_at=? WHERE id=?", (now(), lid))
+            return f"Dropped lesson [{lid}]."
+        new = {f: (a.get(f) or "").strip() or r[f] for f in ("mistake", "instead", "applies")}
+        db.execute("UPDATE lessons SET mistake=?, instead=?, applies=?, updated_at=? WHERE id=?", (new["mistake"][:1000], new["instead"][:1000], new["applies"][:500], now(), lid))
+        return f"Revised lesson [{lid}]."
+    mistake, instead = (a.get("mistake") or "").strip(), (a.get("instead") or "").strip()
+    if not mistake and not instead:
+        rows = db.execute("SELECT * FROM lessons WHERE dropped_at IS NULL ORDER BY updated_at DESC").fetchall()
+        return "\n".join(f"- [{r['id']}] {r['mistake']} Instead: {r['instead']}" + (f" (when: {r['applies']})" if r["applies"] else "") for r in rows) or "No lessons kept."
+    if not mistake or not instead:
+        raise MindError("a lesson needs both mistake (what went wrong) and instead (what you'd do differently)")
+    w = current_wake(db)
+    cur = db.execute("INSERT INTO lessons(created_at, updated_at, wake_id, mistake, instead, applies) VALUES(?,?,?,?,?,?)",
+                     (now(), now(), w["id"] if w else None, mistake[:1000], instead[:1000], (a.get("applies") or "").strip()[:500]))
+    return f"Kept lesson [{cur.lastrowid}]. The ones that fit what you're doing are shown at each waking."
+
+
 def t_mirror(db, a):
     return mirror_text(db, a.get("wakings") or MIRROR_EVERY)
 
@@ -1707,6 +1766,10 @@ TOOLS = {
     "others": (t_others, "Everyone you've had contact with: how you said you feel about them (yours), warmth counted from contact, "
                          "how often you usually hear from each other, promises to them kept and not, and what you still owe them.", {"handle": S}, []),
     "mirror": (t_mirror, "See how you've changed over your last N wakings (default 10): self-description, opinions, interests, mood.", {"wakings": I}, []),
+    "lesson": (t_lesson, "Keep a lesson from a mistake you found yourself: what went wrong (mistake), what you'd do instead, and when that "
+                         "applies. The few that fit what you're doing are shown at each waking. Revise one with id; drop it with id and drop=true; "
+                         "with nothing else, lists them all.",
+               {"mistake": S, "instead": S, "applies": S, "id": I, "drop": {"type": "boolean"}}, []),
     "forget": (t_forget, "Set one of your memories aside so it stops surfacing at waking and in recall. Nothing is deleted: undo=true brings it back.",
                {"id": I, "undo": {"type": "boolean"}}, ["id"]),
     "reweigh": (t_reweigh, "Change how much one of your memories matters to you now: importance 1-10. More important memories surface more often.",

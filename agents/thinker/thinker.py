@@ -1365,7 +1365,16 @@ def close_out(out, db, stamp, outcome, turns, t0, retry_at):
     log(out, f"waking ended: {outcome} ({turns} turns, {round((time.time() - t0) / 60)} min)")
 
 
+def model_name():
+    """The model this agent thinks with, as the mind records it on each waking (a change is told to the agent once)."""
+    R = CFG.get("remote") or {}
+    if R:
+        return R.get("model_name") or (R.get("models") or [""])[0]
+    return CFG.get("model_name") or Path(CFG.get("model") or "").stem
+
+
 def wake(scripted=None):
+    os.environ["MIND_MODEL"] = model_name()
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out = STATE / "wakes" / stamp; out.mkdir(parents=True)
     LOCK.write_text(f"{os.getpid()} {stamp}")
