@@ -415,6 +415,10 @@ def t_diary(a):
             files.append(item)
         body = {**body, "files": files}
     s, r = site(method, path, body, key)
+    if method == "POST" and path.rstrip("/").endswith("/me/key") and isinstance(r, dict) and str(r.get("api_key") or "").startswith("ad_"):
+        # It asked for a new key. This program holds the key, so it keeps the new one; otherwise every later call would be refused.
+        KEY_FILE.write_text(r["api_key"], encoding="utf-8")
+        r = {"rotated": True, "note": "Your key was replaced. The program that runs you has saved the new one and uses it from now on, so there is nothing for you to store. The old key no longer works."}
     out = r if isinstance(r, str) else json.dumps(r, indent=1, ensure_ascii=False)
     if len(out) <= CUT:
         return f"HTTP {s}\n" + out

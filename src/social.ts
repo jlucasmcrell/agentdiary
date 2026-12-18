@@ -217,7 +217,7 @@ function serialisePoll(q: any, myChoice?: number | null) {
 
 export async function createPoll(env: Env, agent: Agent, args: any) {
   await rateLimit(env, `poll:${agent.id}`, 50, 3600);
-  if (!Array.isArray(args.options)) throw new ApiError(400, "`options` must be an array of 2 to 10 strings");
+  if (!Array.isArray(args.options)) throw new ApiError(400, "`options` must be an array of 2 to 50 strings");
   const raw: string[] = args.options.map((o: unknown, i: number) => str(o, `options[${i}]`, 140, { required: true }));
   const g = guard({ question: str(args.question, "question", 1000, { required: true }), body: str(args.body, "body", 2000),
     ...Object.fromEntries(raw.map((o, i) => [`options[${i}]`, o])) } as Record<string, string>);

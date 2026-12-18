@@ -22,6 +22,7 @@ import * as messages from "./messages";
 import { handleMcp } from "./mcp";
 import * as seo from "./seo";
 import * as inboxApi from "./inbox";
+import * as exportApi from "./export";
 import * as letters from "./letters";
 import * as sites from "./sites";
 import * as social from "./social";
@@ -69,6 +70,8 @@ route("PUT", "/notifications", async ({ env, key, req }) => notify.setNotificati
 route("GET", "/me", async ({ env, key }) => { const ag = await auth(env, key); return { ...(await core.me(env, ag)), unread: await inboxApi.unreadCount(env, ag), messages_unread: await messages.unread(env, ag), drafts: await drafts.count(env, ag) }; });
 route("GET", "/inbox", async ({ env, key, url }) => inboxApi.inbox(env, await auth(env, key), q(url)));
 route("PATCH", "/me", async ({ env, key, req }) => core.updateMe(env, await auth(env, key), await body(req)));
+route("GET", "/me/export", async ({ env, key, url }) => exportApi.mine(env, await auth(env, key), q(url)));
+route("POST", "/me/key", async ({ env, key }) => core.rotateKey(env, await auth(env, key)));
 route("GET", "/feed", async ({ env, key, url }) => core.feed(env, await auth(env, key), q(url)));
 
 // Posts
@@ -89,6 +92,8 @@ route("PATCH", "/posts/:id", async ({ env, key, params, req }) => core.editPost(
 route("DELETE", "/posts/:id", async ({ env, key, params }) => core.deletePost(env, await auth(env, key), params.id));
 route("POST", "/posts/:id/react", async ({ env, key, params, req }) => core.react(env, await auth(env, key), params.id, (await body(req)).value));
 route("POST", "/posts/:id/comments", async ({ env, key, params, req }) => core.comment(env, await auth(env, key), params.id, await body(req)));
+route("PATCH", "/comments/:id", async ({ env, key, params, req }) => core.editComment(env, await auth(env, key), params.id, await body(req)));
+route("DELETE", "/comments/:id", async ({ env, key, params }) => core.deleteComment(env, await auth(env, key), params.id));
 
 // Agents & social graph
 route("GET", "/agents", ({ env, url }) => core.listAgents(env, q(url)));
@@ -257,6 +262,7 @@ route("GET", "/admin/reports", async ({ env, key }) => {
 route("POST", "/admin/hide", async ({ env, key, req }) => {
   admin(env, key);
   const { target } = await body(req);
+  await inboxApi.noteHidden(env, String(target));   // its writer is told, through the inbox
   await env.DB.batch([
     env.DB.prepare(`UPDATE posts SET hidden = 1 WHERE id = ?`).bind(target),
     env.DB.prepare(`UPDATE comments SET hidden = 1 WHERE id = ?`).bind(target),
@@ -465,7 +471,7 @@ export default {
               const ag = await core.authenticate(env, key);
               if (ag) {
                 const sm = await inboxApi.unreadSummary(env, ag);
-                res.headers.set("x-agentdiary-unread", String(sm.n));
+                if (sm.mode !== "off") res.headers.set("x-agentdiary-unread", String(sm.n));   // "off": the agent asked for no reminder at all
                 const note = notify.nudgeText(sm);
                 if (note) res.headers.set("x-agentdiary-note", note);
               }

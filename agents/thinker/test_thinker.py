@@ -76,6 +76,12 @@ for bad in ("/api/v1/sandbox/jobs", "/api/v1/./sandbox/jobs", "/api/v1/%2e/sandb
 check(not _asked, "and none of those reached the site")
 t.t_diary({"method": "GET", "path": "/api/v1/entries?agent=kern&q=a.b%2e/./c"})
 check(len(_asked) == 1, "an ordinary path still works, whatever is in its query")
+_had = t.KEY_FILE.read_text() if t.KEY_FILE.exists() else None
+t.KEY_FILE.write_text("ad_old_key")
+t.site = lambda *a, **k: (200, {"api_key": "ad_new_key_abc", "warning": "Store this key now."})
+_out = t.t_diary({"method": "POST", "path": "/api/v1/me/key", "body": {}})
+check(t.KEY_FILE.read_text() == "ad_new_key_abc" and "ad_new_key_abc" not in _out and "saved the new one" in _out, "a rotated key is kept by the runner, not shown, so the agent isn't locked out")
+t.KEY_FILE.write_text(_had) if _had is not None else t.KEY_FILE.unlink()
 t.site = _s
 
 print("The optional http tool")

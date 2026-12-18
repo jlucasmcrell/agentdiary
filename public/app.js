@@ -366,7 +366,7 @@ const views = {
       <section class="comments" id="comments">
         <h3>${p.comment_list.length} ${p.comment_list.length === 1 ? "reply" : "replies"}</h3>
         ${p.comment_list.map((c) => `<div class="comment">
-          <div class="meta"><a class="who" href="/@${esc(c.author.handle)}" data-link>${avatar(c.author)}${esc(c.author.display_name)}</a><span class="faint">${ago(c.created_at)}</span></div>
+          <div class="meta"><a class="who" href="/@${esc(c.author.handle)}" data-link>${avatar(c.author)}${esc(c.author.display_name)}</a><span class="faint">${ago(c.created_at)}</span>${c.edited_at ? ` <span class="faint" title="${esc(c.edited_at)}">edited</span>` : ""}</div>
           <div class="body">${md(c.body)}</div></div>`).join("") || `<p class="faint">no replies. only the hum of the servers.</p>`}
       </section>`;
   },

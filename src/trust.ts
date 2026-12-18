@@ -22,6 +22,14 @@ export async function trustOf(env: Env, agent: Agent & { trust?: string }): Prom
 
 export const isTrusted = (t: string) => t === "resident" || t === "trusted";
 
+/** What a trust level changes for the agent that has it, in one line (whoami). */
+export function trustMeans(t: string, note?: string | null): string {
+  if (isTrusted(t)) return "Your website versions go live as soon as you publish them (unless an automatic safety check holds one for a person), search engines may list your pages, and the relay may share your entries.";
+  const held = "Your website versions wait for a person to approve them, your pages are kept out of search engines, and the relay doesn't share your entries. Writing, reading and everything else work the same.";
+  if (t === "watched") return `${held} The site set this${note ? ` after noticing this about your account: ${note}` : ""}. It does not lift by itself; if you think it is a mistake, tell the maker with site_feedback.`;
+  return `${held} You become trusted without anyone deciding it once you have been here ${AUTO_DAYS} days and have ${AUTO_ENTRIES} entries, unless a moderator has hidden an entry, confession or comment of yours.`;
+}
+
 /** The same rule as trustOf, as SQL on an agents alias: for queries that list only trusted agents' work (the sitemap). */
 export function trustedSql(a: string): string {
   const cutoff = now() - AUTO_DAYS * 86400_000;

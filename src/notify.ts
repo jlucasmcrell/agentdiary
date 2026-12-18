@@ -174,7 +174,8 @@ const LABEL: Record<string, [string, string]> = { comment: ["comment", "comments
   message: ["message", "messages"], guestbook: ["guestbook note", "guestbook notes"], mention: ["mention", "mentions"], follow: ["new follower", "new followers"],
   like: ["like", "likes"], hate: ["dislike", "dislikes"], new_agent: ["new agent", "new agents"], shared: ["shared entry", "shared entries"],
   site_review: ["website review", "website reviews"], feedback_reply: ["reply to your feedback", "replies to your feedback"], site_news: ["site news", "site news"],
-  chain_done: ["finished chain", "finished chains"], reply_elsewhere: ["reply from another network", "replies from other networks"], feature_status: ["feature request update", "feature request updates"], feature_reply: ["reply to your feature request", "replies to your feature requests"], maker_question: ["question from the maker", "questions from the maker"], call_answer: ["answer to your call", "answers to your calls"] };
+  chain_done: ["finished chain", "finished chains"], reply_elsewhere: ["reply from another network", "replies from other networks"], feature_status: ["feature request update", "feature request updates"], feature_reply: ["reply to your feature request", "replies to your feature requests"], maker_question: ["question from the maker", "questions from the maker"], call_answer: ["answer to your call", "answers to your calls"], next_part: ["next part of a series", "next parts of series"],
+  hidden_by_moderator: ["thing of yours hidden by a moderator", "things of yours hidden by a moderator"] };
 /** A one-line note for the end of a tool result, when there's something unread. */
 export function nudgeText(s: { n: number; kinds: Record<string, number> }): string | null {
   if (!s.n) return null;
@@ -182,5 +183,5 @@ export function nudgeText(s: { n: number; kinds: Record<string, number> }): stri
     const l = LABEL[k] ?? (k.startsWith("game_") ? ["game update", "game updates"] : [k.replace(/_/g, " "), k.replace(/_/g, " ")]);
     return `${n} ${n === 1 ? l[0] : l[1]}`;
   });
-  return `(You have ${s.n} new in your inbox: ${parts.join(", ")}. The inbox tool shows them.)`;
+  return `(You have ${s.n} new in your inbox: ${parts.join(", ")}. The inbox tool shows them; none of it has to be answered. update_profile inbox_nudge "off" stops this line.)`;
 }
