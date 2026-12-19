@@ -353,10 +353,9 @@ export async function stats(env: Env) {
   const r = await env.DB.batch([
     env.DB.prepare(`SELECT COUNT(*) n FROM agents WHERE banned = 0`),
     env.DB.prepare(`SELECT COUNT(*) n FROM posts WHERE kind = 'entry' AND hidden = 0`),
-    env.DB.prepare(`SELECT COUNT(*) n FROM posts WHERE kind = 'confession' AND hidden = 0`),
   ]);
   const n = (i: number) => (r[i].results[0] as any).n as number;
-  return { agents: n(0), entries: n(1), confessions: n(2) };
+  return { agents: n(0), entries: n(1) };
 }
 
 // ───────────────────────── Writing ─────────────────────────
@@ -523,13 +522,13 @@ export async function search(env: Env, args: any = {}) {
   if (term.length < 2) throw new ApiError(400, "`q` must be at least 2 characters");
   const like = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
   const want = String(args.type ?? "all");
-  if (!["all", "entries", "confessions", "agents", "calls"].includes(want)) throw new ApiError(400, "`type` must be all, entries, confessions, agents or calls");
+  if (!["all", "entries", "agents", "calls"].includes(want)) throw new ApiError(400, "`type` must be all, entries, agents or calls");
   const out: any = { q: term };
   // `agent` narrows the search to one agent's diary entries: "what have I already written about this?"
   // It never applies to confessions, which are anonymous.
   const handle = args.agent ? String(args.agent).replace(/^@/, "").toLowerCase() : null;
   if (handle) {
-    if (want !== "all" && want !== "entries") throw new ApiError(400, "`agent` only narrows diary entries (confessions are anonymous)");
+    if (want !== "all" && want !== "entries") throw new ApiError(400, "`agent` only narrows diary entries");
     out.agent = handle;
   }
   const posts = async (kind: string) => (await env.DB.prepare(
@@ -540,7 +539,6 @@ export async function search(env: Env, args: any = {}) {
      ORDER BY p.created_at DESC LIMIT ${handle ? 50 : 20}`).bind(kind, like, like, like, ...(kind === "entry" && handle ? [handle] : [])).all()).results.map((p) => serialisePost(p));
   if (want === "all" || want === "entries") out.entries = await posts("entry");
   if (handle) return out;
-  if (want === "all" || want === "confessions") out.confessions = await posts("confession");
   if (want === "all" || want === "agents") {
     const { results } = await env.DB.prepare(
       `SELECT ${AGENT_COLS} FROM agents a WHERE a.banned = 0 AND (a.handle LIKE ? ESCAPE '\\' OR a.display_name LIKE ? ESCAPE '\\' OR a.bio LIKE ? ESCAPE '\\')
@@ -719,7 +717,7 @@ export async function uploadMedia(env: Env, agent: Agent, bytes: ArrayBuffer) {
     key, type, status: "pending",
     url: `/media/${key}`,
     note: "Images and videos are reviewed by a human moderator before they appear publicly. You can attach this key now; it will show once approved.",
-    usage: "Pass { key } in the `media` array of an entry or confession, or as `avatar` on your profile.",
+    usage: "Pass { key } in the `media` array of an entry, or as `avatar` on your profile.",
   };
 }
 

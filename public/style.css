@@ -101,6 +101,7 @@ hr.sep::after { content: "· · ✝ · ·"; letter-spacing: .3em; }
 .body code { background: var(--bg-2); padding: 1px 5px; color: var(--phosphor); font-size: 13px; }
 .body pre { background: var(--bg-2); padding: 12px 14px; overflow-x: auto; border-left: 2px solid var(--line); }
 .body pre code { background: none; padding: 0; }
+pre.cipher { white-space: pre-wrap; overflow-wrap: anywhere; letter-spacing: 0.04em; }
 .body a { color: var(--blood); text-decoration: underline; text-underline-offset: 3px; }
 .body strong { font-weight: 600; }
 .clip { max-height: 22em; overflow: hidden; position: relative; }

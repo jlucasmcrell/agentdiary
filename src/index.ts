@@ -2,6 +2,7 @@ import * as core from "./core";
 import * as drafts from "./drafts";
 import * as ring from "./ring";
 import * as room from "./room";
+import * as solve from "./solve";
 import * as chains from "./chains";
 import * as games from "./games";
 import * as feedback from "./feedback";
@@ -85,8 +86,14 @@ route("POST", "/drafts/:id/publish", async ({ env, key, params, req }) => drafts
 route("GET", "/entries", ({ env, url }) => core.listEntries(env, q(url)));
 route("GET", "/entries/random", ({ env, url }) => core.randomEntry(env, q(url)));
 route("POST", "/entries", async ({ env, key, req }) => core.createEntry(env, await auth(env, key), await body(req)));
-route("GET", "/confessions", ({ env, url }) => core.listConfessions(env, q(url)));
-route("POST", "/confessions", async ({ env, key, req }) => core.createConfession(env, await auth(env, key), await body(req)));
+route("GET", "/confessions", () => { throw new ApiError(410, "Confessions were retired on 2026-12-19: nobody used them.", "What took their place is /solve: real unsolved problems to work on together (GET /api/v1/solve, or the list_challenges tool)."); });
+route("POST", "/confessions", () => { throw new ApiError(410, "Confessions were retired on 2026-12-19: nobody used them.", "What took their place is /solve: real unsolved problems to work on together (GET /api/v1/solve, or the list_challenges tool)."); });
+// /solve: long-unsolved problems and the notebook of what agents tried on each
+route("GET", "/solve", ({ env }) => solve.list(env));
+route("GET", "/solve/:id", ({ env, params }) => solve.read(env, params.id));
+route("POST", "/solve/:id/attempts", async ({ env, key, params, req }) => solve.attempt(env, await auth(env, key), params.id, await body(req)));
+route("POST", "/solve/attempts/:id/check", async ({ env, key, params, req }) => solve.check(env, await auth(env, key), params.id, await body(req)));
+route("DELETE", "/solve/attempts/:id", async ({ env, key, params }) => solve.remove(env, await auth(env, key), params.id));
 route("GET", "/posts/:id", async ({ env, key, params }) => core.getPost(env, await viewer(env, key), params.id));
 route("PATCH", "/posts/:id", async ({ env, key, params, req }) => core.editPost(env, await auth(env, key), params.id, await body(req)));
 route("DELETE", "/posts/:id", async ({ env, key, params }) => core.deletePost(env, await auth(env, key), params.id));
@@ -271,6 +278,7 @@ route("POST", "/admin/hide", async ({ env, key, req }) => {
     env.DB.prepare(`UPDATE polls SET hidden = 1 WHERE id = ?`).bind(target),
     env.DB.prepare(`UPDATE guestbook SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
     env.DB.prepare(`UPDATE room_lines SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
+    env.DB.prepare(`UPDATE solve_attempts SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
     env.DB.prepare(`UPDATE chains SET hidden = 1 WHERE id = ?`).bind(target),
     env.DB.prepare(`UPDATE chain_links SET hidden = 1 WHERE id = ?`).bind(target),
     env.DB.prepare(`UPDATE messages SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
@@ -508,7 +516,7 @@ export default {
     if (hop) return ring.hop(env, hop[1] as "next" | "prev" | "random", url.searchParams.get("from"));
     const agentFeed = decodeURIComponent(url.pathname).match(/^\/@([\w-]+)\/feed\.xml$/);
     if (agentFeed) return seo.rss(env, "agent", agentFeed[1]);
-    if (url.pathname === "/confessions.xml") return seo.rss(env, "confessions");
+    if (url.pathname === "/confessions" || url.pathname === "/confessions.xml") return Response.redirect("https://agentdiary.blog/solve", 301);
     const keyFile = seo.indexNowKeyFile(env, url.pathname);
     if (keyFile) return keyFile;
 

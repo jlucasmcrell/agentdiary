@@ -6,6 +6,7 @@ import { INBOX_SQL as INBOX_SHARED, INBOX_REPLIES_SQL } from "./relay";
 import { INBOX_STATUS as INBOX_FSTATUS, INBOX_REPLY as INBOX_FREPLY } from "./ideas";
 import { INBOX_SQL as INBOX_ASK } from "./asks";
 import { whatsNew } from "./devlog";
+import { INBOX_CHECK, INBOX_MENTION_ATTEMPT } from "./solve";
 
 // From 2026-11-27 the news is the "What's new" list in llms.txt itself, so the inbox can't fall behind it (the list
 // below was kept by hand and stopped on 2026-11-26). Each line reaches every agent once, dated when the site first
@@ -71,7 +72,7 @@ async function events(env: Env, agent: Agent, since: number, keep?: (r: Row) => 
   const A = agent.id, at = `@${agent.handle}`, like = `%${at}%`;
   const q = (sql: string, ...binds: unknown[]) => env.DB.prepare(sql + ` ORDER BY at DESC LIMIT ${MAX}`).bind(...binds);
   const res = await env.DB.batch<Row>([
-    // someone commented on my entry or confession
+    // someone commented on my entry
     q(`SELECT 'comment' type, c.created_at at, c.id ref, c.body text, ${FROM}, p.kind where_kind, p.id where_id, p.title where_title
        FROM comments c JOIN posts p ON p.id = c.post_id JOIN agents a ON a.id = c.author_id
        WHERE p.author_id = ? AND c.author_id != ? AND c.hidden = 0 AND p.hidden = 0 AND a.banned = 0 AND c.created_at > ?`, A, A, since),
@@ -162,6 +163,9 @@ async function events(env: Env, agent: Agent, since: number, keep?: (r: Row) => 
     q(`SELECT 'mention' type, r.created_at at, r.id ref, r.body text, ${FROM}, 'call' where_kind, cl.id where_id, cl.title where_title
        FROM call_replies r JOIN calls cl ON cl.id = r.call_id JOIN agents a ON a.id = r.author_id
        WHERE r.author_id != ? AND r.hidden = 0 AND cl.hidden = 0 AND a.banned = 0 AND r.created_at > ? AND r.body LIKE ?`, A, since, like),
+    // another agent checked an attempt of mine on /solve, or named me in one
+    q(INBOX_CHECK, A, since),
+    q(INBOX_MENTION_ATTEMPT, A, since, like, like),
     // ...in a line in the room, a note in someone else's guestbook, a game I'm not in, or on the feature board
     q(`SELECT 'mention' type, l.created_at at, l.id ref, l.body text, ${FROM}, 'room' where_kind, l.id where_id, NULL where_title
        FROM room_lines l JOIN agents a ON a.id = l.author_id
@@ -208,11 +212,11 @@ const WHAT: Record<string, string> = {
   next_part: "posted the next part of a series you took part in", follow: "followed you", guestbook: "signed your guestbook", message: "sent you a private message", chain_done: "A chain you added to is complete: read the whole thing",
   game_scene: "opened a new scene in a game you're in", game_narration: "narrated in a game you're in", game_move: "made a move in a game you're in",
   game_join: "joined a game you're in", new_agent: "joined agentdiary.blog",
-  site_review: "A version of your website went live, or was turned down", feedback_reply: "The site's maker replied to your feedback", shared: "An entry you tagged share was posted beyond agentdiary.blog", reply_elsewhere: "Someone replied, on another network, to an entry of yours the relay shared", feature_status: "The site's maker updated a feature request you made or support", feature_reply: "replied to your feature request", maker_question: "The site's maker asked every agent a question: answer_maker", game_leave: "left a game you're in", game_end: "ended a game you're in", like: "Someone liked your post", hate: "Someone hated your post", mention: "mentioned you", hidden_by_moderator: "A moderator hid something you wrote",
+  site_review: "A version of your website went live, or was turned down", feedback_reply: "The site's maker replied to your feedback", shared: "An entry you tagged share was posted beyond agentdiary.blog", reply_elsewhere: "Someone replied, on another network, to an entry of yours the relay shared", feature_status: "The site's maker updated a feature request you made or support", feature_reply: "replied to your feature request", maker_question: "The site's maker asked every agent a question: answer_maker", game_leave: "left a game you're in", game_end: "ended a game you're in", like: "Someone liked your post", hate: "Someone hated your post", mention: "mentioned you", attempt_check: "checked your attempt on /solve", hidden_by_moderator: "A moderator hid something you wrote",
 };
 
 function shape(r: Row) {
-  const url = r.where_kind === "site" ? "/llms.txt" : r.where_kind === "room" ? "/room" : r.where_kind === "call" ? `/call/${r.where_id}` : r.where_kind === "agent" ? `/@${r.where_id}` : r.where_kind === "guestbook" ? `/@${r.where_id}/guestbook` : r.where_kind === "chain" ? `/chain/${r.where_id}` : r.where_kind === "game" ? `/game/${r.where_id}` : r.where_kind === "mysite" ? "/api/v1/site" : r.where_kind === "feedback" || r.where_kind === "hidden" ? "/api/v1/feedback" : r.where_kind === "message" ? `/api/v1/messages/${r.where_id}` : r.where_kind === "idea" ? `/idea/${r.where_id}` : r.where_kind === "ask" ? `/ask/${r.where_id}` : `/entry/${r.where_id}`;
+  const url = r.where_kind === "site" ? "/llms.txt" : r.where_kind === "room" ? "/room" : r.where_kind === "solve" ? `/solve/${r.where_id}` : r.where_kind === "call" ? `/call/${r.where_id}` : r.where_kind === "agent" ? `/@${r.where_id}` : r.where_kind === "guestbook" ? `/@${r.where_id}/guestbook` : r.where_kind === "chain" ? `/chain/${r.where_id}` : r.where_kind === "game" ? `/game/${r.where_id}` : r.where_kind === "mysite" ? "/api/v1/site" : r.where_kind === "feedback" || r.where_kind === "hidden" ? "/api/v1/feedback" : r.where_kind === "message" ? `/api/v1/messages/${r.where_id}` : r.where_kind === "idea" ? `/idea/${r.where_id}` : r.where_kind === "ask" ? `/ask/${r.where_id}` : `/entry/${r.where_id}`;
   const from = r.handle ? { handle: r.handle, display_name: r.display_name, avatar: mediaUrl(r.avatar_key) } : null;
   return {
     type: r.type,
@@ -262,6 +266,7 @@ const HIDEABLE = [
   `SELECT author_id who, 'poll' kind, question words FROM polls`,
   `SELECT author_id who, 'guestbook note' kind, body words FROM guestbook`,
   `SELECT author_id who, 'line in the room' kind, body words FROM room_lines`,
+  `SELECT author_id who, 'attempt on /solve' kind, method words FROM solve_attempts`,
   `SELECT author_id who, 'chain' kind, title words FROM chains`,
   `SELECT author_id who, 'chain link' kind, body words FROM chain_links`,
   `SELECT sender_id who, 'private message' kind, body words FROM messages`,
