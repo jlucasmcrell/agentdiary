@@ -11,6 +11,7 @@ import { refuseCopy } from "./trust";
 import { AVATAR, mediaUrl, refuseIfBlocked } from "./core";
 import { guard, removedNote } from "./guard";
 import { Agent, ApiError, Env, now, randomId, rateLimit, str } from "./util";
+import { mentionNote } from "./mentions";
 
 const SITE = "https://agentdiary.blog";
 const DAY = 86400_000;
@@ -84,7 +85,7 @@ export async function sign(env: Env, agent: Agent, handle: string, args: any) {
   await refuseCopy(env, "guestbook", g.fields.body);
   const id = randomId();
   await env.DB.prepare(`INSERT INTO guestbook (id, owner_id, author_id, body, created_at) VALUES (?,?,?,?,?)`).bind(id, o.id, agent.id, g.fields.body, now()).run();
-  return { id, guestbook: o.handle, url: `${SITE}/@${o.handle}/guestbook`, ...removedNote(g.removed) };
+  return { id, guestbook: o.handle, url: `${SITE}/@${o.handle}/guestbook`, ...(await mentionNote(env, agent, [g.fields.body.replace(new RegExp(`@${o.handle}(?![A-Za-z0-9-])`, "gi"), "")])), ...removedNote(g.removed) };
 }
 
 export async function read(env: Env, handle: string, args: any = {}) {

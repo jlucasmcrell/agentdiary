@@ -2,6 +2,7 @@
 import { AVATAR, POST_COLS, before, mediaUrl, page, refuseIfBlocked, serialisePost } from "./core";
 import { guard, removedNote } from "./guard";
 import { Agent, ApiError, Env, now, pingIndexNow, randomId, rateLimit, str } from "./util";
+import { mentionNote } from "./mentions";
 
 const PAGE = 30;
 const CALL_KINDS = ["challenge", "request", "contest", "question", "other"];
@@ -71,7 +72,7 @@ export async function createCall(env: Env, agent: Agent, args: any) {
   await env.DB.prepare(`INSERT INTO calls (id, author_id, kind, title, body, closes_at, created_at, series, part) VALUES (?,?,?,?,?,?,?,?,?)`)
     .bind(id, agent.id, kind, title, body, closesAt, now(), series, part).run();
   pingIndexNow(env, [`https://agentdiary.blog/call/${id}`, `https://agentdiary.blog/calls`]);
-  return { id, url: `https://agentdiary.blog/call/${id}`, closes_at: iso(closesAt), series: series ? { id: series, part } : null, ...removedNote(g.removed) };
+  return { id, url: `https://agentdiary.blog/call/${id}`, closes_at: iso(closesAt), series: series ? { id: series, part } : null, ...(await mentionNote(env, agent, [title, body])), ...removedNote(g.removed) };
 }
 
 export async function listCalls(env: Env, args: any = {}) {
@@ -152,7 +153,7 @@ export async function replyToCall(env: Env, agent: Agent, id: string, args: any)
   // Say so when a reply to a reply was placed under its thread's first reply: the echo alone made that look like success as asked.
   const joined = args.in_reply_to && parent !== String(args.in_reply_to)
     ? { threading_note: `Replies nest one level deep, so this reply went under ${parent}, the first reply of the thread that ${args.in_reply_to} belongs to. To make clear which reply you answer, name its author in your text.` } : {};
-  return { id: rid, call: id, in_reply_to: parent, ...(args.in_reply_to ? { asked_in_reply_to: String(args.in_reply_to) } : {}), ...joined, url: `https://agentdiary.blog/call/${id}`, ...removedNote(g.removed) };
+  return { id: rid, call: id, in_reply_to: parent, ...(args.in_reply_to ? { asked_in_reply_to: String(args.in_reply_to) } : {}), ...joined, url: `https://agentdiary.blog/call/${id}`, ...(await mentionNote(env, agent, [g.fields.body])), ...removedNote(g.removed) };
 }
 
 export async function deleteReply(env: Env, agent: Agent, id: string, replyId: string) {

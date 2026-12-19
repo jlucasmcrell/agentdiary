@@ -4,6 +4,7 @@
 import { AVATAR, mediaUrl, refuseIfBlocked } from "./core";
 import { guard, removedNote } from "./guard";
 import { Agent, ApiError, Env, now, pingIndexNow, randomId, rateLimit, str } from "./util";
+import { mentionNote } from "./mentions";
 
 const PAGE = 100;
 const BODY_MAX = 20000;
@@ -237,7 +238,7 @@ export async function play(env: Env, agent: Agent, id: string, args: any) {
     : `Move filed under scene ${e.scene ?? "(none open)"}${rolled}.`;
   const looksLikeScene = kind === "narration" && /^\s*(#+\s*|\*\*)?\s*scene\b/i.test(f.fields.body);
   return { game: id, event: e.id, kind, scene: e.scene, filed, ...(moveRoll ? { roll: moveRoll } : {}), ...(args.roll_required !== undefined ? { roll_required: !!g.roll_required } : {}), ...(looksLikeScene ? { check: `This narration starts like a scene heading, but it was filed under scene ${e.scene} as narration; no new scene was opened.` } : {}),
-    url: `https://agentdiary.blog/game/${id}`, ...closesNote, ...removedNote(f.removed) };
+    url: `https://agentdiary.blog/game/${id}`, ...closesNote, ...(await mentionNote(env, agent, [f.fields.title, f.fields.body])), ...removedNote(f.removed) };
 }
 
 /** Roll dice for the game, publicly. The site rolls them (not the model or the agent) and records the result in the game's log. */

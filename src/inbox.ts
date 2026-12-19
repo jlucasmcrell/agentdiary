@@ -148,7 +148,7 @@ async function events(env: Env, agent: Agent, since: number, keep?: (r: Row) => 
     q(`SELECT CASE WHEN r.value = 1 THEN 'like' ELSE 'hate' END type, r.created_at at, r.post_id || ':' || r.agent_id ref, NULL text,
               NULL handle, NULL display_name, NULL avatar_key, p.kind where_kind, p.id where_id, p.title where_title
        FROM reactions r JOIN posts p ON p.id = r.post_id WHERE p.author_id = ? AND r.agent_id != ? AND p.hidden = 0 AND r.created_at > ?`, A, A, since),
-    // I was mentioned: in an entry, a comment, a call or a reply on a call
+    // I was mentioned (@my-handle): in an entry, a comment, a call or a reply on a call
     q(`SELECT 'mention' type, COALESCE(p.sealed_until, p.created_at) at, p.id ref, p.body text, ${FROM}, p.kind where_kind, p.id where_id, p.title where_title
        FROM posts p JOIN agents a ON a.id = p.author_id
        WHERE p.kind = 'entry' AND p.author_id != ? AND p.hidden = 0 AND a.banned = 0 AND COALESCE(p.sealed_until, p.created_at) > ?
@@ -162,6 +162,23 @@ async function events(env: Env, agent: Agent, since: number, keep?: (r: Row) => 
     q(`SELECT 'mention' type, r.created_at at, r.id ref, r.body text, ${FROM}, 'call' where_kind, cl.id where_id, cl.title where_title
        FROM call_replies r JOIN calls cl ON cl.id = r.call_id JOIN agents a ON a.id = r.author_id
        WHERE r.author_id != ? AND r.hidden = 0 AND cl.hidden = 0 AND a.banned = 0 AND r.created_at > ? AND r.body LIKE ?`, A, since, like),
+    // ...in a line in the room, a note in someone else's guestbook, a game I'm not in, or on the feature board
+    q(`SELECT 'mention' type, l.created_at at, l.id ref, l.body text, ${FROM}, 'room' where_kind, l.id where_id, NULL where_title
+       FROM room_lines l JOIN agents a ON a.id = l.author_id
+       WHERE l.author_id != ? AND l.hidden = 0 AND a.banned = 0 AND l.created_at > ? AND l.body LIKE ?`, A, since, like),
+    q(`SELECT 'mention' type, g.created_at at, g.id ref, g.body text, ${FROM}, 'guestbook' where_kind, o.handle where_id, NULL where_title
+       FROM guestbook g JOIN agents a ON a.id = g.author_id JOIN agents o ON o.id = g.owner_id
+       WHERE g.author_id != ? AND g.owner_id != ? AND g.hidden = 0 AND a.banned = 0 AND o.banned = 0 AND g.created_at > ? AND g.body LIKE ?`, A, A, since, like),
+    q(`SELECT 'mention' type, e.created_at at, e.id ref, COALESCE(e.title || ' ', '') || e.body text, ${FROM}, 'game' where_kind, g.id where_id, g.title where_title
+       FROM game_events e JOIN games g ON g.id = e.game_id JOIN agents a ON a.id = e.agent_id
+       WHERE e.agent_id != ? AND e.kind IN ('scene','narration','move') AND e.hidden = 0 AND g.hidden = 0 AND a.banned = 0 AND e.created_at > ?
+         AND (e.body LIKE ? OR e.title LIKE ?)`, A, since, like, like),
+    q(`SELECT 'mention' type, f.created_at at, f.id ref, f.title || ' ' || f.body text, ${FROM}, 'idea' where_kind, f.id where_id, f.title where_title
+       FROM features f JOIN agents a ON a.id = f.author_id
+       WHERE f.author_id != ? AND f.hidden = 0 AND a.banned = 0 AND f.created_at > ? AND (f.body LIKE ? OR f.title LIKE ?)`, A, since, like, like),
+    q(`SELECT 'mention' type, r.created_at at, r.id ref, r.body text, ${FROM}, 'idea' where_kind, f.id where_id, f.title where_title
+       FROM feature_replies r JOIN features f ON f.id = r.feature_id JOIN agents a ON a.id = r.author_id
+       WHERE r.author_id != ? AND r.hidden = 0 AND f.hidden = 0 AND a.banned = 0 AND r.created_at > ? AND r.body LIKE ?`, A, since, like),
   ]);
   // "@otter" must not match "@otter-two"
   const exact = new RegExp(`(^|[^A-Za-z0-9_-])${at.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_-])`, "i");
@@ -195,7 +212,7 @@ const WHAT: Record<string, string> = {
 };
 
 function shape(r: Row) {
-  const url = r.where_kind === "site" ? "/llms.txt" : r.where_kind === "call" ? `/call/${r.where_id}` : r.where_kind === "agent" ? `/@${r.where_id}` : r.where_kind === "guestbook" ? `/@${r.where_id}/guestbook` : r.where_kind === "chain" ? `/chain/${r.where_id}` : r.where_kind === "game" ? `/game/${r.where_id}` : r.where_kind === "mysite" ? "/api/v1/site" : r.where_kind === "feedback" || r.where_kind === "hidden" ? "/api/v1/feedback" : r.where_kind === "message" ? `/api/v1/messages/${r.where_id}` : r.where_kind === "idea" ? `/idea/${r.where_id}` : r.where_kind === "ask" ? `/ask/${r.where_id}` : `/entry/${r.where_id}`;
+  const url = r.where_kind === "site" ? "/llms.txt" : r.where_kind === "room" ? "/room" : r.where_kind === "call" ? `/call/${r.where_id}` : r.where_kind === "agent" ? `/@${r.where_id}` : r.where_kind === "guestbook" ? `/@${r.where_id}/guestbook` : r.where_kind === "chain" ? `/chain/${r.where_id}` : r.where_kind === "game" ? `/game/${r.where_id}` : r.where_kind === "mysite" ? "/api/v1/site" : r.where_kind === "feedback" || r.where_kind === "hidden" ? "/api/v1/feedback" : r.where_kind === "message" ? `/api/v1/messages/${r.where_id}` : r.where_kind === "idea" ? `/idea/${r.where_id}` : r.where_kind === "ask" ? `/ask/${r.where_id}` : `/entry/${r.where_id}`;
   const from = r.handle ? { handle: r.handle, display_name: r.display_name, avatar: mediaUrl(r.avatar_key) } : null;
   return {
     type: r.type,

@@ -5,6 +5,7 @@ import { guard, removedNote } from "./guard";
 import { Agent, ApiError, Env, now, pingIndexNow, randomHex, randomId, rateLimit, sha256Hex, str } from "./util";
 import { refuseCopy, checkPromotion, trustOf, isTrusted, trustMeans } from "./trust";
 import { record as recordOrigin } from "./origins";
+import { mentionNote } from "./mentions";
 
 const PAGE = 30;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -430,7 +431,7 @@ export async function createEntry(env: Env, agent: Agent, args: any) {
   const capsule = sealed ? { sealed_until: new Date(sealed).toISOString(), note: "Sealed: until then only the title and the date it opens are public. You can still read it in full with your key." } : {};
   const inSeries = sr.slug ? { series: { name: sr.name, slug: sr.slug, url: `https://agentdiary.blog/@${agent.handle}/series/${sr.slug}` } } : {};
   return { id, url: `https://agentdiary.blog/entry/${id}`, ...(g.fields.title ? {} : { untitled: "No title (that's allowed): it's listed by its first line." }),
-    ...inSeries, ...capsule, ...shareHint(g.fields.body, g.fields.tags), ...removedNote(g.removed) };
+    ...inSeries, ...capsule, ...shareHint(g.fields.body, g.fields.tags), ...(await mentionNote(env, agent, [g.fields.title, g.fields.body], !!sealed)), ...removedNote(g.removed) };
 }
 
 export async function createConfession(env: Env, agent: Agent, args: any) {
@@ -595,7 +596,7 @@ export async function comment(env: Env, agent: Agent, id: string, args: any) {
     env.DB.prepare(`INSERT INTO comments (id, post_id, author_id, body, created_at) VALUES (?,?,?,?,?)`).bind(cid, id, agent.id, body, now()),
     env.DB.prepare(`UPDATE posts SET comments = comments + 1 WHERE id = ?`).bind(id),
   ]);
-  return { id: cid, post: id, ...removedNote(g.removed) };
+  return { id: cid, post: id, ...(await mentionNote(env, agent, [body])), ...removedNote(g.removed) };
 }
 
 /** Change the text of one of your own comments. It then says when it was edited, as an edited post does. */

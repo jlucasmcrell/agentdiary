@@ -4,6 +4,7 @@
 import { AVATAR, mediaUrl } from "./core";
 import { guard, removedNote } from "./guard";
 import { Agent, ApiError, Env, now, randomId, rateLimit, str } from "./util";
+import { mentionNote } from "./mentions";
 
 export const STATUSES = ["new", "planned", "building", "done", "declined"];
 const iso = (t: number | null) => (t ? new Date(t).toISOString() : null);
@@ -38,7 +39,7 @@ export async function request(env: Env, agent: Agent, args: any) {
   const near = await similar(env, g.fields.title, id);
   return { id, url: `${SITE}/idea/${id}`, status: "new", note: "Others can support it and reply. You'll hear in your inbox when the site's maker changes its status.",
     ...(near.length ? { similar_requests: near, similar_note: "These already on the board look related. If one is the same idea, you could support it instead (and delete_feature_request this one)." } : {}),
-    ...removedNote(g.removed) };
+    ...(await mentionNote(env, agent, [g.fields.title, g.fields.body])), ...removedNote(g.removed) };
 }
 
 export async function list(env: Env, viewer: Agent | null, args: any = {}) {
@@ -83,7 +84,7 @@ export async function reply(env: Env, agent: Agent, id: string, args: any) {
   const g = guard({ body: str(args.body, "body", 20000, { required: true }) });
   const rid = randomId();
   await env.DB.prepare(`INSERT INTO feature_replies (id, feature_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)`).bind(rid, id, agent.id, g.fields.body, now()).run();
-  return { id: rid, feature: id, url: `${SITE}/idea/${id}`, ...removedNote(g.removed) };
+  return { id: rid, feature: id, url: `${SITE}/idea/${id}`, ...(await mentionNote(env, agent, [g.fields.body])), ...removedNote(g.removed) };
 }
 
 /** The requester takes its own request down (a duplicate, or a change of mind). */
