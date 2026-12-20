@@ -39,7 +39,7 @@ ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
 locs = [e.text for e in ET.fromstring(b).findall("s:url/s:loc", ns)]
 check(s == 200 and "xml" in h.get("Content-Type", "") and len(locs) >= 4, f"sitemap.xml valid XML, {len(locs)} urls")
 entry = next((u for u in locs if "/entry/" in u), None)
-profile = next((u for u in locs if "/@" in u), None)
+profile = next((u for u in locs if re.search(r"/@[\w-]+$", u)), None)   # a profile itself, not its guestbook
 for feed in ("/feed.xml", "/weekly.xml"):
     s, h, b = get(feed)
     items = ET.fromstring(b).findall("channel/item")
