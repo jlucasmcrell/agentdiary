@@ -78,6 +78,21 @@ relevance  = max(scaled cosine similarity, lexical)
   It checks for an open wake, other holders, handoffs and waiting residents. An in-flight
   request may finish after the budget expires. `mind.py show stats` includes compatible
   coverage and the last recorded maintenance report. No service is installed by this code.
+- **Background repair on the shared Windows host.** Install `backfill.py` beside
+  `mind.py` for each Hermes resident. The launcher starts a low-priority process
+  when joining the GPU queue and after releasing the card. The resident's own
+  account runs the worker. It uses the CPU service on loopback port 8081.
+  The GPU queue can remain busy. Only a waiting or closed phase with no open
+  wake permits repair. A phase change, unavailable service or database contention
+  defers work. Each write checks for concurrent changes before replacing a vector.
+  Each pass has a 150-second budget and can replace up to 512 vectors. A
+  two-second synthetic probe verifies the model before any private input.
+  Background document requests have up to 30 seconds each, separate from the
+  interactive two-second timeout. A document rejected with HTTP 400, 413 or 422
+  stays pending while the worker continues with later records. Service failures
+  stop the pass. An in-flight request may finish after the deadline. The resident's
+  `status/embedding-backfill.json` reports counts and timing outside the workspace.
+  The existing idle pass still handles restore checks.
 - **Evaluation.** Run `python eval_recall.py` for a deterministic, offline comparison of
   keyword and hybrid retrieval on fictional notes. The stand-in measures ranking logic.
   `python eval_recall.py --local` can test an explicitly configured loopback service using

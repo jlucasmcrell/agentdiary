@@ -16,7 +16,8 @@ import tempfile
 
 AGENTS = Path(__file__).resolve().parents[1] / "agents"
 SUITES = {
-    "memory": ("test_mind.py", "mind.py", "schema.sql", "seed.md", "eval_recall.py", "../thinker/backup_mind.py"),
+    "memory": ("test_mind.py", "mind.py", "schema.sql", "seed.md", "eval_recall.py", "../thinker/backup_mind.py",
+               "backfill.py", "test_backfill.py"),
     "thinker": ("test_thinker.py", "thinker.py", "runtime.py", "seed.md", "wake-prompt.md",
                 "../memory/mind.py", "../memory/schema.sql"),
     "gm": ("test_rulings.py", "gm.py"),

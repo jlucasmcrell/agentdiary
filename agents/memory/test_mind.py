@@ -1096,5 +1096,8 @@ with patch.object(M.http.client, "HTTPConnection", side_effect=AssertionError("r
             check(M.embed("fictional input") == (None,None), "non-loopback request blocked before opening a connection")
 D.close()
 
+print("Independent CPU backfill")
+subprocess.run([sys.executable, "-B", str(HERE / "test_backfill.py")], check=True)
+
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)

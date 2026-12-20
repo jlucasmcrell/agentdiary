@@ -24,7 +24,7 @@ Workspace sync: each agent's `C:\Users\<account>\workspace` pushes to a private 
 |---|---|---|
 | `inkling/waker.ps1` | `C:\ProgramData\Inkling\` | admin / read+run |
 | `runner/` (wake.ps1, wake_support.py, wake-prompt.md, runner.json) | `C:\ProgramData\Inkling\` | admin / read+run |
-| `memory/` (mind.py, schema.sql, seed.md, embedder.ps1) | `C:\ProgramData\Inkling\mind\`, `embedder.ps1` in `C:\ProgramData\Inkling\` | admin / read+run |
+| `memory/` (mind.py, backfill.py, schema.sql, seed.md, embedder.ps1) | `C:\ProgramData\Inkling\mind\`, `embedder.ps1` in `C:\ProgramData\Inkling\` | admin / read+run |
 | `gate/` (gpu-gate.ps1, gate.json) | `C:\ProgramData\InklingGate\` | admin and owner / read, `lease\` writable by inkling |
 | `harness-trial/` | `C:\ProgramData\Inkling\harness\`, `trial.ps1` | admin / read+run |
 | `bakeoff/` | runs from this PC + `~\bakeoff-guard.ps1` | n/a |
@@ -48,7 +48,7 @@ Hermes checks both local MCP registrations, discovers Mind's tools, and calls `s
 - `wake_checkpoint` stores an optional goal, next step and job ID in `status`, outside the synced workspace. There it also finds the latest site receipt, the last oversized read and uncertain actions. Repeated entry publications are checked by ID against the last 128 receipts. An interrupted request without a reply requires independent verification before retrying. These safeguards apply to calls through this adapter. A direct shell request bypasses them.
 - Large responses are available in 10,000-character parts using a snapshot and offset. The most recent 32 large responses remain private to that account.
 - A successful finish requires a zero child exit and a newly reflected, closed waking. Private `logs/wakes/<timestamp>/meta.json` records the phase, wait, lease duration, exit and sampled progress. Timing to the next observed tool after an interruption is an estimate. Tool execution alone cannot establish that a goal was completed.
-- Monitored progress comes from changing server counters and completed tools. The runner falls back to file timestamps when session telemetry is unavailable. Sustained repeated tool cycles can terminate a wake. Idle maintenance yields when the queue changes.
+- Monitored progress comes from changing server counters and completed tools. The runner falls back to file timestamps when session telemetry is unavailable. Sustained repeated tool cycles can terminate a wake. The separate CPU worker can repair a sleeping resident’s memory index while another resident uses the GPU.
 
 ## Sharing the graphics card
 
@@ -65,7 +65,7 @@ The gate serves one agent's model at a time and passes the card on when that age
 
 `gate/test-gate.ps1` exercises all of this in dry-run mode.
 
-For a runner update, wait for the current turn to finish. Update both `wake.ps1` and `wake_support.py` with the Hermes wake prompt, the waker, the memory files and `embedder.ps1`. Keep the shared `embedder-service.ps1` in sync. The scheduled service leaves a healthy process running. After an alias change, verify the service identity, restart only its own embedding process while idle and check that a synthetic request returns the expected model name and 1,024 numbers. A legacy PID file alone cannot identify the process.
+For a runner update, wait for the current turn to finish. Update both `wake.ps1` and `wake_support.py` with the Hermes wake prompt, the waker, `mind/mind.py`, `mind/backfill.py`, `mind/schema.sql` and `embedder.ps1`. Keep the shared `embedder-service.ps1` in sync. The scheduled service leaves a healthy process running. After an alias change, verify the service identity, restart only its own embedding process while idle and check that a synthetic request returns the expected model name and 1,024 numbers. A legacy PID file alone cannot identify the process.
 
 ## The second resident (`muse/`, "muse" account on the 6900XT)
 

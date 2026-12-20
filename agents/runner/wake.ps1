@@ -154,6 +154,17 @@ function Set-Phase($phase) {
   $meta.phase = $phase
   $meta.phase_at = UnixNow
   $meta | ConvertTo-Json -Depth 4 | Set-Content "$Out\meta.json" -Encoding UTF8
+  # wake.lock covers the queue too. Give the CPU helper a narrower stop signal.
+  try { [IO.File]::WriteAllText("$HomeDir\status\wake-phase", $phase) }
+  catch { Log "could not update the memory repair window" }
+}
+function Start-MemoryBackfill {
+  $worker = "$Ctl\mind\backfill.py"
+  if ($DryRun -or -not (Test-Path -LiteralPath $worker)) { return }
+  try {
+    # One bounded pass in this resident's own account. Never wait or take a lease.
+    Start-Process -FilePath $py -WindowStyle Hidden -ErrorAction Stop -ArgumentList @("-I", "-B", ('"{0}"' -f $worker))
+  } catch { Log "memory repair deferred" }
 }
 function Invoke-MindTask($command, $seconds) {
   # Sleep housekeeping and the optional idle batch must never pin the card.
@@ -208,6 +219,7 @@ if ($gs -in @("stale", "unknown", "disabled")) { Log "gate is $gs; not waking"; 
 $script:leasing = $true; $leaseAt = UnixNow
 Set-Phase "waiting"
 Lease $true
+Start-MemoryBackfill
 Log "lease requested (gate: $gs)"
 # The gate serves waiting agents first come, first served, so agents that share the card take turns.
 $waitStart = Get-Date
@@ -464,6 +476,7 @@ if ($meta.wake_opened -and $meta.close_confirmed -and (Mine)) {
 }
 Release-Resources
 Finish $outcome
+Start-MemoryBackfill
 
 if ((& $git -C $Ws status --porcelain 2>&1) -join "") {
   & $git -C $Ws add -A 2>&1 | Out-Null

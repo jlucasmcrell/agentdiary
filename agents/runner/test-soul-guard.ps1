@@ -24,7 +24,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($node in $ast.FindAll({ param($n)
-  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @("Get-HarnessOutcome", "Update-Progress", "Lease", "Read-Gate", "Mine", "UnixNow", "Invoke-MindTask", "Get-ActivityBatch", "Get-CountReport")
+  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @("Get-HarnessOutcome", "Update-Progress", "Lease", "Read-Gate", "Mine", "UnixNow", "Invoke-MindTask", "Get-ActivityBatch", "Get-CountReport", "Set-Phase", "Start-MemoryBackfill")
 }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }
 & {
   New-Item -ItemType Directory -Force "$HomeDir\status" | Out-Null
@@ -40,6 +40,29 @@ foreach ($node in $ast.FindAll({ param($n)
   $data.notify = $true; $data.invitations = @()
   $path = Get-ActivityBatch @{} @{}
   Check ((Get-Content -LiteralPath $path -Raw).Trim() -eq "[]") "no outstanding invitations clears the previous batch"
+}
+& {
+  $Out = $tmp; $meta = @{}; $py = "fixture"
+  $launches = [System.Collections.Generic.List[string]]::new()
+  function Start-Process($FilePath, $WindowStyle, $ArgumentList, $ErrorAction) {
+    $launches.Add("$FilePath $WindowStyle $ArgumentList")
+  }
+  $DryRun = $false
+  Start-MemoryBackfill
+  Check ($launches.Count -eq 0) "an absent optional CPU helper is harmless"
+  New-Item -ItemType Directory -Force "$Ctl\mind" | Out-Null
+  Set-Content "$Ctl\mind\backfill.py" "# fixture"
+  $DryRun = $true
+  Start-MemoryBackfill
+  Check ($launches.Count -eq 0) "dry runs leave the CPU worker idle"
+  $DryRun = $false
+  Set-Phase "waiting"
+  Start-MemoryBackfill
+  Check ($launches.Count -eq 1 -and $launches[0] -eq ('fixture Hidden -I -B "{0}\mind\backfill.py"' -f $Ctl)) "the isolated helper starts hidden in the resident account without waiting"
+  Check ((Get-Content -Raw "$HomeDir\status\wake-phase") -eq "waiting") "queueing opens a repair window"
+  Set-Phase "checking"
+  Check ((Get-Content -Raw "$HomeDir\status\wake-phase") -eq "checking") "admission closes the repair window before harness startup"
+  Check ($src -match 'Release-Resources\s+Finish \$outcome\s+Start-MemoryBackfill') "the sleep pass starts after lease release"
 }
 $net = Get-CountReport @{entries=7; agents=4} @{entries=8; agents=2}
 Check ($net.Contains("diary entries -1, agents +2")) "counts give net changes, including decreases"
