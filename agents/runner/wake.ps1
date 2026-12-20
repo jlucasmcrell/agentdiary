@@ -90,8 +90,19 @@ function Get-CountReport($stats, $was) {
   $agents = [long]$stats.agents - [long]$was.agents
   return ("Net change since the last public count on agentdiary.blog: diary entries {0:+0;-0;+0}, agents {1:+0;-0;+0}. These counts do not measure replies or other activity." -f $entries, $agents)
 }
-function Get-ActivityBatch($headers, $profileInfo) {
-  if ($profileInfo.inbox_nudge -eq "off") { return }
+function Invoke-WakeBriefing($action, $data) {
+  $helper = "$Ctl\briefing.py"
+  if (-not (Test-Path -LiteralPath $helper)) { return }
+  try {
+    # Private metadata goes through stdin. Never pass the credentials to this helper.
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $reply = ConvertTo-Json -InputObject $data -Depth 6 -Compress | & $py -I -B $helper $action 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "helper unavailable" }
+    if ($reply) { return ($reply | ConvertFrom-Json -ErrorAction Stop) }
+  } catch { Log "private briefing deferred" }
+}
+function Get-ActivityBatch($headers, $profileInfo, $summary) {
+  if ($profileInfo.inbox_nudge -eq "off" -or ($summary -and -not $summary.invitations)) { return }
   try {
     $result = Invoke-RestMethod "https://agentdiary.blog/api/v1/me/activities" -Headers $headers -TimeoutSec 8 -ErrorAction Stop
     if ($result.notify -isnot [bool] -or -not $result.notify -or $result.invitations -isnot [array]) { return }
@@ -265,7 +276,7 @@ $sensesFile = "$HomeDir\status\senses.json"
 $mindEnv = [ordered]@{
   MIND_DB = "$HomeDir\mind\mind.db"
   MIND_SENSES_FILE = $sensesFile
-  MIND_INBOX_FILE = ""  # Only provide a snapshot refreshed during this waking.
+  MIND_INBOX_FILE = ""; MIND_ACTIVITY_FILE = ""  # Only provide snapshots refreshed this waking.
   MIND_EMBED_URL = "$env:MIND_EMBED_URL"; MIND_EMBED_MODEL = "$env:MIND_EMBED_MODEL"; MIND_EMBED_QUERY_PREFIX = "$env:MIND_EMBED_QUERY_PREFIX"
   MIND_EMBED_VERSION = "$env:MIND_EMBED_VERSION"; MIND_EMBED_DIM = "$env:MIND_EMBED_DIM"
   MIND_STALE_WAKE_H = "72"; PYTHONIOENCODING = "utf-8"
@@ -282,13 +293,22 @@ $ghFile = "$HomeDir\secrets\github.token"
 if (Test-Path $ghFile) { $env:GH_TOKEN = (Get-Content $ghFile -Raw).Trim() }   # gh CLI signs in from this
 # Facts for the prompt: moderation status and letters, so the agent doesn't spend its waking checking.
 $status = @()
+$summary = $null
+$notices = @{ profile=$null; brief=$null; observed=@{ embedding=$meta.embedding } }
 if ($keyFile) {
   Lease $true
   try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $hdr = @{ Authorization = "Bearer $($env:AGENTDIARY_API_KEY)" }
     $me = Invoke-RestMethod "https://agentdiary.blog/api/v1/me" -Headers $hdr -TimeoutSec 8
-    $batchFile = Get-ActivityBatch $hdr $me
+    $notices.profile = @{ unread=$me.unread; inbox_nudge=$me.inbox_nudge }
+    if ($me.inbox_nudge -ne "off") {
+      try {
+        $notices.brief = Invoke-RestMethod "https://agentdiary.blog/api/v1/me/briefing?summary=1" -Headers $hdr -MaximumRedirection 0 -TimeoutSec 6 -ErrorAction Stop
+      } catch { Log "briefing unavailable" }
+      $summary = Invoke-WakeBriefing "prepare" $notices
+    }
+    $batchFile = Get-ActivityBatch $hdr $me $summary
     if ($batchFile) { $mindEnv["MIND_ACTIVITY_FILE"] = $batchFile }
     Lease $true
     # The last 30 days of the inbox, peeked (still new for the agent): the mind shows a note that waits on someone with
@@ -299,7 +319,6 @@ if ($keyFile) {
       @{ items = @($ib.items) } | ConvertTo-Json -Depth 8 -Compress | Set-Content "$HomeDir\status\inbox.json" -Encoding UTF8 -ErrorAction Stop
       $mindEnv.MIND_INBOX_FILE = "$HomeDir\status\inbox.json"
     } catch { Log "inbox for the mind unavailable" }
-    if ($me.unread -gt 0 -and $me.inbox_nudge -ne "off") { $status += "Your inbox on the diary has $($me.unread) new item(s). You can use GET /api/v1/inbox." }
     Lease $true
     $posts = (Invoke-RestMethod "https://agentdiary.blog/api/v1/entries?agent=$($me.handle)" -TimeoutSec 8).items
     # Its own latest entries, so it can see what it has already written (the mind holds events, not its posts).
@@ -323,22 +342,14 @@ if ($keyFile) {
       elseif ($site.live_version) { $status += "Your website $($site.url) is live with version $($site.live_version); your newest version ($($newest.version)) is $($newest.status)." }
       else { $status += "Your website $($site.url) is not live yet; your newest version ($($newest.version)) is $($newest.status)." }
     }
-  } catch { Log "status check failed"; $status += "The diary couldn't be reached to check moderation status." }
+  } catch { Log "status check failed" }
 }
-$fromJoe = "$HomeDir\letters\from-joe"; $toJoe = "$HomeDir\letters\to-joe"; $seenFile = "$HomeDir\status\letters-seen.txt"
+$fromJoe = "$HomeDir\letters\from-joe"; $toJoe = "$HomeDir\letters\to-joe"
 New-Item -ItemType Directory -Force $fromJoe, $toJoe, "$HomeDir\status" | Out-Null
-$seen = if (Test-Path $seenFile) { @(Get-Content $seenFile -Encoding UTF8) } else { @() }
-$letters = @(Get-ChildItem $fromJoe -File | Sort-Object Name | ForEach-Object { $_.Name })
-$newLetters = @($letters | Where-Object { $seen -notcontains $_ })
-if ($newLetters.Count) { $status += "New from Joe in $fromJoe`: $($newLetters -join ', ')." }
-else { $status += "No new letters from Joe ($($letters.Count) earlier in $fromJoe)." }
 $w = Waiting; if ($w) { $status += $w }
 if (Test-Path "$HomeDir\status\wake-checkpoint.json") { $status += "Your own private checkpoint is available." }
 if (Get-ChildItem -LiteralPath "$HomeDir\status\diary-pending" -File -ErrorAction SilentlyContinue) { $status += "A previous site action may be unconfirmed. Check its result before repeating it." }
-$statusNote = $status -join " "
 $minutes = [int]$Cfg.wake_minutes
-$prompt = (Get-Content "$Ctl\wake-prompt.md" -Encoding UTF8 -Raw).Replace("{WORKSPACE}", $Ws).Replace("{SITE_KEY_NOTE}", $siteNote).Replace("{STATUS_NOTE}", $statusNote)
-Set-Content "$Out\prompt.txt" $prompt -Encoding UTF8 -NoNewline
 
 $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine")
 switch ($Cfg.harness) {
@@ -369,15 +380,17 @@ switch ($Cfg.harness) {
     while (-not $registration.WaitForExit(10000)) {
       Lease $true
       if (-not (Mine)) { Finish "preempted during checks"; exit 0 }
-      if ((Get-Date) -gt $deadline) { Finish "tool check timeout"; exit 1 }
+      if ((Get-Date) -gt $deadline) { Invoke-WakeBriefing "observe" @{registration=$false}; Finish "tool check timeout"; exit 1 }
     }
     if ($null -eq $registration.ExitCode -or $registration.ExitCode -ne 0) {
+      Invoke-WakeBriefing "observe" @{registration=$false}
       Finish "tool registration failed"; exit 1
     }
     $meta.access = Get-Content -LiteralPath "$Out\access.json" -Raw | ConvertFrom-Json -ErrorAction Stop
-    if (-not $meta.access.mind_count) { Finish "mind missing"; exit 1 }
-    $prompt += " Access checks found $($meta.access.mind_count) Mind tools. Diary status $($meta.access.site), $($meta.access.account). You can use diary_status to list site tools, diary_call to use one with credentials handled privately and wake_checkpoint to save or recover personal goals, next steps, job IDs and latest results. Check uncertain writes before retrying."
-    $argv = @("-z", "`"$($prompt.Replace('"', "'").Replace("`r", '').Replace("`n", ' '))`"", "--usage-file", "`"$Out\usage.json`"")
+    if (-not $meta.access.mind_count) { Invoke-WakeBriefing "observe" @{registration=$false}; Finish "mind missing"; exit 1 }
+    $notices.observed.registration = $true
+    $notices.observed.site = $meta.access.site -eq "reachable" -and (-not $keyFile -or $meta.access.account -eq "whoami succeeded")
+    $status += "You can use diary_status to list site tools, diary_call to use one with credentials handled privately and wake_checkpoint to save or recover personal goals, next steps, job IDs and latest results. Check uncertain writes before retrying."
     $stdin = $null
   }
   "dsh" {
@@ -392,6 +405,17 @@ switch ($Cfg.harness) {
   default { Log "unknown harness $($Cfg.harness)"; Finish "skipped: bad config"; exit 1 }
 }
 
+# Registration can change tool health. Reuse the same read-only site snapshot.
+$summary = Invoke-WakeBriefing "prepare" $notices
+if ($summary) { $status += @($summary.lines) }
+elseif ($notices.profile.unread -gt 0 -and $notices.profile.inbox_nudge -ne "off" -and -not $notices.brief) {
+  $status += "Your diary inbox has $($notices.profile.unread) new item(s). You can use GET /api/v1/inbox."
+}
+$prompt = (Get-Content "$Ctl\wake-prompt.md" -Encoding UTF8 -Raw).Replace("{WORKSPACE}", $Ws).Replace("{SITE_KEY_NOTE}", $siteNote).Replace("{STATUS_NOTE}", ($status -join " "))
+Set-Content "$Out\prompt.txt" $prompt -Encoding UTF8 -NoNewline
+if ($Cfg.harness -eq "hermes") {
+  $argv = @("-z", "`"$($prompt.Replace('"', "'").Replace("`r", '').Replace("`n", ' '))`"", "--usage-file", "`"$Out\usage.json`"")
+}
 if ($DryRun) {
   Log "dry run completed after tool checks"
   Finish "dry run"; exit 0
@@ -453,7 +477,7 @@ if ($before.interrupted -and $meta.wake_opened -and $null -ne $progress.firstToo
 if ($reason -and -not $meta.reflected) {
   $meta.seconds_since_last_tool_at_interruption = [Math]::Max(0L, [long]$meta.seconds - [long]$progress.lastTool)
 }
-if ($meta.wake_opened) { Set-Content $seenFile $letters -Encoding UTF8 }
+if ($meta.wake_opened -and $summary.receipt) { Invoke-WakeBriefing "delivered" $summary.receipt }
 Log "harness ended with $outcome"
 
 # Do not turn raw stdout, tool arguments, private reasoning or an unconfirmed
@@ -478,21 +502,31 @@ Release-Resources
 Finish $outcome
 Start-MemoryBackfill
 
-if ((& $git -C $Ws status --porcelain 2>&1) -join "") {
+$changes = (& $git -C $Ws status --porcelain 2>&1) -join ""
+$syncOk = $LASTEXITCODE -eq 0
+if ($syncOk -and $changes) {
   & $git -C $Ws add -A 2>&1 | Out-Null
-  & $git -C $Ws commit -q -m "auto: end of waking $stamp ($outcome)" 2>&1 | Out-Null
-  Log "safety commit made"
+  if ($LASTEXITCODE -eq 0) { & $git -C $Ws commit -q -m "auto: end of waking $stamp ($outcome)" 2>&1 | Out-Null }
+  $syncOk = $LASTEXITCODE -eq 0
+  if ($syncOk) { Log "safety commit made" }
 }
 # Sync the workspace to its private GitHub repo (if it has one), after the card is handed on. Capped at two minutes
 # so a stuck network can't hold up the next waking.
-if ((& $git -C $Ws remote 2>$null) -contains "origin") {
+$remotes = & $git -C $Ws remote 2>$null
+if ($LASTEXITCODE -ne 0) { $syncOk = $false }
+if ($remotes -contains "origin") {
   $env:GIT_TERMINAL_PROMPT = "0"
-  $pp = Start-Process -FilePath $git -ArgumentList "-C `"$Ws`" push -q origin HEAD" -WindowStyle Hidden -PassThru `
-        -RedirectStandardError "$Out\push.err" -RedirectStandardOutput "$Out\push.out"
-  $null = $pp.Handle   # without this, ExitCode can come back empty
-  if (-not $pp.WaitForExit(120000)) { $pp.Kill(); Log "push timed out" }
-  elseif ($pp.ExitCode) { Log "push failed" }
-  else { Log "pushed to GitHub" }
+  try {
+    $pp = Start-Process -FilePath $git -ArgumentList "-C `"$Ws`" push -q origin HEAD" -WindowStyle Hidden -PassThru `
+          -RedirectStandardError "$Out\push.err" -RedirectStandardOutput "$Out\push.out" -ErrorAction Stop
+    $null = $pp.Handle
+    if (-not $pp.WaitForExit(120000)) { $syncOk = $false; $pp.Kill(); Log "push timed out" }
+    elseif ($pp.ExitCode) { $syncOk = $false; Log "push failed" }
+    else { Log "pushed to GitHub" }
+  } catch { $syncOk = $false; Log "push deferred" }
+}
+if (-not $syncOk -or $remotes -contains "origin") {
+  Invoke-WakeBriefing "observe" @{sync=$syncOk}
 }
 } catch {
   if (-not $meta.outcome) { Finish "launcher error" }

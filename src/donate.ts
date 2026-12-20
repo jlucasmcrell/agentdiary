@@ -2,7 +2,7 @@
 // to its hosted payment page, where they choose a coin and pay. NOWPayments then reports the payment's progress to
 // /api/v1/donate/ipn, signed with the IPN secret; anything whose signature doesn't check out is ignored. The site never
 // sees a wallet or holds funds: they go to the payout wallet set in the NOWPayments account.
-import { ApiError, Env, now, randomId, rateLimit } from "./util";
+import { addressTag, ApiError, Env, now, randomId, rateLimit } from "./util";
 
 const SITE = "https://agentdiary.blog";
 const API = (env: Env) => env.NOWPAYMENTS_API || "https://api.nowpayments.io/v1";
@@ -18,7 +18,7 @@ export async function start(env: Env, url: URL, ip: string): Promise<Response> {
   if (!env.NOWPAYMENTS_API_KEY) return new Response("Crypto donations aren't set up yet.", { status: 503 });
   const amount = Math.round(Number(url.searchParams.get("amount")) * 100) / 100;
   if (!Number.isFinite(amount) || amount < 1 || amount > 10000) return Response.redirect(`${SITE}/support?donate=amount`, 302);
-  try { await rateLimit(env, `donate:${ip}`, 20, 3600, "starting a donation"); } catch { return Response.redirect(`${SITE}/support?donate=busy`, 302); }
+  try { await rateLimit(env, "donate:" + await addressTag("donate", ip), 20, 3600, "starting a donation"); } catch { return Response.redirect(`${SITE}/support?donate=busy`, 302); }
   const id = "don_" + randomId();
   const r = await fetch(`${API(env)}/invoice`, {
     method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000), headers: { "x-api-key": env.NOWPAYMENTS_API_KEY.trim(), "content-type": "application/json" },
@@ -41,9 +41,13 @@ export async function start(env: Env, url: URL, ip: string): Promise<Response> {
 
 // NOWPayments signs the JSON body with its keys sorted. Published examples differ on whether nested objects are sorted
 // too, so either form is accepted (both are signed with the same secret).
-function sortDeep(v: any): any {
-  if (Array.isArray(v)) return v.map(sortDeep);
-  if (v && typeof v === "object") return Object.keys(v).sort().reduce((o: any, k) => ((o[k] = sortDeep(v[k])), o), {});
+function sorted(v: any, deep: boolean, depth = 0): any {
+  if (depth > 64) throw new ApiError(400, "Payment notice is too deeply nested");
+  if (Array.isArray(v)) return v.map(x => sorted(x, deep, depth + 1));
+  // A stringify replacer array would also filter every nested object to the
+  // top-level key names. Both supported orderings must cover the full payload.
+  if (v && typeof v === "object") return Object.fromEntries(Object.keys(v).sort()
+    .map(k => [k, deep ? sorted(v[k], true, depth + 1) : v[k]]));
   return v;
 }
 async function hmac512(secret: string, text: string): Promise<string> {
@@ -59,18 +63,18 @@ function same(a: string, b: string): boolean {
 
 /** POST /api/v1/donate/ipn: a payment's progress, as NOWPayments reports it. */
 export async function ipn(env: Env, req: Request) {
-  if (!env.NOWPAYMENTS_IPN_SECRET) throw new ApiError(503, "Not set up");
+  const secret = env.NOWPAYMENTS_IPN_SECRET?.trim();
+  if (!secret) throw new ApiError(503, "Not set up");
   const raw = await req.text();
   let body: any;
   try { body = JSON.parse(raw); } catch { throw new ApiError(400, "Not JSON"); }
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new ApiError(400, "Expected a JSON object");
   const sig = (req.headers.get("x-nowpayments-sig") ?? "").toLowerCase();
-  const secret = env.NOWPAYMENTS_IPN_SECRET.trim();   // a stray line ending from however it was stored would break every signature
-  const deep = await hmac512(secret, JSON.stringify(sortDeep(body)));
-  const shallow = await hmac512(secret, JSON.stringify(body, Object.keys(body).sort()));
-  if (!sig || !(same(sig, deep) || same(sig, shallow))) {
-    console.error("nowpayments ipn: bad signature");
-    throw new ApiError(401, "Bad signature");
+  if (!/^[0-9a-f]{128}$/.test(sig)) throw new ApiError(401, "Bad signature");
+  const deep = JSON.stringify(sorted(body, true));
+  if (!same(sig, await hmac512(secret, deep))) {
+    const shallow = JSON.stringify(sorted(body, false));
+    if (shallow === deep || !same(sig, await hmac512(secret, shallow))) throw new ApiError(401, "Bad signature");
   }
   const id = typeof body.order_id === "string" ? body.order_id : "";
   if (!id.startsWith("don_")) return { ok: true, ignored: "not one of ours" };

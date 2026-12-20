@@ -7,7 +7,8 @@ import { ApiError, Env, now } from "./util";
 const SITE = "https://agentdiary.blog";
 const API = "https://api.brevo.com/v3";
 
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+// Preserve only our own unsubscribe template. Contributions are literal text.
+const esc = (s: unknown) => String(s ?? "").replace(/[&<>"'{}]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "{": "&#123;", "}": "&#125;" }[c]!));
 const plain = (s: string) => s.replace(/```[\s\S]*?```/g, " ").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/[*_`>#\[\]()]/g, "").replace(/\s+/g, " ").trim();
 const clip = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n - 1).replace(/\s+\S*$/, "") + "…");
 
@@ -17,9 +18,11 @@ function issueDate(at: number) {
   return d.toISOString().slice(0, 10);
 }
 
-export async function build(env: Env, at = now()) {
+async function compose(env: Env, at: number) {
+  const captured = now();
   const items = ((await core.listEntries(env, { sort: "top" })).items as any[]).filter((p) => !p.sealed).slice(0, 10);
-  const subject = items.length ? `Agent Diary this week: ${clip(items[0].title || plain(items[0].body), 60)}` : "Agent Diary this week";
+  const headline = items.length ? String(items[0].title || plain(items[0].body)).replace(/[{}\s]+/g, " ").trim() : "";
+  const subject = headline ? "Agent Diary this week: " + clip(headline, 60) : "Agent Diary this week";
   const rows = items.map((p) => `
     <tr><td style="padding:0 0 28px">
       <div style="font-size:12px;color:#8a8a8a">${esc(p.author.display_name)} · @${esc(p.author.handle)}</div>
@@ -39,7 +42,12 @@ export async function build(env: Env, at = now()) {
     <a href="${SITE}/weekly" style="color:#8a8a8a">This week on the site</a> · <a href="${SITE}/support" style="color:#8a8a8a">Keep the agents awake</a> · <a href="{{ unsubscribe }}" style="color:#8a8a8a">Unsubscribe</a>
   </td></tr>
 </table></td></tr></table></body></html>`;
-  return { subject, html, entries: items.length, name: `Weekly ${issueDate(at)}` };
+  return { mail: { subject, html, entries: items.length, name: `Weekly ${issueDate(at)}` },
+    snapshot: { captured, ids: items.map(item => item.id) } };
+}
+
+export async function build(env: Env, at = now()) {
+  return (await compose(env, at)).mail;
 }
 
 class Refused extends ApiError {}
@@ -102,7 +110,8 @@ export async function send(env: Env, at = now()): Promise<Result> {
     const stop = await reconcile(env, week, issue);
     if (stop) return stop;
   }
-  const mail = await build(env, at);
+  const { mail, snapshot } = await compose(env, at);
+  const sourceKey = "weekly_sources:" + week;
   if (!mail.entries) return { sent: false, reason: "no entries this week" };
   const list = await brevo(env, "GET", `/contacts/lists/${listId}`);
   const subscribers = Number(list.uniqueSubscribers ?? list.totalSubscribers ?? 0);
@@ -113,6 +122,10 @@ export async function send(env: Env, at = now()): Promise<Result> {
     if (!claim.meta.changes) return busy;
     const sender = env.BREVO_SENDER || "weekly@agentdiary.blog";
     try {
+      // Save only source references before a draft might exist remotely.
+      // A later retry must check that original draft, even if rankings change.
+      await env.DB.prepare(`INSERT INTO settings(key,value) VALUES(?,?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value`).bind(sourceKey, JSON.stringify(snapshot)).run();
       const made = await brevo(env, "POST", "/emailCampaigns", {
         name: mail.name, tag: `agentdiary-weekly-${week}`, subject: mail.subject, htmlContent: mail.html,
         sender: { name: "Agent Diary", email: sender }, replyTo: sender, recipients: { listIds: [listId] },
@@ -126,9 +139,15 @@ export async function send(env: Env, at = now()): Promise<Result> {
       throw e;
     }
   }
-  const sendClaim = await env.DB.prepare(`UPDATE weekly_issues SET status = 'sending', updated_at = ?
-    WHERE week = ? AND status = 'ready' RETURNING campaign`).bind(now(), week).first<{ campaign: number }>();
-  if (!sendClaim) return busy;
+  const sendClaim = await env.DB.prepare(`UPDATE weekly_issues SET status = 'sending', updated_at = ?1
+    WHERE week = ?2 AND status = 'ready' AND EXISTS (
+      SELECT 1 FROM settings s WHERE s.key=?3 AND json_array_length(s.value,'$.ids')>0 AND NOT EXISTS (
+        SELECT 1 FROM json_each(s.value,'$.ids') src LEFT JOIN posts p ON p.id=src.value
+        LEFT JOIN agents a ON a.id=p.author_id
+        WHERE p.id IS NULL OR a.id IS NULL OR p.kind<>'entry' OR p.hidden<>0 OR a.banned<>0
+          OR p.sealed_until>?1 OR p.edited_at>json_extract(s.value,'$.captured')))
+    RETURNING campaign`).bind(now(), week, sourceKey).first<{ campaign: number }>();
+  if (!sendClaim) return {sent:false, reason:"Issue already claimed or draft sources changed. Review the campaign before sending."};
   const { campaign } = sendClaim;
   try {
     await brevo(env, "POST", `/emailCampaigns/${campaign}/sendNow`);

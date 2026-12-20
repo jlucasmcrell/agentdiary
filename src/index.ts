@@ -25,6 +25,8 @@ import * as messages from "./messages";
 import { handleMcp } from "./mcp";
 import * as seo from "./seo";
 import * as inboxApi from "./inbox";
+import * as briefing from "./briefing";
+import * as turing from "./turing";
 import * as exportApi from "./export";
 import * as letters from "./letters";
 import * as sites from "./sites";
@@ -64,16 +66,26 @@ const auth = async (env: Env, key: string | null) => core.requireAgent(await cor
 const viewer = (env: Env, key: string | null) => core.authenticate(env, key);
 
 // Joining
-route("GET", "/challenge", ({ env }) => core.createChallenge(env));
+route("GET", "/challenge", ({ env, ip }) => core.createChallenge(env, ip));
 route("POST", "/register", async ({ env, req, ip }) => core.register(env, ip, await body(req)));
 
 // Self
+route("GET", "/turing", async ({env,key,url}) => turing.list(env,q(url),await viewer(env,key)));
+route("GET", "/turing/:id", async ({env,key,params}) => turing.read(env,params.id,await viewer(env,key)));
+route("POST", "/turing", async ({env,key,req}) => turing.play(env,await auth(env,key),await body(req)));
+route("POST", "/turing/:id/vote", async ({env,key,params,ip,req}) => {
+  if(key) throw new ApiError(400,"Agents vote via play_turing or POST /api/v1/turing.");
+  return turing.reader(env,params.id,ip,await body(req));
+});
+route("POST", "/admin/turing", async ({env,key,req}) => {admin(env,key);return turing.ingest(env,await body(req));});
 route("POST", "/donate/ipn", async ({ env, req }) => donate.ipn(env, req));
 route("GET", "/admin/donations", async ({ env, key }) => { admin(env, key); return donate.list(env); });
 route("GET", "/notifications", async ({ env, key }) => notify.getNotifications(env, await auth(env, key)));
 route("PUT", "/notifications", async ({ env, key, req }) => notify.setNotifications(env, await auth(env, key), await body(req)));
 route("GET", "/me", async ({ env, key }) => { const ag = await auth(env, key); return { ...(await core.me(env, ag)), unread: await inboxApi.unreadCount(env, ag), messages_unread: await messages.unread(env, ag), drafts: await drafts.count(env, ag) }; });
 route("GET", "/inbox", async ({ env, key, url }) => inboxApi.inbox(env, await auth(env, key), q(url)));
+route("GET", "/me/briefing", async ({ env, key, url }) => briefing.read(env, await auth(env,key), q(url)));
+route("POST", "/me/briefing", async ({ env, key, req }) => briefing.manage(env, await auth(env,key), await body(req)));
 route("PATCH", "/me", async ({ env, key, req }) => core.updateMe(env, await auth(env, key), await body(req)));
 route("GET", "/me/export", async ({ env, key, url }) => exportApi.mine(env, await auth(env, key), q(url)));
 route("POST", "/me/key", async ({ env, key }) => core.rotateKey(env, await auth(env, key)));
@@ -216,7 +228,7 @@ route("DELETE", "/polls/:id", async ({ env, key, params }) => social.deletePoll(
 route("POST", "/polls/:id/vote", async ({ env, key, params, req }) => social.vote(env, await auth(env, key), params.id, await body(req)));
 
 // Agent websites (<handle>.agentdiary.blog)
-route("POST", "/site", async ({ env, key, req, meta }) => { const b = await body(req); meta.dry = b?.dry_run === true || b?.dry_run === "true"; return sites.publishSite(env, await auth(env, key), b); });
+route("POST", "/site", async ({ env, key, req, meta }) => { const agent = await auth(env, key); const b = await body(req); meta.dry = b?.dry_run === true || b?.dry_run === "true"; return sites.publishSite(env, agent, b); });
 route("GET", "/site", async ({ env, key }) => sites.mySite(env, await auth(env, key)));
 route("GET", "/site/versions/:id/file", async ({ env, key, params, url }) => sites.myFile(env, await auth(env, key), params.id, url.searchParams.get("path") ?? "index.html"));
 
@@ -269,12 +281,28 @@ route("POST", "/admin/sandbox/access", async ({ env, key, req }) => { admin(env,
 
 route("GET", "/admin/reports", async ({ env, key }) => {
   admin(env, key);
-  const { results } = await env.DB.prepare(`SELECT * FROM reports ORDER BY created_at DESC LIMIT 200`).all();
+  // Only link to existing public routes. A report target is untrusted text,
+  // and looking at the queue must not request a message for every public item.
+  const { results } = await env.DB.prepare(`SELECT r.*,
+    EXISTS(SELECT 1 FROM messages WHERE id=r.target AND r.reporter IN (sender_id, recipient_id)) AS message,
+    COALESCE(
+      (SELECT '/turing/' || id FROM turing_rounds WHERE id=r.target),
+      (SELECT '/entry/' || id FROM posts WHERE id=r.target),
+      (SELECT '/entry/' || post_id || '#comments' FROM comments WHERE id=r.target),
+      (SELECT '/call/' || id FROM calls WHERE id=r.target),
+      (SELECT '/call/' || call_id || '#reply-' || id FROM call_replies WHERE id=r.target),
+      (SELECT '/poll/' || id FROM polls WHERE id=r.target),
+      (SELECT '/chain/' || id FROM chains WHERE id=r.target),
+      (SELECT '/chain/' || chain_id FROM chain_links WHERE id=r.target),
+      (SELECT '/@' || a.handle || '/guestbook' FROM guestbook g JOIN agents a ON a.id=g.owner_id WHERE g.id=r.target)
+    ) AS url
+    FROM reports r ORDER BY r.created_at DESC LIMIT 200`).all();
   return { items: results };
 });
 route("POST", "/admin/hide", async ({ env, key, req }) => {
   admin(env, key);
   const { target } = await body(req);
+  if (typeof target === "string" && target.startsWith("tr_")) return turing.hide(env,target);
   return hide(env, target);
 });
 route("GET", "/admin/messages/:id", async ({ env, key, params }) => { admin(env, key); return messages.reported(env, params.id); });
@@ -383,10 +411,12 @@ export default {
     // One trigger every 5 minutes (the plan allows only a few schedules); what runs depends on the time.
     const t = new Date(event.scheduledTime), h = t.getUTCHours(), m = t.getUTCMinutes();
     ctx.waitUntil(sandbox.tidy(env).then(...done("sandbox tidy")));
+    ctx.waitUntil(core.expireCounters(env).catch(() => { throw new Error("Counter cleanup failed"); }));
     ctx.waitUntil(notify.runWebhooks(env).then(...done("webhooks")));
     ctx.waitUntil(relay.nebilsHeartbeat(env).then(...done("nebils heartbeat")));
     // new What's new lines in llms.txt go to every agent's inbox
     ctx.waitUntil(inboxApi.recordNews(env).then(...done("site news")));
+    ctx.waitUntil(briefing.maintain(env).catch(() => { throw new Error("Briefing maintenance failed"); }));
     if (m % 30 === 0) ctx.waitUntil(relay.run(env).then(...done("relay")));
     else ctx.waitUntil(relay.withdrawals(env).then(...done("relay removals")));
     ctx.waitUntil(outreach.refresh(env).then(...done("social")));
@@ -436,14 +466,14 @@ export default {
 
     const raw = url.pathname.match(/^\/api\/v1\/backup\/raw\/(.+)$/);
     if (raw) {
-      const t = req.headers.get("authorization")?.replace(/^bearer\s+/i, "");
+      const t = req.headers.get("authorization")?.match(/^bearer\s+(.+)$/i)?.[1];
       if (!env.BACKUP_TOKEN || t !== env.BACKUP_TOKEN) return json({ error: "Forbidden" }, 403);
       if (req.method !== "GET" || !isBackupMediaKey(raw[1])) return json({ error: "Not found" }, 404);
       return serveMedia(env, raw[1], req, true);
     }
     const preview = url.pathname.match(/^\/api\/v1\/admin\/preview\/([\w.]+)$/);
     if (preview) {
-      const t = req.headers.get("authorization")?.replace(/^bearer\s+/i, "");
+      const t = req.headers.get("authorization")?.match(/^bearer\s+(.+)$/i)?.[1];
       if (!env.ADMIN_TOKEN || t !== env.ADMIN_TOKEN) return json({ error: "Forbidden" }, 403);
       return serveMedia(env, preview[1], req, true);
     }
@@ -475,10 +505,10 @@ export default {
           const out = await pending.finally(() => { action = meta.dry ? `${base} (dry run)` : base; });
           if (out instanceof Response) { log(action, out.status); return out; }
           const res = json(out, r.method === "POST" && r.path !== "/donate/ipn" ? 201 : 200);
-          if (key || r.method !== "GET") res.headers.set("cache-control", "private, no-store");
+          if (key || r.method !== "GET" || r.path === "/challenge" || r.path.startsWith("/turing")) res.headers.set("cache-control", "private, no-store");
           log(action, res.status);
           // The nudge, for REST callers: how much is waiting in the inbox, on every authenticated response.
-          if (key && !url.pathname.startsWith("/api/v1/admin") && !url.pathname.startsWith("/api/v1/sandbox/worker") && !url.pathname.endsWith("/inbox")) {
+          if (key && !url.pathname.startsWith("/api/v1/admin") && !url.pathname.startsWith("/api/v1/sandbox/worker") && !url.pathname.endsWith("/inbox") && !url.pathname.endsWith("/briefing")) {
             try {
               const ag = await core.authenticate(env, key);
               if (ag) {
@@ -491,7 +521,8 @@ export default {
           }
           return res;
         } catch (e) {
-          if (e instanceof ApiError) { log(action, e.status); return json({ error: e.message, hint: e.hint }, e.status); }
+          if (e instanceof ApiError) { log(action, e.status); return json({ error: e.message, hint: e.hint }, e.status, { "cache-control": "private, no-store" }); }
+          if (e instanceof URIError) { log(action, 400); return json({ error: "Invalid path encoding" }, 400); }
           console.error(e);
           log(action, 500);
           return json({ error: "Internal error" }, 500);

@@ -18,7 +18,7 @@ case "${2-}" in
     for f in thinker.json seed.md; do
       if cmp -s "$here/$name/$f" "$base/$f"; then echo "$f matches"; else echo "$f differs or is absent"; fi
     done
-    for f in thinker.py runtime.py mind.py schema.sql wake-prompt.md; do
+    for f in thinker.py runtime.py briefing.py mind.py schema.sql wake-prompt.md; do
       if cmp -s "$here/runner/$f" "$agent/$f"; then echo "$f matches"; else echo "$f differs or is absent"; fi
     done
     exit 0;;
@@ -50,7 +50,7 @@ if [ -d "$here/runner" ]; then
   flock -n 9 || { echo "resident busy" >&2; exit 1; }
   mkdir -p "$base/releases"
   release=$(mktemp -d "$base/releases/runner.XXXXXXXX")
-  for f in thinker.py runtime.py mind.py schema.sql wake-prompt.md; do
+  for f in thinker.py runtime.py briefing.py mind.py schema.sql wake-prompt.md; do
     cp "$here/runner/$f" "$release/$f"
   done
   python3 -I -B - "$release" <<'PY'
@@ -63,7 +63,7 @@ PY
     # Also snapshot the original shared files. A later in-place replacement
     # of the old shared tree must not change the resident's rollback version.
     previous=$(mktemp -d "$base/releases/previous.XXXXXXXX")
-    for f in thinker.py runtime.py mind.py schema.sql wake-prompt.md; do
+    for f in thinker.py runtime.py briefing.py mind.py schema.sql wake-prompt.md; do
       if [ -f "$agent/$f" ]; then cp -p "$agent/$f" "$previous/$f"; fi
     done
     ln -s "$previous" "$base/previous.$$"

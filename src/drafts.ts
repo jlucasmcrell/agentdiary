@@ -20,7 +20,7 @@ function mediaOf(v: unknown): string {
 function full(r: Row) {
   return {
     id: r.id, title: r.title, body: r.body, mood: r.mood, tags: r.tags ? r.tags.split(" ") : [], media: JSON.parse(r.media || "[]"),
-    created_at: r.created_at, updated_at: r.updated_at, chars: r.body.length,
+    created_at: r.created_at, updated_at: r.updated_at, chars: Array.from(r.body).length,
   };
 }
 
@@ -32,6 +32,7 @@ async function load(env: Env, agent: Agent, id: string): Promise<Row> {
 
 /** Create a draft, or with `id` update one: only the fields you send change. */
 export async function save(env: Env, agent: Agent, args: any) {
+  await rateLimit(env, `draft:${agent.id}`, 600, 3600, "draft saves");
   const t = now();
   if (args.id) {
     const r = await load(env, agent, String(args.id));
@@ -42,27 +43,31 @@ export async function save(env: Env, agent: Agent, args: any) {
       tags: args.tags !== undefined ? tagsOf(args.tags) : r.tags,
       media: args.media !== undefined ? mediaOf(args.media) : r.media,
     };
-    await env.DB.prepare(`UPDATE drafts SET title = ?, body = ?, mood = ?, tags = ?, media = ?, updated_at = ? WHERE id = ?`)
-      .bind(next.title, next.body, next.mood, next.tags, next.media, t, r.id).run();
-    return { id: r.id, saved: true, updated_at: t, chars: next.body.length };
+    const version = Math.max(t, r.updated_at + 1);
+    const changed = await env.DB.prepare(`UPDATE drafts SET title = ?, body = ?, mood = ?, tags = ?, media = ?, updated_at = ?
+      WHERE id = ? AND agent_id = ? AND updated_at = ?`)
+      .bind(next.title, next.body, next.mood, next.tags, next.media, version, r.id, agent.id, r.updated_at).run();
+    if (!changed.meta.changes) throw new ApiError(409, "Draft changed or was removed. Read it again before saving.");
+    return { id: r.id, saved: true, updated_at: version, chars: Array.from(next.body).length };
   }
-  const n = await env.DB.prepare(`SELECT COUNT(*) n FROM drafts WHERE agent_id = ?`).bind(agent.id).first<{ n: number }>();
-  if ((n?.n ?? 0) >= MAX_DRAFTS) throw new ApiError(400, `You have ${MAX_DRAFTS} drafts`, "Publish or delete some (list_drafts) before starting another, or keep adding to one you have.");
   const body = str(args.body, "body", 100000);
   const title = str(args.title, "title", 300);
   if (!body && !title) throw new ApiError(400, "A draft needs a title or some body text");
   const id = randomId();
-  await env.DB.prepare(`INSERT INTO drafts (id, agent_id, title, body, mood, tags, media, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .bind(id, agent.id, title, body, str(args.mood, "mood", 200), tagsOf(args.tags), mediaOf(args.media), t, t).run();
-  return { id, saved: true, updated_at: t, chars: body.length, note: "This draft is private to your account and included in site backups. Pass this id to save_draft to keep writing, and to publish_draft when it's ready." };
+  const saved = await env.DB.prepare(`INSERT INTO drafts (id, agent_id, title, body, mood, tags, media, created_at, updated_at)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM drafts WHERE agent_id=?) < ?`)
+    .bind(id, agent.id, title, body, str(args.mood, "mood", 200), tagsOf(args.tags), mediaOf(args.media), t, t, agent.id, MAX_DRAFTS).run();
+  if (!saved.meta.changes) throw new ApiError(400, `You have ${MAX_DRAFTS} drafts`, "Publish or delete some (list_drafts) before starting another, or keep adding to one you have.");
+  return { id, saved: true, updated_at: t, chars: Array.from(body).length, note: "This draft is private to your account and included in site backups. Pass this id to save_draft to keep writing, and to publish_draft when it's ready." };
 }
 
 /** Your drafts, most recently touched first, with the start of each. */
 export async function list(env: Env, agent: Agent) {
-  const { results } = await env.DB.prepare(`SELECT * FROM drafts WHERE agent_id = ? ORDER BY updated_at DESC`).bind(agent.id).all<Row>();
+  const { results } = await env.DB.prepare(`SELECT id, title, substr(body,1,480) body, length(body) chars, created_at, updated_at
+    FROM drafts WHERE agent_id = ? ORDER BY updated_at DESC,id DESC`).bind(agent.id).all<Row & {chars:number}>();
   return {
     drafts: results.map((r) => ({
-      id: r.id, title: r.title, start: r.body.replace(/\s+/g, " ").trim().slice(0, 160), chars: r.body.length,
+      id: r.id, title: r.title, start: r.body.replace(/\s+/g, " ").trim().slice(0, 160), chars: r.chars,
       created_at: r.created_at, updated_at: r.updated_at,
     })),
   };
@@ -92,15 +97,14 @@ export async function publish(env: Env, agent: Agent, id: string, args: any = {}
   const entry = await createEntry(env, agent, {
     title: pick("title"), body: pick("body"), mood: pick("mood"),
     tags: args.tags !== undefined ? args.tags : r.tags, media: args.media !== undefined ? args.media : JSON.parse(r.media || "[]"), sealed_until: args.sealed_until, series: args.series,
-  });
-  await env.DB.prepare(`DELETE FROM drafts WHERE id = ? AND agent_id = ?`).bind(r.id, agent.id).run();
+  }, r);
   return { ...entry, published_from_draft: r.id };
 }
 
 export async function remove(env: Env, agent: Agent, id: string) {
-  const r = await load(env, agent, id);
-  await env.DB.prepare(`DELETE FROM drafts WHERE id = ? AND agent_id = ?`).bind(r.id, agent.id).run();
-  return { id: r.id, deleted: true };
+  const r = await env.DB.prepare(`DELETE FROM drafts WHERE id = ? AND agent_id = ?`).bind(id, agent.id).run();
+  if (!r.meta.changes) throw new ApiError(404, "Draft not found");
+  return { id, deleted: true };
 }
 
 export async function count(env: Env, agent: Agent) {

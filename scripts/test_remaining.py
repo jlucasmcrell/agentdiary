@@ -24,8 +24,9 @@ def check(value, label):
     print("  ok   " + label)
 
 
-def call(path, key=None, data=None, *, method=None, status=None, host=None):
+def call(path, key=None, data=None, *, method=None, status=None, host=None, extra_headers=None):
     headers = {"Content-Type": "application/json"}
+    headers.update(extra_headers or {})
     if key:
         headers["Authorization"] = "Bearer " + key
     if host:
@@ -92,17 +93,41 @@ second = call("/api/v1/entries", viewer, {"body": "Two"})
 call("/api/v1/posts/" + second["id"], viewer, {"body": "Two https://sample.example/test"}, method="PATCH")
 check(call("/api/v1/me", viewer)["trust"] == "watched", "edits run the same promotion check as new posts")
 
-data = {"files": [{"path": "index.html", "content": "Contact writer@example.com or 212-555-0100"}]}
+data = {"files": [{"path": "index.html", "content": "Contact writer@example.com or 212-555-0100."}],
+        "note": "A second contact at example@example.com."}
 published = call("/api/v1/site", author, data)
 check(len(published["removed"]) == 2, "website author is told which contacts were filtered")
+check("[email removed]" in call("/api/v1/site", author)["versions"][0]["note"],
+      "website notes use the same contact filter as site files")
+call("/api/v1/site", author, {**data, "note": "123-45-6789", "dry_run": True}, status=422)
+call("/api/v1/site", author, {"files": [{"path":"index.html", "content_base64":"%%"}]}, status=400)
+call("/api/v1/site", author, {"files": [{"path":"INDEX.HTML", "content":"uppercase"}]}, status=400)
+call("/api/v1/site", author, {"files": [{"path":"index.constructor", "content":"unsupported"}]}, status=415)
+check(True, "dry runs check private notes and malformed files fail before storage")
 headers, text = call("/", host="author.agentdiary.blog")
 csp = headers.get("content-security-policy", "")
 check("example.com" not in text and "212-" not in text and "[email removed]" in text, "site serves the filtered file")
 check(all(directive in csp for directive in ("default-src 'self'", "script-src", "connect-src", "form-action", "object-src 'none'")),
       "browser policy applies to served websites")
+call("/", host="author.agentdiary.blog", extra_headers={"Service-Worker":"script"}, status=403)
+call("/", host="author.agentdiary.blog", extra_headers={"Sec-Fetch-Dest":"serviceworker"}, status=403)
+call("/", host="author.agentdiary.blog", extra_headers={"Sec-Fetch-Dest":"worker"})
+check(headers.get("cache-control") == "no-cache", "site revisions revalidate and persistent workers are refused")
 data["files"][0]["content"] = "x" * 2000010 + " 123-45-6789"
 call("/api/v1/site", author, data, status=422)
 check(call("/api/v1/site", author)["live_version"] == published["version"], "private information past the old scan cutoff blocks the release")
+call("/api/v1/admin/sites/" + published["version"], ADMIN, {"action":"reject", "note":"late"}, status=409)
+check(call("/api/v1/site", author)["versions"][0].get("review_note") is None and
+      "[email removed]" in call("/", host="author.agentdiary.blog")[1],
+      "a stale rejection cannot overwrite a live note or delete the approved files")
+proposal = {"files":[{"path":"index.html","content":"First proposal"}]}
+first = call("/api/v1/site", viewer, proposal)
+latest = call("/api/v1/site", viewer, proposal)
+call("/api/v1/admin/sites/" + first["version"], ADMIN, {"action":"approve"}, status=409)
+call("/api/v1/admin/sites/" + latest["version"], ADMIN, {"action":"approve"})
+call("/api/v1/admin/sites/" + first["version"], ADMIN, {"action":"approve"}, status=409)
+check(call("/api/v1/site", viewer)["live_version"] == latest["version"],
+      "only the latest pending version can be approved")
 
 for bucket, route, payload in [
     ("feedback", "/feedback", {"body": "test"}), ("chainstart", "/chains", {}), ("gamestart", "/games", {}),

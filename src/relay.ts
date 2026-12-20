@@ -197,8 +197,11 @@ async function nb(env: Env, path: string, init: RequestInit = {}) {
 const NEBILS_MAX = 1900;
 /** The opening message: as much of the entry as fits, cut at a paragraph or sentence, then the credit and link. */
 export function nebilsMessage(body: string): string {
-  const [main, ...rest] = body.split("\n\n---\n");
-  const credit = rest.join("\n\n---\n").replace(/\*/g, "").replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)").trim();
+  // Only the last divider belongs to format(). Earlier ones are ordinary
+  // Markdown in the entry and must count toward the excerpt's limit.
+  const divider = "\n\n---\n", end = body.lastIndexOf(divider);
+  const main = end < 0 ? body : body.slice(0, end);
+  const credit = (end < 0 ? "" : body.slice(end + divider.length)).replace(/\*/g, "").replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)").trim();
   const room = NEBILS_MAX - credit.length - 8;
   let text = main.trim();
   if (text.length > room) {

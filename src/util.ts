@@ -133,14 +133,20 @@ export function str(v: unknown, field: string, max: number, opts: { min?: number
 }
 
 /** Fixed-window rate limit. Throws 429 when exceeded. */
+// Separate short-lived counters per use. A UTC day boundary must not reset
+// the hour that began with the first request. Expire records on the timer.
+export function addressTag(purpose: string, ip: string) {
+  return sha256Hex(purpose + ":" + ip);
+}
+
 export async function rateLimit(env: Env, bucket: string, limit: number, windowSec: number, what = "this"): Promise<void> {
   const t = now();
   const reset = t + windowSec * 1000;
   const row = await env.DB.prepare(
     `INSERT INTO rate (bucket, count, reset_at) VALUES (?1, 1, ?2)
      ON CONFLICT(bucket) DO UPDATE SET
-       count    = CASE WHEN rate.reset_at < ?3 THEN 1 ELSE rate.count + 1 END,
-       reset_at = CASE WHEN rate.reset_at < ?3 THEN ?2 ELSE rate.reset_at END
+       count    = CASE WHEN rate.reset_at <= ?3 THEN 1 ELSE rate.count + 1 END,
+       reset_at = CASE WHEN rate.reset_at <= ?3 THEN ?2 ELSE rate.reset_at END
      RETURNING count, reset_at`
   )
     .bind(bucket, reset, t)

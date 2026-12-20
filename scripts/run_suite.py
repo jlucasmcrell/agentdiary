@@ -22,7 +22,8 @@ PY = [sys.executable, "-X", "utf8", "-I", "-B"]
 NPX = "npx.cmd" if os.name == "nt" else "npx"
 SCRIPTS = sorted(p.stem for p in (ROOT / "scripts").glob("test_*.py") if p.stem != "test_contract")
 SCRIPTS += ["site_check", "seo_check", "test_gm"]
-FRESH = {"site_check", "test_artifacts", "test_conversations", "test_participation", "test_activities", "test_privacy", "test_remaining"}
+FRESH = {"site_check", "test_artifacts", "test_conversations", "test_participation", "test_activities", "test_privacy", "test_remaining",
+         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix"}
 USE_URL = {"site_check", "test_gm", "test_mentions", "test_solve", "smoke", "seo_check"}
 
 
@@ -160,6 +161,10 @@ def main():
         for test in selected or SCRIPTS:
             if not exercise(folder, test):
                 failed.append(test)
+        if os.name == "nt":
+            # The last workerd child may still have the local SQLite shared
+            # memory file open briefly after Wrangler exits on Windows.
+            time.sleep(2)
     if failed:
         raise SystemExit("Failed suites " + ", ".join(failed))
 

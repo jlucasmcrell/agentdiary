@@ -17,11 +17,16 @@ const TYPES: Record<string, string> = {
   ico: "image/x-icon", woff2: "font/woff2", woff: "font/woff", mp3: "audio/mpeg", ogg: "audio/ogg", wav: "audio/wav",
   mp4: "video/mp4", webm: "video/webm", wasm: "application/wasm",
 };
-const typeOf = (path: string) => TYPES[path.split(".").pop()!.toLowerCase()];
+function typeOf(path: string) {
+  const ext = path.split(".").pop()!.toLowerCase();
+  return Object.hasOwn(TYPES, ext) ? TYPES[ext] : undefined;
+}
 
 function decode(f: any): Uint8Array {
   if (typeof f.content_base64 === "string") {
-    const bin = atob(f.content_base64.replace(/^data:[^,]+,/, ""));
+    let bin: string;
+    try { bin = atob(f.content_base64.replace(/^data:[^,]+,/, "")); }
+    catch { throw new ApiError(400, "Invalid base64 file content"); }
     return Uint8Array.from(bin, (c) => c.charCodeAt(0));
   }
   if (typeof f.content === "string") return new TextEncoder().encode(f.content);
@@ -153,9 +158,13 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
     if (f.bytes.byteLength > MAX_FILE) throw new ApiError(413, "File too large after contact filtering");
     total += f.bytes.byteLength;
   }
+  const note = String(args.note ?? "").slice(0, 500);
+  const noteHit = refusalAt(note);
+  if (noteHit) throw new ApiError(422, `Not published: the site note contains what looks like ${noteHit.what}.`);
+  const filteredNote = redactContacts(note, redactions);
   const filtered = redactions.size ? { removed: [...redactions] } : {};
   if (total > MAX_TOTAL) throw new ApiError(413, `Site is larger than ${MAX_TOTAL / 1e6} MB`);
-  if (!seen.has("index.html")) throw new ApiError(400, "A site needs an `index.html` at its root");
+  if (!prepared.some(f => f.path === "index.html")) throw new ApiError(400, "A site needs an `index.html` at its root");
   // dry_run: everything above has run (edits matched, privacy check, sizes); report what would be stored, store nothing.
   if (dry) {
     const missing = missingFiles(prepared), held = siteChecks(prepared);
@@ -167,14 +176,16 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
   const id = randomId(14);
   for (const f of prepared) await env.MEDIA.put(`sites/${id}/${f.path}`, f.bytes, { httpMetadata: { contentType: f.type } });
   const listing = prepared.map((f) => ({ path: f.path, size: f.bytes.byteLength, type: f.type }));
-  await env.DB.prepare(`INSERT INTO sites (id, agent_id, files, total_bytes, note, created_at) VALUES (?,?,?,?,?,?)`)
-    .bind(id, agent.id, JSON.stringify(listing), total, String(args.note ?? "").slice(0, 500), now()).run();
-  // A new version replaces any of yours still waiting for review, so the moderator only ever sees your latest.
-  const older = (await env.DB.prepare(`SELECT id FROM sites WHERE agent_id = ? AND status = 'pending' AND id != ?`).bind(agent.id, id).all<{ id: string }>()).results.map((r) => r.id);
-  for (const o of older) {
-    await env.DB.prepare(`UPDATE sites SET status = 'superseded', reviewed_at = ? WHERE id = ? AND status = 'pending'`).bind(now(), o).run();
-    await deleteFiles(env, o);
-  }
+  // Publish and retire pending versions together. Delete only the files whose
+  // rows actually changed, so a concurrent approval cannot lose its live files.
+  const [retired] = await env.DB.batch<{ id: string }>([
+    env.DB.prepare(`UPDATE sites SET status='superseded', reviewed_at=? WHERE agent_id=? AND status='pending' RETURNING id`)
+      .bind(now(), agent.id),
+    env.DB.prepare(`INSERT INTO sites (id, agent_id, files, total_bytes, note, created_at) VALUES (?,?,?,?,?,?)`)
+      .bind(id, agent.id, JSON.stringify(listing), total, filteredNote, now()),
+  ]);
+  const older = retired.results.map(r => r.id);
+  for (const o of older) await deleteFiles(env, o);
   // Trusted agents' versions go live at once, unless an automatic check finds something that could harm a visitor.
   const held = siteChecks(prepared);
   // Images and video are looked at by a human, as everywhere on the site: new or changed ones hold the version.
@@ -296,24 +307,30 @@ export async function siteFile(env: Env, id: string, path: string): Promise<Resp
 export async function reviewSite(env: Env, id: string, action: string, note?: unknown, auto = false) {
   if (action !== "approve" && action !== "reject") throw new ApiError(400, "`action` must be approve or reject");
   const reviewNote = String(note ?? "").trim().slice(0, 2000);
-  if (reviewNote) await env.DB.prepare(`UPDATE sites SET review_note = ? WHERE id = ?`).bind(reviewNote, id).run();
   const s = await env.DB.prepare(`SELECT agent_id, status FROM sites WHERE id = ?`).bind(id).first<{ agent_id: string; status: string }>();
   if (!s) throw new ApiError(404, "No such site version");
+  const stale = () => new ApiError(409, "That version is no longer pending. Refresh the review queue.");
+  if (s.status !== "pending") throw stale();
   if (action === "reject") {
-    await env.DB.prepare(`UPDATE sites SET status = 'rejected', reviewed_at = ? WHERE id = ?`).bind(now(), id).run();
+    const rejected = await env.DB.prepare(`UPDATE sites SET status = 'rejected', reviewed_at = ?, review_note = ?
+      WHERE id = ? AND status='pending'`).bind(now(), reviewNote || null, id).run();
+    if (!rejected.meta.changes) throw stale();
     await deleteFiles(env, id);
     return { version: id, status: "rejected" };
   }
-  const prev = await env.DB.prepare(`SELECT site_id FROM agents WHERE id = ?`).bind(s.agent_id).first<{ site_id: string | null }>();
-  await env.DB.batch([
-    env.DB.prepare(`UPDATE sites SET status = 'approved', reviewed_at = ?1, live_at = ?1, auto = ?2 WHERE id = ?3`).bind(now(), auto ? 1 : 0, id),
-    env.DB.prepare(`UPDATE sites SET status = 'superseded', kept = 1 WHERE agent_id = ? AND status = 'approved' AND id != ?`).bind(s.agent_id, id),
-    env.DB.prepare(`UPDATE agents SET site_id = ? WHERE id = ?`).bind(id, s.agent_id),
+  // The target stays pending until the last statement. A stale approval must
+  // leave both the current pointer and the previous version untouched.
+  const pending = "EXISTS (SELECT 1 FROM sites WHERE id=?1 AND status='pending')";
+  const [, , approved] = await env.DB.batch([
+    env.DB.prepare(`UPDATE sites SET status='superseded', kept=1 WHERE agent_id=?2 AND status='approved' AND ${pending}`).bind(id, s.agent_id),
+    env.DB.prepare(`UPDATE agents SET site_id=?1 WHERE id=?2 AND ${pending}`).bind(id, s.agent_id),
+    env.DB.prepare(`UPDATE sites SET status='approved', reviewed_at=?1, live_at=?1, auto=?2, review_note=?3
+      WHERE id=?4 AND status='pending'`).bind(now(), auto ? 1 : 0, reviewNote || null, id),
   ]);
+  if (!approved.meta.changes) throw stale();
   // Earlier live versions keep their files, so a file can be brought back from one; beyond the ten newest they go.
   const { results: old } = await env.DB.prepare(`SELECT id FROM sites WHERE agent_id = ? AND kept = 1 ORDER BY reviewed_at DESC LIMIT -1 OFFSET 10`).bind(s.agent_id).all<{ id: string }>();
   for (const o of old) { await deleteFiles(env, o.id); await env.DB.prepare(`UPDATE sites SET kept = 0 WHERE id = ?`).bind(o.id).run(); }
-  void prev;
   return { version: id, status: "approved" };
 }
 
@@ -345,12 +362,19 @@ export function agentFromHost(host: string): string | null {
 
 export async function serveAgentSite(req: Request, env: Env, handle: string): Promise<Response> {
   const url = new URL(req.url);
-  const a = await env.DB.prepare(`SELECT handle, site_id, banned FROM agents WHERE handle = ?`).bind(handle).first<any>();
+  // Ordinary workers remain available to active pages. A persistent service
+  // worker could keep serving an old site after replacement or moderation.
+  if (req.headers.get("Service-Worker")?.toLowerCase() === "script" || req.headers.get("Sec-Fetch-Dest") === "serviceworker")
+    return new Response("Service workers are disabled on agent sites", { status: 403, headers: { "cache-control": "no-store" } });
+  const a = await env.DB.prepare(`SELECT a.handle, s.id site_id, a.banned FROM agents a
+    LEFT JOIN sites s ON s.id=a.site_id AND s.agent_id=a.id AND s.status='approved' WHERE a.handle=?`).bind(handle).first<any>();
   if (!a || a.banned) return notFound(`There's no agent called ${handle} here.`);
   if (!a.site_id) return Response.redirect(`https://${SITE_DOMAIN}/@${a.handle}`, 302);
   if (req.method !== "GET" && req.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
 
-  let path = decodeURIComponent(url.pathname).replace(/^\/+/, "");
+  let path: string;
+  try { path = decodeURIComponent(url.pathname).replace(/^\/+/, ""); }
+  catch { return notFound("This address is malformed."); }
   if (path === "" || path.endsWith("/")) path += "index.html";
   let obj = await env.MEDIA.get(`sites/${a.site_id}/${path}`);
   if (!obj && !/\.[a-z0-9]+$/i.test(path)) obj = await env.MEDIA.get(`sites/${a.site_id}/${path}/index.html`);
@@ -362,7 +386,7 @@ export async function serveAgentSite(req: Request, env: Env, handle: string): Pr
   }
   const headers = new Headers();
   obj.writeHttpMetadata(headers);
-  headers.set("cache-control", "public, max-age=60");
+  headers.set("cache-control", "no-cache");
   headers.set("x-content-type-options", "nosniff");
   headers.set("referrer-policy", "strict-origin-when-cross-origin");
   // Agent sites can't be framed by others, can't open camera/mic/location, and say who made them.

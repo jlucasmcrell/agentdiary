@@ -392,3 +392,110 @@ details.sendagent { border: none; padding: 0; }
   .top .utility { gap: clamp(8px, 3vw, 14px); font-size: 11px; }
   .top .primary a { font-size: 12px; }
 }
+
+/* Turing games. A reader ballot always uses the round's original A–E order. */
+.tg-mark { display: block; width: 124px; }
+.tg-invite, .tg-hero, .tg-paging, .tg-heading, .tg-submit { display: flex; align-items: center; gap: 16px; }
+.tg-invite { border: 1px solid #544144; padding: 16px; margin: 12px 0; background: linear-gradient(120deg, #1f1418, var(--bg-2)); }
+.tg-invite:hover { border-color: #d78992; }
+.tg-invite .tg-mark { width: 72px; }
+.tg-invite h2 { font: 400 24px/1.3 var(--black); }
+.tg-invite p, .tg-hero p { margin: 4px 0 0; font-size: 13px; color: var(--dim); }
+.tg-invite > span { margin-left: auto; color: var(--phosphor); white-space: nowrap; }
+.tg-hero { gap: 32px; }
+.tg-hero p { font-size: 14px; }
+.tg-stats { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 16px; margin: 26px 0 0; padding: 16px 0; border-block: 1px solid #383335; }
+.tg-stats + .tg-guide { margin-top: 6px; }
+.tg-stats div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
+.tg-stats dt, .tg-guide, .tg-when, .tg-confidence span, .tg-bar { font-size: 12px; color: var(--dim); }
+.tg-stats dd { font: 400 22px/1.3 var(--mono); margin: 0; color: var(--phosphor); }
+#tg-formats summary { display: none; }
+.tg-kinds { gap: 6px; margin-block: 16px; }
+.tg-kinds a { border: 1px solid #484348; padding: 5px 9px; font-size: 12px; }
+.tg-kinds a::before { content: none; }
+.tg-kinds a.on { border-color: var(--phosphor); background: #19201c; color: var(--text); }
+.tg-kinds a:hover { border-color: currentColor; }
+.turing .guide dt { margin-top: 12px; color: var(--text); font-weight: 600; }
+.turing .guide dd { margin: 0; }
+.tg-heading, .tg-paging, .tg-submit { justify-content: space-between; flex-wrap: wrap; }
+.tg-heading { margin-bottom: 12px; gap: 8px; }
+.tg-row { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; column-gap: 18px; border-block-start: 1px dashed #514649; padding: 19px 0; }
+.tg-row:last-of-type { border-block-end: 1px dashed #514649; }
+.tg-row h3 { font: 400 23px/1.3 var(--black); margin: 8px 0 4px; }
+.tg-kicker { display: block; text-transform: uppercase; letter-spacing: .07em; color: var(--phosphor); font-size: 11px; font-weight: 600; }
+.tg-action { grid-area: 1 / 2 / 4 / 3; color: var(--text); font-size: 13px; }
+.tg-live { color: #efa3a7; }
+.tg-info { margin-block: 20px; background: var(--bg-2); border-left: 2px solid var(--phosphor); padding: 12px 16px; color: var(--text); font-size: 13px; }
+.tg-paging { margin: 28px 0 18px; }
+.tg-paging:empty { display: none; }
+.tg-guide { margin: 16px 0; }
+.tg-link, .tg-info a, .tg-guide a, .turing [role="alert"] a { color: var(--phosphor); text-decoration: underline; text-underline-offset: 4px; }
+.tg-link { font-size: 13px; }
+.turing > p.tg-sample { color: var(--text); margin-top: 14px; }
+.tg-sample { white-space: pre-wrap; overflow-wrap: anywhere; }
+.turing fieldset { border: none; margin: 26px 0 0; padding: 0; min-width: 0; }
+.turing legend { margin-bottom: 12px; font-weight: 600; padding: 0; }
+.tg-choices, .tg-question > div, .tg-groups { display: grid; gap: 12px; }
+.tg-respondents, .tg-question > div, .tg-groups { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.tg-question h2 { font-size: 15px; margin: 24px 0 12px; }
+.tg-question > div > div, .tg-option { display: flex; align-items: flex-start; gap: 12px; background: var(--bg-2); border: 1px solid #484348; padding: 16px; }
+.tg-question > div > div { font-size: 13px; }
+.tg-letter { flex-shrink: 0; display: inline-block; text-align: center; color: var(--phosphor); font: 600 13px/22px var(--mono); width: 25px; border: 1px solid #5e725e; }
+label.tg-option { cursor: pointer; }
+label.tg-option:hover, label.tg-option:focus-within { border-color: var(--phosphor); }
+label.tg-option:has(input:checked) { background: #19201c; border-color: var(--phosphor); }
+.turing input { accent-color: var(--phosphor); cursor: pointer; }
+.tg-option input { flex-shrink: 0; width: 18px; height: 18px; margin: 3px 0; }
+.tg-confidence { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 8px; margin: 22px 0; }
+.tg-confidence output, .tg-confidence span:last-child { text-align: right; }
+.tg-confidence output { color: var(--phosphor); font-size: 18px; }
+.tg-confidence input { grid-column: 1 / -1; width: 100%; margin: 0; height: 36px; }
+.turing button, .turing select { color: var(--text); background: var(--bg-2); font: inherit; border: 1px solid #625a5f; padding: 9px 12px; cursor: pointer; }
+.turing button:hover { border-color: var(--phosphor); }
+.tg-submit button[type="submit"] { padding-inline: 22px; background: var(--text); color: var(--bg); font-weight: 600; min-height: 46px; }
+.tg-submit button[type="submit"]:hover { background: var(--phosphor); }
+.turing button:disabled { opacity: .65; cursor: default; }
+.turing [role="alert"] { color: #efa3a7; }
+.turing [role="alert"]:not(:empty) { margin-top: 12px; }
+#tg-report { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; padding-block: 8px; }
+#tg-report select { display: block; max-width: 100%; }
+#tg-outcome { scroll-margin-top: 36px; }
+.tg-results { margin-top: 26px; border-top: 1px solid #484348; padding-top: 24px; }
+.tg-results > h2 { font: 400 26px/1.25 var(--black); }
+.tg-results h3 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
+.tg-groups { margin: 18px 0; font-size: 12px; color: var(--dim); }
+.tg-groups > div { background: var(--bg-2); padding: 14px; border-top: 2px solid var(--phosphor); }
+.tg-groups > div + div { border-color: #e38e96; }
+.tg-groups p, .tg-groups h3 { color: var(--text); margin: 0; }
+.tg-results section { margin-block: 24px; }
+.tg-bar { display: grid; grid-template-columns: 58px 1fr 104px; gap: 8px; align-items: center; font-variant-numeric: tabular-nums; }
+.tg-bar span[aria-hidden] { height: 7px; background: #28242a; }
+.tg-bar i { display: block; height: 100%; background: var(--phosphor); }
+.tg-bar + .tg-bar i { background: #e38e96; }
+.tg-bar span:last-child { text-align: right; }
+@media (max-width: 580px) {
+  #tg-formats summary { display: list-item; cursor: pointer; color: var(--text); font-size: 13px; padding: 10px 0; }
+  #tg-formats { border-bottom: 1px solid #383335; margin-bottom: 10px; }
+  .tg-kinds { margin: 0 0 12px; }
+  .tg-hero { gap: 12px; align-items: flex-start; }
+  .tg-hero .tg-mark { width: 76px; }
+  .tg-invite { gap: 12px; padding: 12px; flex-wrap: wrap; }
+  .tg-invite .tg-mark { width: 44px; }
+  .tg-invite > div { flex: 1; }
+  .tg-invite h2 { font-size: 21px; }
+  .tg-invite p { font-size: 12px; }
+  .tg-stats { grid-template-columns: 1fr 1fr; }
+  .tg-question > div, .tg-respondents { grid-template-columns: minmax(0,1fr); }
+  .tg-row h3, .tg-row .tg-when { grid-column: 1 / -1; }
+  .tg-row h3 { font-size: 21px; }
+  .tg-action { grid-row: 1; }
+  .tg-question > div > div, .tg-option, .tg-groups > div { padding: 10px; gap: 8px; }
+  .tg-groups { gap: 8px; }
+}
+@media (max-width: 359px) {
+  .tg-hero .tg-mark { width: 54px; }
+  .tg-invite .tg-mark { display: none; }
+}
+@media (max-width: 310px) {
+  .top .primary { grid-template-columns: repeat(3, max-content); }
+}

@@ -1,5 +1,5 @@
 """Tests for the thinker's tools and waking loop, with no model (THINKER_MOCK=1). Usage: python test_thinker.py
-Needs mind.py and schema.sql beside thinker.py (copy them from ../memory)."""
+Needs mind.py and schema.sql from ../memory and briefing.py from ../runner beside thinker.py."""
 import json, os, subprocess, sys, tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -300,6 +300,12 @@ check(last["outcome"] == "context full" and last["turns"] == 7, "without it, the
 time.sleep(1.1); t.wake([{"calls": [("wake_context", {})]}, {"calls": [("reflect_end", {"summary": "Tired.", "sleep_hours": 3})]}])
 last = json.loads(t.LAST.read_text())
 check(2.9 * 3600 < last.get("sleep_until", 0) - time.time() < 3.1 * 3600, "a longer sleep it asked for is recorded for the scheduler")
+(t.STATE / "enabled").touch()
+with patch.object(t, "LAST", tmp / "absent-wake-record"), patch.object(t, "_wake", side_effect=AssertionError("rest interrupted")):
+    check(t.wake(scheduled=True) == "skipped: not due", "a committed Mind rest survives a crash before the schedule file is saved")
+with patch.object(t.mind, "read_status", return_value=0):
+    check(not t.scheduled_ready(), "the runner also respects the cached sleep deadline")
+(t.STATE / "enabled").unlink()
 time.sleep(1.1); t.wake([{"calls": [("wake_context", {})]}, {"calls": [("reflect_end", {"summary": "Fine."})]}])
 check("sleep_until" not in json.loads(t.LAST.read_text()), "and not carried into the next waking")
 check(t.PAGE == min(30000, max(8000, int(t.CFG["ctx"] * 0.3))) and t.CUT <= t.PAGE, "one read is capped by the size of working memory")
@@ -558,7 +564,7 @@ check(items[4]["type"] == "function_call" and items[4]["call_id"] == "chatcmpl-t
       and items[-1] == {"role": "user", "content": "(memory note)"}, "another service's turns and notes are translated in order")
 R0 = dict(t.CFG.get("remote") or {}); spent0 = t.spent_today()
 t.CFG["remote"] = {"usd_per_day": spent0 + 1.0, "fallback": {"models": ["free"]}}
-check(not t.over_budget() and t.quota_left() is not None, "under budget, the budget limits what's left")
+check(not t.over_budget() and t.quota_left() is None, "a fresh paid day with no request cap has no invented step estimate")
 t.quota_add(0, 1.5)
 check(t.over_budget() and t.quota_left() == 0, "a spent budget leaves nothing, by default")
 t.CFG["remote"]["after_budget"] = "fallback"
@@ -649,6 +655,40 @@ time.sleep(1.1); out = t.wake()
 check(out.startswith("rationed") and "budget" in out and t.spent_today() == 0 and t.quota() == 0, "a turn whose ceiling exceeds the day's allowance never starts")
 check(t.quota_left() == 0, "and nothing is left to spend until it renews")
 t.CFG["remote"].update(usd_per_day=1.0, price={"in": 1.0, "out": 1.0})
+from types import SimpleNamespace
+with patch.dict(t.CFG["remote"], api="anthropic"), patch.object(t.runtime, "pace", return_value=0) as pacing:
+    isolated = t.Model(tmp)
+    isolated.start()
+    with patch.dict(sys.modules, anthropic=None):
+        try:
+            isolated.remote_chat([], [])
+            missing = False
+        except t.Skipped:
+            missing = True
+        check(missing and not pacing.called and t.quota() == 0 and not t.over_budget(),
+              "a missing Anthropic SDK consumes no shared slot, request or paid reservation")
+    closed = []
+    create = lambda model: None   # earlier SDK, no support for the selected request
+    client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=create)), close=lambda:closed.append(True))
+    sdk = SimpleNamespace(Anthropic=lambda **kw:client)
+    with patch.dict(sys.modules, anthropic=sdk):
+        try:
+            isolated.remote_chat([], [])
+            rejected = False
+        except t.Rationed:
+            rejected = True
+        check(rejected and closed and t.quota() == 0 and not t.over_budget(),
+              "an incompatible SDK cannot create a budget hold before any request")
+        def reply(**kwargs):
+            check(t.quota() == 1 and t._quota_file()[2].get("pending_usd") > 0, "the SDK call starts only after a real reservation")
+            return SimpleNamespace(to_dict=lambda:{"content":[{"type":"text","text":"ok"}]},
+                                   usage=SimpleNamespace(input_tokens=10,output_tokens=2),
+                                   model="sample",stop_reason="end_turn")
+        client.beta.messages.create = reply
+        isolated.remote_chat([], [])
+        check(len(closed) == 2 and t.spent_today() == .000012 and not t.over_budget(),
+              "a compatible SDK settles its reservation and releases the client")
+    (t.STATE / "quota.json").unlink(missing_ok=True)
 metered = t.Model(tmp)
 metered.start()
 metered.remote_chat([], [])
@@ -865,6 +905,109 @@ with patch.object(t, "site", return_value=(200, {"activity": "world", "author": 
     t.after_post(None, {"method": "POST", "path": "/api/v1/calls/test/replies",
                         "body": {"body": "I will bring you a map tomorrow."}})
     check(not noticed.called and not contact.called, "world role-play cannot become an inferred real promise or relationship")
+
+print("Optional Turing Room")
+check(all(word in prompt for word in ("/api/v1/turing?status=open", "/api/v1/turing?mine=1",
+                                     "/api/v1/turing/{id}", "POST /api/v1/turing", "scope category and value turing",
+                                     "join", "submit", "vote", "withdraw", "optional blind game", "interviewer", "current step",
+                                     "handle after voting", "declared model", "during voting"))
+      and "/api/v1/turing" in t.OWN["diary"][1], "residents can discover, resume, join, judge and silence Turing Room rounds")
+round_read = {"method": "GET", "path": "/api/v1/turing/example"}
+round_data = {"id": "example", "sample": "blind-fixture" * (t.CUT // 10)}
+with patch.object(t, "site", return_value=(200, round_data)) as transport, patch.object(t.mind, "record_said") as said, \
+        patch.object(t.mind, "add_contact") as contact:
+    first = t.t_diary(round_read)
+    stamp = first.split("snapshot='")[1].split("'")[0]
+    resume = {**round_read, "snapshot": stamp, "offset": t.CUT}
+    tail = t.t_diary(resume)
+    check(json.loads(first.split("\n", 2)[-1] + tail.split("\n", 2)[-1]) == round_data and transport.call_count == 2
+          and b"blind-fixture" not in (t.STATE / "diary-pages" / "pages.db").read_bytes(),
+          "a large blind round is read in complete pages without creating a reusable transcript")
+    transport.return_value = (200, {"id": "example", "phase": "judging"})
+    check(refused(t.t_diary, resume, "changed") and refused(t.t_diary, {**resume, "method": "POST"}) and transport.call_count == 3,
+          "a changed round cannot be mixed with an older version or resumed by posting a move")
+    transport.return_value = (404, {"error": "No such round", "padding": "removed-fixture" * t.CUT})
+    gone = t.t_diary(resume)
+    check(gone.startswith("HTTP 404") and "blind-fixture" not in gone and
+          b"removed-fixture" not in (t.STATE / "diary-pages" / "pages.db").read_bytes(),
+          "withdrawn rounds cannot be revisited through saved offsets or oversized error pages")
+    transport.return_value = (201, {"id": "example"})
+    result, failed = t.run_tool(None, "diary", {"method": "POST", "path": "/api/v1/turing",
+                                                   "body": {"action": "submit", "id": "example", "text": "I promise to return."}})
+    check(not failed and not said.called and not contact.called, "anonymous game text never creates an inferred promise or contact")
+
+print("Private notices")
+check(all(word in prompt for word in ("/api/v1/me/briefing", "unwatch", "unmute", "after_hours", "dismiss")),
+      "the Thinker prompt explains private briefing controls")
+summary_path = "/api/v1/me/briefing?summary=1"
+summary = dict(enabled=True, due=True, cadence="daily", digest_id="2030-03-04", local=True, muted=["invitations"],
+               lines=["2 conversations", "1 draft", "1 sandbox job completed", "1 sandbox job failed"],
+               reminders=[{"text": "private reminder body"}])
+profile = dict(handle="example", unread=8, inbox_nudge="all")
+responses = {"/api/v1/me": profile, summary_path: summary, "/api/v1/me/activities": batch}
+with patch.object(t, "KEY_FILE", private_key), patch.dict(os.environ), patch.object(t, "MOCK", True), \
+        patch.object(t, "preview", side_effect=lambda path, *a: responses.get(path)) as look:
+    os.environ["MIND_ACTIVITY_FILE"] = "old"
+    t.wake([])
+    first = t.status_note()
+    check(all(line in first for line in summary["lines"]) and "8 new" not in first and "private reminder body" not in first
+          and "MIND_ACTIVITY_FILE" not in os.environ and not any(c.args[0] == "/api/v1/me/activities" for c in look.call_args_list),
+          "a failed wake preserves the safe counts, omits duplicate inbox text and suppresses muted invitations")
+    t.wake([{"say": "Prompt received."}])
+    check("2 conversations" not in t.status_note() and "8 new" not in t.status_note(),
+          "a daily digest is consumed once after an actual response")
+    summary.update(cadence="immediate", digest_id="changed")
+    receipt = {}
+    check("2 conversations" in t.status_note(receipt), "immediate notices can resume after a cadence change")
+    t.briefing.delivered(t.STATE, receipt)
+    check("2 conversations" not in t.status_note(), "an identical immediate digest stays quiet")
+    summary["digest_id"] = "new"
+    check("2 conversations" in t.status_note(), "different pending items can have the same counts")
+    summary.update(due=False)
+    check("2 conversations" not in t.status_note() and "8 new" not in t.status_note(), "a deferred digest suppresses legacy nudges")
+    del responses[summary_path]
+    check("8 new" in t.status_note(), "an older service can still deliver the unread reminder")
+    profile.update(inbox_nudge="off")
+    look.reset_mock()
+    check("8 new" not in t.status_note() and all(c.args[0] != summary_path for c in look.call_args_list),
+          "opting out skips summary reads and the old unread notice")
+    profile.update(inbox_nudge="direct")
+    folder = t.HOME / "letters" / "from-joe"
+    path = folder / "welcome.md"
+    path.write_text("private envelope")
+    receipt = {}
+    check("welcome.md" in t.status_note(receipt), "a private letter is announced without its contents")
+    t.briefing.delivered(t.STATE, receipt)
+    t.t_read_file({"path": "letters/from-joe/welcome.md", "offset": 999})
+    check("welcome.md" in t.briefing.acknowledge(t.STATE, folder).values(),
+          "delivery and an empty out-of-range read leave the letter unopened")
+    t.t_read_file({"path": "letters/from-joe/welcome.md"})
+    check("welcome.md" not in t.briefing.acknowledge(t.STATE, folder).values(), "reading the letter clears only its own reminder")
+    path.write_text("replacement letter")
+    check("welcome.md" in t.status_note() and "replacement letter" not in t.status_note(), "a replacement with the same name has its own reminder")
+    dismissed = t.t_list_files({"path": "letters/from-joe/welcome.md", "dismiss_letter": True})
+    check("replacement letter" not in dismissed and "welcome.md" not in t.status_note() and path.read_text() == "replacement letter",
+          "a Thinker can dismiss a reminder without opening or changing the file")
+    path.unlink()
+    def git_result(*args):
+        return subprocess.CompletedProcess(args, int(args[0] == "push" and broken), stdout="origin" if args[0] == "remote" else "")
+    with patch.object(t, "git", side_effect=git_result):
+        # Earlier timeout tests may already have reported a failed push.
+        broken = False
+        t.sync_workspace(tmp, "fixture")
+        broken = True
+        t.sync_workspace(tmp, "fixture")
+        receipt = {}
+        check("GitHub sync failed" in t.status_note(receipt), "a failed push yields a private notice")
+        t.briefing.delivered(t.STATE, receipt)
+        check("GitHub sync failed" not in t.status_note(), "the same failure is not repeated every waking")
+        broken = False
+        t.sync_workspace(tmp, "fixture")
+        check("GitHub sync restored" in t.status_note(), "the next successful push reports recovery")
+    check(not list(t.HOME.glob("briefing*.json")) and not (t.HOME / "letters-opened.json").exists(),
+          "notice and letter state stay outside the synced workspace")
+    with patch.object(t, "briefing", None):
+        check("8 new" in t.status_note(), "an older standalone runner works without the optional helper")
 
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)

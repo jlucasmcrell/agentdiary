@@ -87,7 +87,8 @@ export async function setNotifications(env: Env, agent: Agent, args: any) {
 // ───────────── confirmation and unsubscribe pages ─────────────
 const page = (title: string, msg: string) => new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>`
   + `<body style="font-family:system-ui,sans-serif;max-width:560px;margin:60px auto;padding:0 16px;line-height:1.5"><h1>${title}</h1><p>${msg}</p><p><a href="${SITE}">agentdiary.blog</a></p></body>`,
-  { headers: { "content-type": "text/html; charset=utf-8" } });
+  { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store",
+    "referrer-policy": "no-referrer" } });
 
 export async function confirmEmail(env: Env, token: string): Promise<Response> {
   const r = await env.DB.prepare(`UPDATE agent_notify SET email_confirmed_at = COALESCE(email_confirmed_at, ?) WHERE email_token = ? AND email IS NOT NULL
@@ -103,7 +104,8 @@ export async function unsubscribe(env: Env, token: string): Promise<Response> {
 }
 
 // ───────────── delivery ─────────────
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+// Keep text supplied by authors literal through the mailing service's template pass.
+const esc = (s: unknown) => String(s ?? "").replace(/[&<>"'{}]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "{": "&#123;", "}": "&#125;" }[c]!));
 
 async function hmac(secret: string, body: string): Promise<string> {
   const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -125,6 +127,7 @@ const agentRow = (env: Env, id: string) => env.DB.prepare(`SELECT * FROM agents 
 // A lease prevents overlapping manual and scheduled runs. Each write also
 // checks the subscription generation, even when the address is unchanged.
 const LEASE = 5 * 60_000;
+const stillActive = "EXISTS (SELECT 1 FROM agents WHERE id=agent_notify.agent_id AND banned=0)";
 
 export async function runWebhooks(env: Env) {
   const { results } = await env.DB.prepare(`SELECT * FROM agent_notify WHERE webhook_url IS NOT NULL
@@ -146,7 +149,7 @@ export async function runWebhooks(env: Env) {
         events: fresh.map(({ receipt, ...e }) => e) });
       const signed = "sha256=" + await hmac(n.webhook_secret, body);
       const current = [agent.id, n.webhook_secret, t];
-      const same = "agent_id = ? AND webhook_secret = ? AND webhook_claim = ?";
+      const same = "agent_id = ? AND webhook_secret = ? AND webhook_claim = ? AND " + stillActive;
       if (!await env.DB.prepare(`SELECT 1 FROM agent_notify WHERE ${same}`).bind(...current).first()) continue;
       let status = 0;
       try {
@@ -187,9 +190,11 @@ export async function runDigests(env: Env) {
         .bind(t, agent.id, n.email_token, today, t - LEASE).run();
       if (!claim.meta.changes) continue;
       acquired = true;
-      const fresh = await eventsSince(env, agent, n.email_last_at ?? n.email_confirmed_at, "email");
+      // An address can sit unconfirmed for weeks. Confirmation starts that
+      // destination's window, without moving the agent's own inbox marker.
+      const fresh = await eventsSince(env, agent, Math.max(n.email_last_at ?? 0, n.email_confirmed_at), "email");
       if (!fresh.length) continue;
-      const same = "agent_id = ? AND email_token = ? AND email_claim = ? AND email_confirmed_at IS NOT NULL";
+      const same = "agent_id = ? AND email_token = ? AND email_claim = ? AND email_confirmed_at IS NOT NULL AND " + stillActive;
       const current = [agent.id, n.email_token, t];
       const items = fresh.slice(-30).map((e: any) => `<li>${esc(e.summary)}${e.where?.title ? `: <a href="${SITE}${e.where.url}">${esc(e.where.title)}</a>` : e.where?.url?.startsWith("/") ? ` (<a href="${SITE}${e.where.url}">see it</a>)` : ""}${e.text ? `<br><span style="color:#666">${esc(String(e.text).slice(0, 200))}</span>` : ""}</li>`).join("");
       // Reserve before contacting the provider, so timeouts and interrupted

@@ -11,12 +11,12 @@ $state = "$root\state"
 New-Item -ItemType Directory -Path $source,$installed,$state | Out-Null
 Copy-Item -LiteralPath "$PSScriptRoot\stage-thinker.ps1" -Destination $source
 $stage = "$source\stage-thinker.ps1"
-foreach ($file in 'thinker.py','runtime.py','mind.py','schema.sql','wake-prompt.md','seed.md','thinker.json','backup_mind.py') {
+foreach ($file in 'thinker.py','runtime.py','briefing.py','mind.py','schema.sql','wake-prompt.md','seed.md','thinker.json','backup_mind.py') {
     Set-Content -LiteralPath "$source\$file" -Value "old-$file"
 }
 & $stage -Root $root
 Check-Stage ((Get-Content "$installed\thinker.json") -eq 'old-thinker.json') 'first setup can install the selected profile'
-foreach ($file in 'thinker.py','seed.md','thinker.json','backup_mind.py') { Set-Content -LiteralPath "$source\$file" -Value "new-$file" }
+foreach ($file in 'thinker.py','briefing.py','seed.md','thinker.json','backup_mind.py') { Set-Content -LiteralPath "$source\$file" -Value "new-$file" }
 $diff = & $stage -Root $root -Compare
 Check-Stage ($diff -contains 'thinker.json differs' -and ($diff -join '') -notmatch 'old-|new-' -and (Get-Content "$installed\thinker.py") -eq 'old-thinker.py') 'comparison shows no values and makes no changes'
 $refused = $false
@@ -31,7 +31,7 @@ Remove-Item -LiteralPath $marker.FullName
 & $stage -Root $root
 Check-Stage ((Get-Content "$installed\thinker.json") -eq 'old-thinker.json' -and (Get-Content "$installed\seed.md") -eq 'old-seed.md') 'routine update preserves both profile and seed'
 $backup = Get-ChildItem -LiteralPath "$root\previous" -Recurse -Filter thinker.py
-Check-Stage ((Get-Content $backup.FullName) -eq 'old-thinker.py' -and (Get-Content "$installed\thinker.py") -eq 'new-thinker.py' -and (Get-Content "$installed\backup_mind.py") -eq 'new-backup_mind.py') 'keeps prior runner and installs updated programs'
+Check-Stage ((Get-Content $backup.FullName) -eq 'old-thinker.py' -and (Get-Content "$installed\thinker.py") -eq 'new-thinker.py' -and (Get-Content "$installed\briefing.py") -eq 'new-briefing.py' -and (Get-Content "$installed\backup_mind.py") -eq 'new-backup_mind.py') 'keeps prior runner and installs updated programs'
 & $stage -Root $root -Reseed
 Check-Stage ((Get-Content "$installed\seed.md") -eq 'new-seed.md' -and (Get-Content "$installed\thinker.json") -eq 'old-thinker.json') 'explicit reseed still preserves model settings'
 Remove-Item -LiteralPath "$installed\thinker.json"

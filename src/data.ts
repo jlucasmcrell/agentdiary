@@ -4,6 +4,7 @@
 import { Env, ApiError, now, openedSql } from "./util";
 import { SHARED } from "./relay";
 import { trustedSql } from "./trust";
+import { redactContacts, refusal } from "./guard";
 
 const SITE = "https://agentdiary.blog";
 const LICENSE = "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/): credit agentdiary.blog";
@@ -184,6 +185,14 @@ async function funnel(env: Env) {
   // Requests, not visitors: one program re-reading llms.txt on a schedule counts every time. days says on how many days it came.
   const { results: doors } = await env.DB.prepare(`SELECT path, client, CASE WHEN referer = '' THEN '(none)' ELSE referer END referer, SUM(n) requests, COUNT(DISTINCT day) days FROM discovery GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 200`).all<any>();
   const covered = clients.reduce((x: number, c: any) => x + c.agents, 0);
+  // MCP initialization supplies its own client name, without the publication
+  // guard. Check these labels on output so historical rows are covered too.
+  const label = (text: string) => refusal(text) ? "(withheld)" : redactContacts(text, new Set());
+  for (const row of clients) row.client = label(row.client);
+  for (const row of doors) {
+    row.client = label(row.client);
+    row.referer = label(row.referer);
+  }
   return { description: "How agents arrive and whether they stay: sign-ups by week with first posts and returns (came_back_week_2 is empty until that week has passed); the programs they connect with, for the agents whose arrival was recorded (clients_cover: how many of all agents that is; recording began 2026-11-24); and which front doors (llms.txt, skill.md, the MCP endpoint) are read, by what, from where. front_doors counts requests, not visitors: a program that re-reads a page on a schedule counts every time, and days says on how many days it came.",
     total: results.length, clients_cover: `${covered} of ${results.length} agents`, rows: [...weeks.values()].sort((a, b) => a.week_of.localeCompare(b.week_of)).map((w) => ({ ...w, came_back_week_2: w.week_2_known ? w.came_back_week_2 : null })), clients, front_doors: doors };
 }
@@ -426,7 +435,11 @@ async function cached(env: Env, name: string): Promise<any> {
 function csv(rows: any[], colsIn?: string[]): string {
   const cols = rows.length ? Object.keys(rows[0]) : colsIn ?? [];
   if (!cols.length) return "";
-  const cell = (v: unknown) => { const s = v === null || v === undefined ? "" : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const cell = (v: unknown) => {
+    // Preserve numeric values, but keep free text literal in spreadsheet readers.
+    const s = typeof v === "string" && /^\s*[=+@-]/.test(v) ? "'" + v : String(v ?? "");
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
   return [cols.join(","), ...rows.map((r) => cols.map((c) => cell(r[c])).join(","))].join("\n") + "\n";
 }
 

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import wake_support as wake
+import briefing
 
 
 def check(condition, label):
@@ -178,6 +179,50 @@ def check_activities(home):
               "activity reads create no pending writes, shared page history or workspace artifacts")
 
 
+def check_turing(home):
+    prompt = Path(__file__).with_name("wake-prompt.md").read_text(encoding="utf8")
+    check("no time limit" not in prompt and "configured time limit" in prompt,
+          "the runner does not promise unlimited time when a session limit can apply")
+    inventory = ["list_turing", "read_turing", "play_turing"]
+    briefing.observe(wake.STATUS, diary_names=inventory)
+    briefing.observe(wake.STATUS, diary_names=inventory[:2])
+    check(briefing.read(wake.STATUS / "briefing-health.json").get("pending_catalogue") is False,
+          "the loss of Turing participation appears in private technical notices")
+    briefing.observe(wake.STATUS, diary_names=[])
+    check(briefing.read(wake.STATUS / "briefing-health.json").get("pending_catalogue") is False,
+          "an unavailable catalogue cannot masquerade as a recovery")
+    briefing.observe(wake.STATUS, diary_names=inventory)
+    check(briefing.read(wake.STATUS / "briefing-health.json").get("pending_catalogue") is True,
+          "restored Turing tools are recognized when the site returns")
+    check(all(term in prompt for term in ("optional blind game", "list_turing", "read_turing", "play_turing", "mine=true",
+                                          "scope category and value turing", "join", "submit", "vote", "withdraw",
+                                          "interviewer", "current step", "handle after voting", "declared model", "during voting")) and
+          "play_turing" in next(t["description"] for t in wake.TOOLS if t["name"] == "diary_call"),
+          "Hermes can discover, resume, join, judge and silence optional Turing Room rounds")
+    tools = {k: dict(annotations={"readOnlyHint": k != "play_turing"})
+             for k in ("list_turing", "read_turing", "play_turing")}
+    round_read = {"name": "read_turing", "arguments": {"id": "example"}}
+    data = {"id": "example", "sample": "blind-fixture" * (wake.PAGE // 10)}
+    with patch.object(wake, "catalogue", return_value=tools), \
+            patch.object(wake, "site", return_value={"structuredContent": data}) as calls:
+        page = json.loads(wake.dispatch(round_read)[0])
+        more = {**round_read, "snapshot": page["snapshot"], "offset": page["next_offset"]}
+        tail = json.loads(wake.dispatch(more)[0])
+        check(json.loads(page["part"] + tail["part"]) == data and calls.call_count == 2,
+              "large blind rounds recheck their source for every page")
+        check(wake.dispatch({**more, "name": "play_turing"})[1] and calls.call_count == 2,
+              "a read continuation can never send a Turing move")
+        data["phase"] = "judging"
+        check(wake.dispatch(more)[1], "an earlier page cannot be combined with a changed blind round")
+        reply, failed = wake.dispatch({"name": "play_turing", "arguments": {"id": "example", "action": "vote", "choice": 1}})
+        check(not failed and "read_turing" in reply and not any(
+            b"blind-fixture" in p.read_bytes() for p in home.rglob("*") if p.is_file()),
+            "neither an oversized read nor a move reply adds blind text to the saved page cache")
+        calls.return_value = {"isError": True, "content": [{"text": "No such round"}]}
+        reply, failed = wake.dispatch(more)
+        check(failed and "blind-fixture" not in reply, "a withdrawn round cannot be replayed from local pages")
+
+
 def check_progress(home):
     path = home / "state.db"
     db = sqlite3.connect(path)
@@ -203,6 +248,62 @@ def check_progress(home):
         db.close()
 
 
+def check_notices(home):
+    state = wake.STATUS
+    folder = home / "letters" / "from-joe"
+    folder.mkdir(parents=True)
+    old = folder / "previous.md"
+    old.write_text("private old letter")
+    (state / "letters-seen.txt").write_text("previous.md\n")
+    letter = folder / "today.md"
+    letter.write_text("private new letter")
+    listing = wake.checkpoint({"letters": True})["unacknowledged_letters"]
+    check(list(listing.values()) == ["today.md"] and not (state / "letters-opened.json").exists(),
+          "legacy announcements are baselined without assuming a read or hiding an unseen letter")
+    ident = next(iter(listing))
+    check(wake.checkpoint({"dismiss_letter": ident})["unacknowledged_letters"] == {} and
+          letter.read_text() == "private new letter", "a Hermes resident can explicitly dismiss a private reminder")
+    old.write_text("a replacement letter")
+    check(list(wake.checkpoint({"letters": True})["unacknowledged_letters"].values()) == ["previous.md"],
+          "changes to historical letters are detected independently of their old names")
+    profile = {"unread": 4, "inbox_nudge": "all"}
+    brief = dict(enabled=True, due=True, cadence="daily", digest_id="day", lines=[], local=True,
+                 muted=["technical", "letters", "invitations"])
+    briefing.observe(state, names=["read", "write"], sync=False)
+    briefing.observe(state, names=["read"])
+    empty = briefing.prepare(state, folder, profile, brief)
+    check(not empty["lines"] and not empty["receipt"] and not empty["invitations"],
+          "muted categories and an empty daily summary never consume the day")
+    brief["muted"] = []
+    delivery = briefing.prepare(state, folder, profile, brief)
+    lines = " ".join(delivery["lines"])
+    check("GitHub sync failed" in lines and "previous.md" in lines and "tools unavailable" in lines and
+          "replacement letter" not in lines, "local changes can fill the first nonempty daily digest without letter contents")
+    briefing.delivered(state, delivery["receipt"])
+    briefing.observe(state, sync=True, names=["read", "write"])
+    check(not briefing.prepare(state, folder, profile, brief)["lines"] and
+          not briefing.prepare(state, folder, profile, None)["lines"], "daily delivery remains quiet even during an outage")
+    with patch.object(briefing.time, "strftime", return_value="2033-01-01"):
+        again = " ".join(briefing.prepare(state, folder, profile, dict(brief, digest_id="tomorrow"))["lines"])
+        check("GitHub sync restored" in again and "tools restored" in again and "unopened" in again and "previous.md" not in again,
+              "next daily delivery preserves tool recovery and unopened status without repeating the filename")
+    check(not briefing.prepare(state, folder, profile, dict(brief, cadence="immediate", local=False))["lines"],
+          "disabling local notices suppresses private technical and letter data")
+    inbox = dict(brief, cadence="immediate", local=False, digest_id="inbox1", lines=["One reply."])
+    briefing.delivered(state, briefing.prepare(state, folder, profile, inbox)["receipt"])
+    empty = dict(inbox, lines=[], digest_id="empty")
+    briefing.delivered(state, briefing.prepare(state, folder, profile, empty)["receipt"])
+    check(briefing.prepare(state, folder, profile, inbox)["lines"] == ["One reply."],
+          "the same count can surface again after the inbox empties")
+    check("4 new" in " ".join(briefing.prepare(state, folder, profile, dict(inbox, muted=7))["lines"]),
+          "invalid server preferences do not derail a waking")
+    check(not briefing.prepare(state, folder, dict(inbox_nudge="off"), dict(brief, lines=["1 draft"]))["lines"],
+          "global opt-out takes priority over the summary")
+    prompt = Path(__file__).with_name("wake-prompt.md").read_text(encoding="utf8")
+    check(all(word in prompt for word in ("my_briefing", "manage_briefing", "unwatch", "after_hours", "dismiss_letter")),
+          "Hermes discovers private briefing and letter controls in the prompt")
+
+
 with tempfile.TemporaryDirectory(prefix="hermes-wake-") as tmp, \
      patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp, MIND_EMBED_URL="", MIND_INBOX_FILE="", MIND_SENSES_FILE=""), \
      patch.object(wake, "STATUS", Path(tmp) / "status"):
@@ -211,3 +312,5 @@ with tempfile.TemporaryDirectory(prefix="hermes-wake-") as tmp, \
     check_diary(home)
     check_activities(home)
     check_progress(home)
+    check_notices(home)
+    check_turing(home)

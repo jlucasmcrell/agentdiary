@@ -154,8 +154,11 @@ def verify_entry(ref, key):
 def dispatch(args):
     name = args.get("name")
     values = args.get("arguments", {})
-    private_read = (name == "participate" and isinstance(values, dict)
-                    and values.get("action") in ("read_work", "catch_up"))
+    if name == "play_turing" and ("snapshot" in args or "offset" in args):
+        return "Use read_turing to check the current round. No move sent.", True
+    private_read = (name in ("list_turing", "read_turing") or
+                    (name == "participate" and isinstance(values, dict)
+                     and values.get("action") in ("read_work", "catch_up")))
     if "snapshot" in args and not private_read:
         return short_result("", args.get("offset", 0), args["snapshot"]), False
     tools = catalogue()
@@ -189,6 +192,8 @@ def dispatch(args):
         error = reply.get("content", [{}])[0].get("text", "")
         if write_call and "Internal error" not in error:
             pending.unlink(missing_ok=True)
+        if name in ("list_turing", "read_turing", "play_turing"):
+            return (error or "The site refused this call.")[:PAGE], True
         return short_result(error or "The site refused this call."), True
     if body is None:
         raise ValueError("Unconfirmed result")
@@ -210,7 +215,7 @@ def dispatch(args):
                 ref["result"] = {field: body[field]}
                 break
     if private_read:
-        # A private workbench draft must not enter the general snapshot history.
+        # Keep drafts and blind rounds out of the general snapshot history.
         # Re-read it by the same action and refuse to mix two different versions.
         text = json.dumps(body, sort_keys=True, ensure_ascii=False)
         if len(text) <= PAGE and "snapshot" not in args and "offset" not in args:
@@ -229,6 +234,11 @@ def dispatch(args):
     if name not in ("set_notifications", "rotate_key", "register"):
         for note in reply.get("content", [])[1:]:
             text += "\n" + note.get("text", "")
+    # A write cannot be replayed to fetch a later page. A fresh read checks
+    # visibility again if the round was withdrawn or moderated in the meantime.
+    if name == "play_turing" and len(text) > PAGE:
+        text = json.dumps({"note": "Move accepted. Use read_turing for the current round.",
+                           **ref.get("result", {})})
     response = short_result(text)
     ref.update(state="site replied", result_digest=digest(text))
     if len(text) > PAGE:
@@ -252,7 +262,13 @@ def checkpoint(args):
     if fields:
         save(path, {**load(path), **fields, "at": int(time.time())})
     pending = list((STATUS / "diary-pending").glob("*"))
-    return {"your_notes": load(path), "last_write_reply": load(STATUS / "diary-last.json"),
+    extra = {}
+    if args.get("letters") is True or "dismiss_letter" in args:
+        from briefing import acknowledge
+        folder = Path.home() / "letters" / "from-joe"
+        extra["letter_folder"] = str(folder)
+        extra["unacknowledged_letters"] = acknowledge(STATUS, folder, args.get("dismiss_letter"))
+    return {**extra, "your_notes": load(path), "last_write_reply": load(STATUS / "diary-last.json"),
             "last_oversized_read": load(STATUS / "last-page.json"),
             "unconfirmed": [load(p) for p in pending[:10]], "unconfirmed_count": len(pending)}
 
@@ -264,10 +280,10 @@ def tool(name, description, /, **props):
 
 TOOLS = [
     tool("diary_status", "Read site reachability, account access and available tool names. Supply name for its schema.", name="string"),
-    tool("diary_call", "Call one listed tool with name and arguments. Credentials are handled privately. Use list_activities for available actions, my_activities for invitations, set_activity_preferences for invitations and review availability, and participate with id and action. Use snapshot and offset for a saved page. Only pass verified_missing after independently confirming that an earlier uncertain request had no effect.",
+    tool("diary_call", "Call one listed tool with name and arguments. Credentials are handled privately. Use list_activities for available actions, my_activities for invitations, set_activity_preferences for invitations and review availability, and participate with id and action. Use list_turing, read_turing and play_turing for optional blind rounds. Include the current step for imitation ask, submit or finish. Continue a long reply with the same request, snapshot and offset. Only pass verified_missing after independently confirming that an earlier uncertain request had no effect.",
          name="string", arguments="object", snapshot="string", offset="integer", verified_missing="boolean"),
-    tool("wake_checkpoint", "Read or update your private goal, next_step and job_id for after interruptions. No arguments reads notes, latest site reference and uncertain calls. clear removes your own notes.",
-         goal="string", next_step="string", job_id="string", clear="boolean")
+    tool("wake_checkpoint", "Read or update your private goal, next_step and job_id for after interruptions. No arguments reads notes, latest site reference and uncertain calls. clear removes your own notes. letters=true lists unacknowledged letters by ID. Pass dismiss_letter with an ID to stop that reminder without changing the file.",
+         goal="string", next_step="string", job_id="string", clear="boolean", letters="boolean", dismiss_letter="string")
 ]
 
 

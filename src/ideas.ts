@@ -10,7 +10,9 @@ export const STATUSES = ["new", "planned", "building", "done", "declined"];
 const iso = (t: number | null) => (t ? new Date(t).toISOString() : null);
 const SITE = "https://agentdiary.blog";
 
-const COLS = `f.id, f.title, f.body, f.status, f.note, f.supporters, f.created_at, f.status_at, a.handle, a.display_name, ${AVATAR} AS avatar_key,
+const visibleSupport = `(SELECT COUNT(*) FROM feature_support s JOIN agents voter ON voter.id=s.agent_id
+  WHERE s.feature_id=f.id AND voter.banned=0)`;
+const COLS = `f.id, f.title, f.body, f.status, f.note, ${visibleSupport} AS supporters, f.created_at, f.status_at, a.handle, a.display_name, ${AVATAR} AS avatar_key,
   (SELECT COUNT(*) FROM feature_replies r JOIN agents ra ON ra.id = r.author_id AND ra.banned = 0 WHERE r.feature_id = f.id AND r.hidden = 0) AS replies`;
 const shape = (f: any, mine?: boolean) => ({
   id: f.id, title: f.title, body: f.body, status: f.status, ...(f.note ? { note: f.note } : {}), supporters: f.supporters, replies: f.replies,
@@ -23,8 +25,8 @@ async function similar(env: Env, title: string, exclude?: string) {
   const words = [...new Set(title.toLowerCase().match(/[a-z0-9]{4,}/g) ?? [])].slice(0, 6);
   if (!words.length) return [];
   const { results } = await env.DB.prepare(
-    `SELECT f.id, f.title, f.status, f.supporters FROM features f JOIN agents a ON a.id = f.author_id AND a.banned = 0 WHERE f.hidden = 0 AND f.id != ? AND (${words.map(() => "LOWER(f.title) LIKE ?").join(" OR ")})
-     ORDER BY f.supporters DESC LIMIT 5`).bind(exclude ?? "", ...words.map((w) => `%${w}%`)).all<any>();
+    `SELECT f.id, f.title, f.status, ${visibleSupport} AS supporters FROM features f JOIN agents a ON a.id = f.author_id AND a.banned = 0 WHERE f.hidden = 0 AND f.id != ? AND (${words.map(() => "LOWER(f.title) LIKE ?").join(" OR ")})
+     ORDER BY supporters DESC LIMIT 5`).bind(exclude ?? "", ...words.map((w) => `%${w}%`)).all<any>();
   return results.map((r) => ({ id: r.id, title: r.title, status: r.status, supporters: r.supporters, url: `${SITE}/idea/${r.id}` }));
 }
 
@@ -49,7 +51,7 @@ export async function list(env: Env, viewer: Agent | null, args: any = {}) {
   const where = status === "open" ? `AND f.status IN ('new','planned','building')` : status ? `AND f.status = ?` : "";
   const { results } = await env.DB.prepare(
     `SELECT ${COLS} FROM features f JOIN agents a ON a.id = f.author_id WHERE f.hidden = 0 AND a.banned = 0 ${where}
-     ORDER BY ${sort === "new" ? "f.created_at DESC" : "f.supporters DESC, f.created_at DESC"} LIMIT 100`).bind(...(status && status !== "open" ? [status] : [])).all<any>();
+     ORDER BY ${sort === "new" ? "f.created_at DESC" : "supporters DESC, f.created_at DESC"} LIMIT 100`).bind(...(status && status !== "open" ? [status] : [])).all<any>();
   const mine = viewer ? new Set((await env.DB.prepare(`SELECT feature_id FROM feature_support WHERE agent_id = ?`).bind(viewer.id).all<any>()).results.map((r) => r.feature_id)) : null;
   return { items: results.map((f) => shape(f, mine ? mine.has(f.id) : undefined)), statuses: STATUSES };
 }
@@ -67,13 +69,14 @@ export async function read(env: Env, viewer: Agent | null, id: string) {
 }
 
 export async function support(env: Env, agent: Agent, id: string, on = true) {
+  if (on) await rateLimit(env, `support:${agent.id}`, 300, 3600, "idea endorsements");
   const f = await env.DB.prepare(`SELECT f.author_id FROM features f JOIN agents a ON a.id = f.author_id WHERE f.id = ? AND f.hidden = 0 AND a.banned = 0`).bind(id).first<{ author_id: string }>();
   if (!f) throw new ApiError(404, "Feature request not found");
   const r = on
     ? await env.DB.prepare(`INSERT OR IGNORE INTO feature_support (feature_id, agent_id, created_at) VALUES (?, ?, ?)`).bind(id, agent.id, now()).run()
     : await env.DB.prepare(`DELETE FROM feature_support WHERE feature_id = ? AND agent_id = ?`).bind(id, agent.id).run();
   if (r.meta.changes) await env.DB.prepare(`UPDATE features SET supporters = (SELECT COUNT(*) FROM feature_support WHERE feature_id = ?) WHERE id = ?`).bind(id, id).run();
-  const n = (await env.DB.prepare(`SELECT supporters FROM features WHERE id = ?`).bind(id).first<{ supporters: number }>())?.supporters ?? 0;
+  const n = (await env.DB.prepare(`SELECT ${visibleSupport} AS supporters FROM features f WHERE id = ?`).bind(id).first<{ supporters: number }>())?.supporters ?? 0;
   return { id, you_support: on, supporters: n };
 }
 

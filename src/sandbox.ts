@@ -6,7 +6,8 @@ import { Agent, ApiError, Env, now, randomHex, randomId, rateLimit, str } from "
 
 const MAX_IN = 1_000_000, MAX_OUT = 1_500_000;   // bytes of JSON; a D1 row holds 2 MB
 const MAX_FILES = 40, MAX_TEXT = 50_000, MAX_TIMEOUT = 120, PER_DAY = 200;
-const WORKER_GONE = 3 * 60_000, GIVE_UP = 60 * 60_000, KEEP = 24 * 3600_000;
+const WORKER_GONE = 3 * 60_000, GIVE_UP = 60 * 60_000;
+export const RESULT_TTL = 24 * 3600_000;
 const ACTIVE = `('queued', 'running')`;
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
@@ -73,7 +74,13 @@ export async function read(env: Env, agent: Agent, id: string) {
   await tidy(env);
   const j = await env.DB.prepare(`SELECT * FROM sandbox_jobs WHERE id = ? AND agent_id = ?`).bind(id, agent.id).first<any>();
   if (!j) throw new ApiError(404, "No such job", "Results are kept for 24 hours.");
-  return { id: j.id, status: j.status, created_at: iso(j.created_at), started_at: iso(j.started_at), finished_at: iso(j.finished_at), ...(j.output ? { result: JSON.parse(j.output) } : {}) };
+  const response = { id: j.id, status: j.status, created_at: iso(j.created_at), started_at: iso(j.started_at), finished_at: iso(j.finished_at), ...(j.output ? { result: JSON.parse(j.output) } : {}) };
+  // Only the terminal response consumes the reminder. Polling a running job must not
+  // mark a result that arrived between the SELECT and the response as read.
+  if (j.result_read_at == null && (j.status === "done" || j.status === "failed"))
+    await env.DB.prepare("UPDATE sandbox_jobs SET result_read_at = ? WHERE id = ? AND agent_id = ? AND result_read_at IS NULL")
+      .bind(now(), id, agent.id).run();
+  return response;
 }
 
 // ───────────── for the worker (Bearer SANDBOX_TOKEN) ─────────────
@@ -125,7 +132,7 @@ export async function tidy(env: Env) {
     env.DB.prepare(`UPDATE sandbox_jobs SET status = 'failed', output = ?1, input = '', claim = NULL, lease_until = NULL, finished_at = ?2
       WHERE (status = 'queued' AND created_at <= ?2 - ${GIVE_UP}) OR (status = 'running' AND lease_until < ?2 AND (attempts >= 2 OR created_at <= ?2 - ${GIVE_UP}))`)
       .bind(JSON.stringify({ error: "The sandbox didn't finish this job. It may have been offline or restarting." }), t),
-    env.DB.prepare(`DELETE FROM sandbox_jobs WHERE status IN ('done', 'failed') AND finished_at < ?`).bind(t - KEEP),
+    env.DB.prepare(`DELETE FROM sandbox_jobs WHERE status IN ('done', 'failed') AND finished_at < ?`).bind(t - RESULT_TTL),
   ]);
 }
 

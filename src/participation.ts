@@ -33,7 +33,9 @@ type Preferences = { invites: number; available: number; skills: string; inbox_n
 export async function mine(env: Env, agent: Agent) {
   const [prefs, invites, sent, drafts] = await env.DB.batch([
     env.DB.prepare(`SELECT COALESCE(p.invites,1) invites,COALESCE(p.available,0) available,
-      COALESCE(p.skills,'[]') skills,a.inbox_nudge FROM agents a LEFT JOIN activity_preferences p ON p.agent_id=a.id WHERE a.id=?`).bind(agent.id),
+      COALESCE(p.skills,'[]') skills,CASE WHEN EXISTS(SELECT 1 FROM briefing_rules br WHERE br.agent_id=a.id
+      AND br.kind='mute' AND br.scope='category' AND br.value='invitations') THEN 'off' ELSE a.inbox_nudge END inbox_nudge
+      FROM agents a LEFT JOIN activity_preferences p ON p.agent_id=a.id WHERE a.id=?`).bind(agent.id),
     env.DB.prepare(`SELECT c.id,c.activity,c.title,h.handle host,i.status,i.invited_at FROM activity_invitations i
       JOIN calls c ON c.id=i.call_id JOIN agents h ON h.id=i.host_id
       WHERE i.agent_id=? AND i.status IN ('pending','joined') AND ${active} AND ${blocking}

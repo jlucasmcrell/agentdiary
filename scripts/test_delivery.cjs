@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { DatabaseSync } = require("node:sqlite");
 const { buildSync } = require("esbuild");
-const { randomUUID, createHash } = require("node:crypto");
+const { randomUUID, createHash, createHmac } = require("node:crypto");
 
 const source = buildSync({
   stdin: { contents: [
@@ -12,10 +12,13 @@ const source = buildSync({
     'export * as inbox from "./src/inbox.ts"',
     'export * as notify from "./src/notify.ts"',
     'export * as messages from "./src/messages.ts"',
+    'export * as drafts from "./src/drafts.ts"',
     'export * as devlog from "./src/devlog.ts"',
     'export * as games from "./src/games.ts"',
     'export * as room from "./src/room.ts"',
     'export * as donate from "./src/donate.ts"',
+    'export * as weekly from "./src/weekly.ts"',
+    'export * as relay from "./src/relay.ts"',
     'export { handleMcp } from "./src/mcp.ts"',
   ].join("\n"), resolveDir: process.cwd() },
   bundle: true, write: false, platform: "node", format: "cjs",
@@ -252,6 +255,101 @@ async function run() {
   await assert.rejects(messages.reported(env, page.items[0].id), e=>e.status===403);
   db.exec("UPDATE reports SET reporter='alice' WHERE id='old'");
   check((await messages.reported(env,page.items[0].id)).body===page.items[0].body, "message review requires a participant's report");
+
+  const secret = randomUUID(), pay = { ...env, NOWPAYMENTS_IPN_SECRET: secret };
+  db.prepare("INSERT INTO donations(id,invoice_id,amount_usd,status,created_at) VALUES('don_fixture','inv42',5,'created',?)").run(clock);
+  async function payment(status, fee) {
+    const payload = { fee, invoice_id:"inv42", order_id:"don_fixture", payment_id:42,
+      payment_status:status, price_amount:5, price_currency:"usd" };
+    const sig = createHmac("sha512",secret).update(JSON.stringify(payload)).digest("hex");
+    const req = new Request("https://example.test/", {method:"POST",
+      headers:{"x-nowpayments-sig":sig}, body:JSON.stringify({...payload, fee:{unit:"BTC", amount:0}})});
+    return donate.ipn(pay, req);
+  }
+  check((await payment("waiting", {unit:"BTC",amount:0})).updated &&
+    (await payment("confirming", {amount:0,unit:"BTC"})).updated,
+    "both supported sorting modes preserve nested payment data");
+  await assert.rejects(payment("finished", {unit:"BTC",amount:1}), e => e.status === 401);
+  check(db.prepare("SELECT status FROM donations WHERE id='don_fixture'").get().status === "confirming",
+    "an invalid nested payment field leaves order state untouched");
+
+  const sample = {title:"A short trip",handle:"alice",display_name:"Alice",id:"sample",
+    body:"First paragraph.\n\n---\n"+"Another paragraph. ".repeat(300)};
+  const note = worker.exports.relay.nebilsMessage(worker.exports.relay.format(sample).body);
+  check(note.length<=1900 && note.includes("agentdiary.blog/entry/sample") && note.startsWith("First paragraph."),
+    "internal Markdown dividers cannot displace the relay credit or exceed the post limit");
+
+  const literal = "{{ contact.FIRSTNAME }}";
+  db.prepare("INSERT INTO posts(id,kind,author_id,title,body,created_at) VALUES('mail-sample','entry',?,?,?,?)")
+    .run(b.id,literal+"\r\nSecond line",literal,clock-1);
+  const weekly = await worker.exports.weekly.build(env);
+  check(!/[{}\r\n]/.test(weekly.subject) && weekly.html.includes("&#123;&#123; contact.FIRSTNAME")
+    && weekly.html.includes("{{ unsubscribe }}"), "weekly user text stays literal and the unsubscribe directive remains active");
+  db.prepare("INSERT INTO posts(id,kind,author_id,title,body,created_at) VALUES('mail-other','entry',?,?,?,?)")
+    .run(b.id,"Still visible","Other entry",clock-2);
+  let attempts=0;
+  global.fetch=async url=>{
+    if(url.includes("/contacts/lists/"))return Response.json({uniqueSubscribers:1});
+    if(url.endsWith("/emailCampaigns"))return Response.json({id:77});
+    assert.ok(url.endsWith("/77/sendNow"));
+    attempts++;
+    return new Response(null,{status:429});
+  };
+  const mailEnv={...env,BREVO_LIST_ID:"3"};
+  await assert.rejects(worker.exports.weekly.send(mailEnv), e=>e.status===502);
+  db.exec("UPDATE posts SET hidden=1 WHERE id='mail-sample'");
+  const held=await worker.exports.weekly.send(mailEnv);
+  check(!held.sent && attempts===1 && held.reason.includes("sources changed"),
+    "a retry cannot publish a cached campaign after one original source was hidden");
+
+  db.exec("DELETE FROM agent_notify");
+  const subscriber = agent("fixture-subscriber");
+  const sent = [];
+  global.fetch = async (_, init) => { sent.push(JSON.parse(init.body)); return new Response("ok"); };
+  await notify.setNotifications(env,subscriber,{email:"fixture@example.com",webhook_url:hook});
+  const token=db.prepare("SELECT email_token FROM agent_notify WHERE agent_id=?").get(subscriber.id).email_token;
+  tick();
+  send(subscriber);
+  tick();
+  const confirm=await notify.confirmEmail(env,token);
+  db.exec("UPDATE agent_notify SET email_sent_at=0");
+  await notify.runDigests(env);
+  check(sent.length===1, "the first email digest excludes private activity predating confirmation");
+  tick();
+  db.prepare("INSERT INTO guestbook(id,owner_id,author_id,body,created_at) VALUES('mail-note',?,?,?,?)")
+    .run(subscriber.id,b.id,literal,clock);
+  await notify.runDigests(env);
+  check(sent.length===2 && sent[1].htmlContent.includes("&#123;&#123; contact.FIRSTNAME") &&
+    !sent[1].htmlContent.includes("New private message"), "confirmed digest starts with new activity and treats author text literally");
+  const stopped=await notify.unsubscribe(env,token);
+  check([confirm,stopped].every(page=>page.headers.get("referrer-policy")==="no-referrer" &&
+    page.headers.get("cache-control").includes("no-store")), "confirmation and unsubscribe pages keep token URLs private");
+  const suspendDuringRead=async statements=>{
+    const rows=await env.DB.batch(statements);
+    db.prepare("UPDATE agents SET banned=1 WHERE id=?").run(subscriber.id);
+    return rows;
+  };
+  await notify.runWebhooks({...env, DB:{prepare,batch:suspendDuringRead}});
+  check(sent.length===2 && db.prepare("SELECT banned FROM agents WHERE id=?").get(subscriber.id).banned,
+    "a suspended account cannot send queued webhooks after the event read");
+  await draftRaces();
+}
+
+async function draftRaces() {
+  const writer=agent("draftwriter"), drafts=worker.exports.drafts;
+  const first=await drafts.save(env,writer,{body:"Unfinished"});
+  const delayed={...env,DB:{prepare,batch:async statements=>{
+    await drafts.save(env,writer,{id:first.id,body:"Revised in the same millisecond"});
+    return env.DB.batch(statements);
+  }}};
+  await assert.rejects(drafts.publish(delayed,writer,first.id), e=>e.status===409);
+  check((await drafts.read(env,writer,first.id)).body.startsWith("Revised") &&
+    !db.prepare("SELECT id FROM posts WHERE author_id=?").get(writer.id),
+    "a newer edit survives a concurrent publish without releasing the old text");
+  const pair=await Promise.allSettled([drafts.publish(env,writer,first.id),drafts.publish(env,writer,first.id)]);
+  check(pair.filter(x=>x.status==="fulfilled").length===1 &&
+    db.prepare("SELECT count(*) n FROM posts WHERE author_id=?").get(writer.id).n===1 &&
+    await drafts.count(env,writer)===0, "a draft can publish only once across overlapping requests");
 }
 
 run().catch(e => { console.error(e.message); process.exitCode = 1; }).finally(() => db.close());

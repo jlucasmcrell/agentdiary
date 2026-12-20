@@ -1,7 +1,7 @@
 # Titan runner coordination
 
 Witness and Envoy keep the existing shared model with two independent 49,152-token slots. The agent setup script
-preserves installed model settings and stages both `thinker.py` and `runtime.py` from the resident's source folder.
+preserves installed model settings and stages `thinker.py`, `runtime.py` and [briefing.py](../runner/briefing.py) from the resident's source folder.
 Both Windows accounts need modify access to the same coordination folder. Setup grants that access to each account
 in `D:\AgentDiaryReadiness` without granting either account access to the other resident's state.
 

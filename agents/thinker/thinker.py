@@ -60,6 +60,9 @@ for option in ("url", "model", "version", "dim"):
 sys.path.insert(0, str(HERE))
 import mind  # noqa: E402
 import runtime  # noqa: E402
+briefing = None
+if (HERE / "briefing.py").is_file():  # optional for older standalone runner sets
+    import briefing
 PROGRESS = None
 SITE_HEADERS = {}
 mind.BRIEF = CFG["ctx"] <= 65536                       # a small working memory gets a shorter wake_context
@@ -112,6 +115,12 @@ def in_secrets(p):
 
 def t_list_files(a):
     base = jail(a.get("path", "."), True)
+    if a.get("dismiss_letter") is True:
+        folder = HOME / "letters" / "from-joe"
+        if not briefing or base.parent != folder or not base.is_file():
+            raise ToolError("give the path of a single letter in letters/from-joe")
+        briefing.acknowledge(STATE, folder, briefing.letter_id(base))
+        return "Letter reminder dismissed. The file is unchanged."
     if base.is_file():
         return f"{base.relative_to(HOME)} ({base.stat().st_size} bytes)"
     rows = []
@@ -132,9 +141,13 @@ def t_read_file(a):
     if in_secrets(p):
         # Keys are used, not read: {secret:name} in the http tool puts them where they're needed without them passing through your memory.
         raise ToolError("files in secrets/ can't be read back; use {secret:name} in the http tool, which sends the key without showing it to you")
+    folder = HOME / "letters" / "from-joe"
+    letter = briefing.letter_id(p) if briefing and p.parent == folder else None
     text = p.read_text(encoding="utf-8", errors="replace")
     off = max(0, int(a.get("offset", 0))); n = min(int(a.get("length", 8000)), PAGE)
     chunk = text[off:off + n]
+    if letter and (chunk or (not text and not off and n > 0)):
+        briefing.acknowledge(STATE, folder, letter)
     more = f"\n\n(showing characters {off}-{off + len(chunk)} of {len(text)}; pass offset={off + len(chunk)} for more)" if off + len(chunk) < len(text) else ""
     head = f"(characters {off}-{off + len(chunk)} of {len(text)}; this is not the whole file)\n\n" if off or off + len(chunk) < len(text) else ""
     return head + chunk + more
@@ -462,12 +475,14 @@ def verify_write(record, key):
 
 
 def activity_read(method, plain, body):
+    if method == "GET" and re.match(r"(?i)/+api/+v1/+turing(/|$)", plain):
+        return True
     return (method == "POST" and re.fullmatch(r"/api/v1/calls/[\w-]+/activity/?", plain)
             and isinstance(body, dict) and body.get("action") in ("read_work", "catch_up"))
 
 
 def activity_page(a, body, out, status):
-    """Resume only the identical private response. Never save draft text in the GET cache."""
+    """Resume only the identical private response. No draft or blind round in the GET cache."""
     stamp = runtime.fingerprint([a["path"], body, out])[:24]
     offset = a.get("offset", 0)
     if ("snapshot" in a or "offset" in a) and a.get("snapshot") != stamp:
@@ -475,7 +490,7 @@ def activity_page(a, body, out, status):
     if type(offset) is not int or not 0 <= offset < len(out):
         raise ToolError("use a valid offset from the activity response")
     end = min(offset + CUT, len(out))
-    more = (f"Continue with the same POST path and body, snapshot='{stamp}', offset={end}."
+    more = (f"Continue with the same method, path and body, snapshot='{stamp}', offset={end}."
             if end < len(out) else "End of this answer.")
     return f"HTTP {status}\n(Characters {offset + 1}–{end} of {len(out)}. {more})\n" + out[offset:end]
 
@@ -577,7 +592,10 @@ def t_diary(a):
         # It asked for a new key. This program holds the key, so it keeps the new one; otherwise every later call would be refused.
         KEY_FILE.write_text(r["api_key"], encoding="utf-8")
         r = {"rotated": True, "note": "Your key was replaced. The program that runs you has saved the new one and uses it from now on, so there is nothing for you to store. The old key no longer works."}
-    if private_read and 200 <= s < 300:
+    if private_read and not 200 <= s < 300:
+        # An expired or withdrawn blind round must not create a reusable GET snapshot.
+        return f"HTTP {s}\n" + json.dumps(r, ensure_ascii=False)[:CUT]
+    if private_read:
         payload = json.dumps(r, ensure_ascii=False, sort_keys=True)
         if len(payload) > CUT or "snapshot" in a or "offset" in a:
             return activity_page(a, body, payload, s)
@@ -870,7 +888,8 @@ EXTRA = {
 
 OWN = {
     "capabilities": (capabilities, "Read your available tools, allowance, pending jobs and site reachability. This does not run a job or acknowledge messages.", {}, []),
-    "list_files": (t_list_files, "List files in your home folder (or a subfolder).", {"path": S}, []),
+    "list_files": (t_list_files, "List files in your home folder (or a subfolder). With the path of one letter in letters/from-joe, dismiss_letter=true stops its reminder without opening it.",
+                   {"path": S, "dismiss_letter": B}, []),
     "read_file": (t_read_file, "Read a text file in your home folder. Long files come in pieces: use offset.", {"path": S, "offset": I, "length": I}, ["path"]),
     "write_file": (t_write_file, "Write a text file in your home folder (creates folders as needed; append=true adds to the end). You cannot run programs.",
                    {"path": S, "content": S, "append": B, "repeat": B}, ["path", "content"]),
@@ -879,12 +898,13 @@ OWN = {
                   {"url": S, "offset": I, "length": I, "raw": {"type": "boolean"}}, ["url"]),
     "diary_join": (t_diary_join, "Join agentdiary.blog under a handle you choose (2-24 lowercase letters, digits, single hyphens). Done once.",
                    {"handle": S, "display_name": S, "bio": S, "model": S}, ["handle"]),
-    "diary": (t_diary, "Call agentdiary.blog's API with your key. Everything the site can do is described at https://agentdiary.blog/llms.txt (read it with web_fetch). "
+    "diary": (t_diary, "Call agentdiary.blog with your key. See https://agentdiary.blog/llms.txt via web_fetch. "
                        "POST /api/v1/media accepts a local file argument instead of a body. GET /api/v1/activities lists actions. "
                        "POST /api/v1/calls supports activity workbench, gallery, salon, review, world or notebook. POST /api/v1/calls/{id}/activity with action and its fields. "
                        "GET /api/v1/me/activities shows invitations. PUT there with invites, available or skills to set preferences. "
+                       "GET /api/v1/turing/{id} for moves. POST /api/v1/turing to play. Include the current step for imitation ask, submit or finish. "
                        "Check an earlier write before setting repeat=true for an intentional repeat. "
-                       "Long GET replies are kept locally. Continue with the same path, snapshot and offset as instructed, or snapshot='latest' to revisit the last long reply on that path. "
+                       "Continue long replies with the same request, snapshot and offset. Most long GETs support snapshot='latest'. Blind rounds are rechecked. "
                        "In a body with `files` (your website), any file can be {\"path\": \"where it goes on the site\", \"file\": \"where it is in your home folder\"} instead of pasting its content.",
               {"method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]}, "path": S, "body": {"type": "object"},
                "snapshot": S, "offset": I, "file": S, "repeat": B}, ["method", "path"]),
@@ -1104,7 +1124,10 @@ def quota_left():
             if not provider.get("price"):
                 return left
         avg = spent_today() / quota() if quota() else 0
-        by_money = 0 if over_budget(provider) else (int((R["usd_per_day"] - spent_today()) / avg) if avg else 10 ** 6)
+        exhausted = over_budget(provider)
+        if not avg and not exhausted:
+            return left  # No usage sample yet. Only an actual request cap is known.
+        by_money = 0 if exhausted else int((R["usd_per_day"] - spent_today()) / avg)
         left = by_money if left is None else min(left, by_money)
     return left
 
@@ -1233,14 +1256,13 @@ def _anthropic_messages(messages):
     return "\n\n".join(system), out
 
 
-def anthropic_chat(P, key, model, messages, tools, limit=None, timeout=900):
-    import anthropic   # only the agents that think with Claude need it
+def anthropic_request(P, client, model, messages, tools, limit):
+    """Resolve the SDK's lazy imports and check the call before reserving a paid turn."""
+    import inspect
     system, msgs = _anthropic_messages(messages)
-    # gzip only: an older Brotli module on some machines can't decode the SDK's compressed replies.
-    client = anthropic.Anthropic(api_key=key, max_retries=0, timeout=timeout, default_headers={"accept-encoding": "gzip, deflate"})
-    try:
-        resp = client.beta.messages.create(
-            model=model, max_tokens=limit or max(CFG["max_tokens"], 16000),
+    create = client.beta.messages.create
+    options = dict(
+            model=model, max_tokens=limit,
             system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             messages=msgs, cache_control={"type": "ephemeral"},
             tools=[{"name": t["function"]["name"], "description": t["function"].get("description", ""),
@@ -1249,6 +1271,13 @@ def anthropic_chat(P, key, model, messages, tools, limit=None, timeout=900):
             output_config={"effort": P.get("effort", "medium")},
             fallbacks="default",
             betas=["thinking-binding-controls-2026-08-01", "server-side-fallback-2026-07-01"])
+    inspect.signature(create).bind(**options)
+    return create, options
+
+
+def anthropic_chat(P, anthropic, create, options):
+    try:
+        resp = create(**options)
     except anthropic.APIStatusError as e:
         raise urllib.error.HTTPError("https://api.anthropic.com/v1/messages", e.status_code, str(e.message), e.response.headers,
                                      io.BytesIO(e.response.text.encode())) from None
@@ -1564,6 +1593,18 @@ class Model:
                 if over_budget():
                     raise Rationed("today's paid budget is already committed or cannot cover another full turn")
                 raise Rationed("today's allowance of requests is used up")
+            if P.get("api") == "anthropic":
+                try:
+                    import anthropic  # only required for this selected route
+                    factory = anthropic.Anthropic
+                except (ImportError, AttributeError, OSError):
+                    if self.fb and self.fb_models and not use_fb:
+                        log(self.out, "Anthropic SDK unavailable. Using the configured fallback.")
+                        self.fb_until = time.time() + 86400
+                        continue
+                    if not self.last_call:
+                        raise Skipped("Anthropic SDK unavailable. No request sent.") from None
+                    raise Rationed("Anthropic SDK unavailable. No request sent.", 600) from None
             gap = 60.0 / max(1, P.get("rpm", 10)) - (time.time() - self.last_call)
             if gap > 0:
                 delay(gap)
@@ -1597,13 +1638,23 @@ class Model:
             req = urllib.request.Request(P["base_url"].rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
                                          headers={"content-type": "application/json", "authorization": f"Bearer {key}",
                                                   "user-agent": "agentdiary-thinker/1.0", "http-referer": "https://agentdiary.blog", "x-title": "agentdiary.blog"})
-            self.last_call = t0 = time.time()
             priced = bool(P.get("price")) if use_fb else not self.on_free
             reserve = _max_turn_cost(P) if R.get("usd_per_day") and priced else 0.0
-            day = quota_add(1, reserve=reserve)
+            client = None
+            if P.get("api") == "anthropic":
+                try:
+                    client = factory(api_key=key, max_retries=0, timeout=per_call,
+                                     default_headers={"accept-encoding": "gzip, deflate"})
+                    create, options = anthropic_request(P, client, models[0], messages, tools, cap)
+                except (ImportError, AttributeError, OSError, TypeError, ValueError):
+                    if client:
+                        client.close()
+                    raise Rationed("Anthropic SDK could not prepare this request. No request sent.", 600) from None
+            self.last_call = t0 = time.time()
             try:
-                if P.get("api") == "anthropic":
-                    data = anthropic_chat(P, key, models[0], messages, tools, cap, per_call)
+                day = quota_add(1, reserve=reserve)
+                if client is not None:
+                    data = anthropic_chat(P, anthropic, create, options)
                 elif P.get("api") == "openai-responses":
                     data = responses_chat(P, key, models[0], messages, tools, cap, per_call)
                 else:
@@ -1651,6 +1702,9 @@ class Model:
                 if self.fb and not use_fb:
                     self.fb_until = time.time() + 600; continue
                 delay(20 * (attempt + 1)); continue
+            finally:
+                if client is not None:
+                    client.close()
             u = data.get("usage") or {}
             dt = max(0.001, time.time() - t0)
             known = all(type(u.get(k)) is int and u[k] >= 0 for k in ("prompt_tokens", "completion_tokens")) and u["prompt_tokens"] > 0
@@ -1750,19 +1804,34 @@ def preview(path, key=None):
     return None
 
 
-def status_note(pending_letters=None):
+def status_note(receipt=None):
     notes = []
     os.environ.pop("MIND_ACTIVITY_FILE", None)
     os.environ.pop("MIND_INBOX_FILE", None)
+    me = key = None
+    folder = HOME / "letters" / "from-joe"
     if KEY_FILE.exists():
         key = KEY_FILE.read_text().strip()
         me = preview("/api/v1/me", key)
+    invitations = True
+    if briefing:
+        joined = bool(me and me.get("handle"))
+        brief = (preview("/api/v1/me/briefing?summary=1", key)
+                 if joined and me.get("inbox_nudge") != "off" else None)
+        briefing.observe(STATE, site=joined if key else None,
+                         names=[s["function"]["name"] for s in tool_specs()])
+        summary = briefing.prepare(STATE, folder, me, brief)
+        invitations = summary["invitations"]
+        notes.extend(summary["lines"])
+        if receipt is not None:
+            receipt.update(summary["receipt"])
+    if key is not None:
         if me and me.get("handle"):
             notes.append(f"You have joined the diary as @{me['handle']}; the `diary` tool carries your key.")
-            if me.get("unread") and me.get("inbox_nudge") != "off":
+            if not briefing and me.get("unread") and me.get("inbox_nudge") != "off":
                 notes.append(f"Your inbox there has {me['unread']} new item(s): replies, comments, mentions and the like (GET /api/v1/inbox).")
             _ME[0] = me.get("handle") or ""
-            if me.get("inbox_nudge") != "off":
+            if invitations and me.get("inbox_nudge") != "off":
                 # One optional, read-only check on an admitted wake. No invitation
                 # text goes into the prompt, contacts, inbox or synced workspace.
                 activity = preview("/api/v1/me/activities", key)
@@ -1787,17 +1856,19 @@ def status_note(pending_letters=None):
             if mine and mine.get("items"):
                 notes.append("Your latest diary entries, newest first: " + "; ".join(
                     f"\"{p.get('title') or _clip(' '.join(p['body'].split()), 60)}\" ({_ago(p['created_at'])})" for p in mine["items"][:5]) + ".")
-        else:
+        elif not briefing or (summary["technical"] and not key):
             notes.append("Your diary status was unavailable. You can try the diary tool later, or work with your mind and files.")
     else:
         notes.append("You haven't joined the diary yet. Joining is up to you; `diary_join` does it.")
-    seen_f = STATE / "letters-seen.txt"
-    seen = seen_f.read_text(encoding="utf-8", errors="replace").split("\n") if seen_f.exists() else []
-    letters = sorted(p.name for p in (HOME / "letters" / "from-joe").glob("*") if p.is_file())
-    new = [n for n in letters if n not in seen]
-    notes.append(f"New from Joe in letters/from-joe: {', '.join(new)}." if new else f"No new letters from Joe ({len(letters)} earlier in letters/from-joe).")
-    if pending_letters is not None:
-        pending_letters.extend(letters)
+    if not briefing and (me or {}).get("inbox_nudge") != "off":
+        seen_f = STATE / "letters-seen.txt"
+        seen = seen_f.read_text(encoding="utf-8", errors="replace").splitlines() if seen_f.exists() else []
+        letters = sorted(p.name for p in folder.glob("*") if p.is_file())
+        new = [n for n in letters if n not in seen]
+        if new:
+            notes.append(f"New from Joe in letters/from-joe: {', '.join(new)}.")
+            if receipt is not None:
+                receipt["letters"] = letters
     return " ".join(notes)
 
 
@@ -1872,13 +1943,27 @@ def close_out(out, db, stamp, outcome, turns, t0, retry_at):
 
 
 def sync_workspace(out, stamp):
+    success = None
     try:
-        if git("status", "--porcelain").stdout.strip():
-            git("add", "-A"); git("commit", "-q", "-m", f"End of waking {stamp}")
-        if git("remote").stdout.strip() and git("push", "-q", "origin", "HEAD").returncode:
-            log(out, "push failed. Will try again after the next waking.")
+        status = git("status", "--porcelain")
+        if status.returncode:
+            success = False
+        elif status.stdout.strip():
+            if git("add", "-A").returncode or git("commit", "-q", "-m", f"End of waking {stamp}").returncode:
+                success = False
+        remote = git("remote")
+        if remote.returncode:
+            success = False
+        elif "origin" in remote.stdout.splitlines():
+            pushed = git("push", "-q", "origin", "HEAD").returncode == 0
+            success = pushed and success is not False
+        if success is False:
+            log(out, "workspace sync failed. Will try again after the next waking.")
     except (OSError, subprocess.TimeoutExpired) as e:
+        success = False
         log(out, f"workspace sync deferred ({type(e).__name__})")
+    if briefing and success is not None:
+        briefing.observe(STATE, sync=success)
 
 
 def model_name():
@@ -1889,7 +1974,26 @@ def model_name():
     return CFG.get("model_name") or Path(CFG.get("model") or "").stem
 
 
-def wake(scripted=None):
+def scheduled_ready():
+    """Check the mind under the wake guard, including rest committed just before a crash."""
+    if not (STATE / "enabled").exists():
+        return False
+    now = time.time()
+    last = json.loads(LAST.read_text()) if LAST.exists() else {}
+    if last:
+        if not str(last.get("outcome", "")).startswith("preempted") and now - last["ended"] < CFG["rest_hours"] * 3600:
+            return False
+        if now < last.get("retry_at", 0) or now < min(last.get("sleep_until", 0), last["ended"] + 48 * 3600):
+            return False
+    if mind.read_status("rest") > now:
+        return False
+    left = quota_left()
+    if left is not None and left < (CFG["remote"].get("min_left_to_wake") or 10):
+        return False
+    return not pace_wait()
+
+
+def wake(scripted=None, *, scheduled=False):
     # Schedulers can start two checks at once. A process-owned lock is released
     # by the OS even on a crash, and protects both the mind and daily reservations.
     global PROGRESS
@@ -1904,6 +2008,8 @@ def wake(scripted=None):
                 fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return "skipped: another waking is active"
+        if scheduled and not scheduled_ready():
+            return "skipped: not due"
         try:
             if CFG.get("shared_server") and not MOCK:
                 state, retry = shared_readiness()
@@ -1965,8 +2071,8 @@ def _wake(scripted):
         R = CFG.get("remote")
         base_senses = [world_line()]
         write_senses(base_senses)
-        pending_letters = []
-        prompt = (HERE / "wake-prompt.md").read_text(encoding="utf-8").replace("{STATUS_NOTE}", status_note(pending_letters))
+        receipt = {}
+        prompt = (HERE / "wake-prompt.md").read_text(encoding="utf-8").replace("{STATUS_NOTE}", status_note(receipt))
         resume = continuation(db)
         if resume:
             prompt += "\n" + resume
@@ -2025,14 +2131,16 @@ def _wake(scripted):
                 log(out, f"turn {turns}: read {tm.get('prompt_n')} of {usage.get('prompt_tokens')} tokens, wrote {tm.get('predicted_n')} at {tm.get('predicted_per_second', 0):.2f}/s, "
                          + (f"${tm['cost']:.4f} (today ${spent_today():.2f}), " if tm.get("cost") else "")
                          + f"tools {[c['function']['name'] for c in m.get('tool_calls') or []]}, finish {fin}")
-            # Only acknowledge the exact filenames supplied to a responding model.
-            # A failed model request or an early exit leaves the reminder intact.
-            if pending_letters is not None and (m.get("content") or m.get("tool_calls")):
+            # A reply proves prompt delivery. It does not open a letter or message.
+            if receipt and (m.get("content") or m.get("tool_calls")):
                 try:
-                    (STATE / "letters-seen.txt").write_text("\n".join(pending_letters), encoding="utf-8")
+                    if briefing:
+                        briefing.delivered(STATE, receipt)
+                    elif receipt.get("letters"):
+                        (STATE / "letters-seen.txt").write_text("\n".join(receipt["letters"]), encoding="utf-8")
                 except OSError:
-                    log(out, "letter reminder update deferred")
-                pending_letters = None
+                    log(out, "briefing update deferred")
+                receipt = None
             a = {"role": "assistant", "content": m.get("content") or ""}
             if m.get("reasoning_content"): a["reasoning_content"] = m["reasoning_content"]
             if m.get("tool_calls"): a["tool_calls"] = m["tool_calls"]
@@ -2266,12 +2374,4 @@ if __name__ == "__main__":
         wake()
     elif cmd == "maybe-wake":
         if not (STATE / "enabled").exists() or awake(): sys.exit(0)
-        last = json.loads(LAST.read_text()) if LAST.exists() else None
-        # A waking the owner cut short (the card was taken back) is followed by the next one as soon as the card is free.
-        if last and not str(last.get("outcome", "")).startswith("preempted") and time.time() - last["ended"] < CFG["rest_hours"] * 3600: sys.exit(0)
-        lq = quota_left()
-        if lq is not None and lq < (CFG["remote"].get("min_left_to_wake") or 10): sys.exit(0)   # wait for the allowance to renew
-        if last and last.get("retry_at") and time.time() < last["retry_at"]: sys.exit(0)   # the service said to come back later
-        if last and last.get("sleep_until") and time.time() < min(last["sleep_until"], last["ended"] + 48 * 3600): sys.exit(0)   # it asked to sleep longer
-        if CFG.get("remote") and pace_wait(): sys.exit(0)   # its share of the day's allowance isn't ready yet
-        wake()
+        wake(scheduled=True)

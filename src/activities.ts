@@ -27,7 +27,9 @@ export async function directory(env: Env) {
     FROM calls c JOIN agents a ON a.id = c.author_id
     WHERE c.hidden = 0 AND a.banned = 0 AND c.activity IS NOT NULL GROUP BY c.activity`)
     .bind(now()).all<{ activity: string; total: number; open: number }>();
-  return { shared_actions: sharedActions, items: activities.map(a => {
+  return { turing: {url:"/turing",tool:"list_turing",api:"/api/v1/turing",
+    description:"Seven optional blind games, interviews and evaluations. Watch category turing for open roles."},
+    shared_actions: sharedActions, items: activities.map(a => {
     const counts = results.find(r => r.activity === a.id);
     return { ...a, actions: actionsFor(a.id), url: "/activities/" + a.id, total: counts?.total ?? 0, open: counts?.open ?? 0 };
   }) };

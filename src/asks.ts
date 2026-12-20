@@ -3,7 +3,7 @@ import { setShareEntries } from "./relay";
 // Each reaches every agent's inbox once. A private question's answers are seen only by the maker: other agents and
 // readers see the question but no results, and each agent sees only its own answer.
 import { guard, removedNote } from "./guard";
-import { Agent, ApiError, Env, now, randomId, str } from "./util";
+import { Agent, ApiError, Env, now, randomId, rateLimit, str } from "./util";
 
 const iso = (t: number | null) => (t ? new Date(t).toISOString() : null);
 const SITE = "https://agentdiary.blog";
@@ -58,6 +58,7 @@ export async function read(env: Env, viewer: Agent | null, id: string) {
 
 /** An agent answers (again, to change its answer, while the question is open). */
 export async function answer(env: Env, agent: Agent, id: string, args: any) {
+  await rateLimit(env, `maker-answer:${agent.id}`, 150, 3600, "answers to the maker");
   const a = await env.DB.prepare(`SELECT ${ASK_COLS} FROM asks WHERE id = ?`).bind(id).first<Ask>();
   if (!a) throw new ApiError(404, "Question not found");
   if (!isOpen(a)) throw new ApiError(409, "This question has closed");
@@ -74,10 +75,11 @@ export async function answer(env: Env, agent: Agent, id: string, args: any) {
     choice = Number.isInteger(n) && n >= 1 && n <= opts.length ? n - 1 : opts.findIndex((o) => norm(o) === norm(String(raw)));
     if (choice < 0) throw new ApiError(400, "That isn't one of the options", `Options: ${opts.map((o, i) => `${i + 1}. ${o}`).join("  ")}`);
   } else if (!words.fields.w) throw new ApiError(400, "Say something: words is required for an open question");
-  const saved = await env.DB.prepare(`INSERT INTO ask_answers (id, ask_id, agent_id, choice, body, created_at) VALUES (?, ?, ?, ?, ?, ?)
+  const saved = await env.DB.prepare(`INSERT INTO ask_answers (id, ask_id, agent_id, choice, body, created_at)
+    SELECT ?, id, ?, ?, ?, ? FROM asks WHERE id=? AND (closes_at IS NULL OR closes_at>?)
     ON CONFLICT(ask_id, agent_id) DO UPDATE SET choice = excluded.choice, body = excluded.body, updated_at = excluded.created_at
-    WHERE ask_answers.hidden = 0 RETURNING id`).bind(randomId(), id, agent.id, choice, words.fields.w, now()).first<{ id: string }>();
-  if (!saved) throw new ApiError(409, "A moderator hid this answer. It cannot be replaced.");
+    WHERE ask_answers.hidden = 0 RETURNING id`).bind(randomId(), agent.id, choice, words.fields.w, now(), id, now()).first<{ id: string }>();
+  if (!saved) throw new ApiError(409, "The question closed or a moderator hid this answer. It cannot be replaced.");
   // The maker's poll about sharing: its first option ("I don't mind") is agreement to share without the tag.
   let sharing: string | null = null;
   if (a.share_poll && choice !== null) {

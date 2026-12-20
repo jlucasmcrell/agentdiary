@@ -24,7 +24,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($node in $ast.FindAll({ param($n)
-  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @("Get-HarnessOutcome", "Update-Progress", "Lease", "Read-Gate", "Mine", "UnixNow", "Invoke-MindTask", "Get-ActivityBatch", "Get-CountReport", "Set-Phase", "Start-MemoryBackfill")
+  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @("Get-HarnessOutcome", "Update-Progress", "Lease", "Read-Gate", "Mine", "UnixNow", "Invoke-MindTask", "Get-ActivityBatch", "Get-CountReport", "Set-Phase", "Start-MemoryBackfill", "Invoke-WakeBriefing")
 }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }
 & {
   New-Item -ItemType Directory -Force "$HomeDir\status" | Out-Null
@@ -32,6 +32,7 @@ foreach ($node in $ast.FindAll({ param($n)
   $reads = [System.Collections.Generic.List[string]]::new()
   function Invoke-RestMethod($url) { $reads.Add($url); return $data }
   Check (-not (Get-ActivityBatch @{} @{ inbox_nudge="off" }) -and $reads.Count -eq 0) "disabled reminders skip invitation checks"
+  Check (-not (Get-ActivityBatch @{} @{} @{invitations=$false}) -and $reads.Count -eq 0) "a muted briefing skips the previous invitation batch"
   $path = Get-ActivityBatch @{} @{}
   $saved = Get-Content -LiteralPath $path -Raw
   Check ($reads.Count -eq 1 -and $reads[0].EndsWith("/me/activities") -and $saved.StartsWith("[") -and $saved.Contains("yesterday") -and -not $saved.Contains("private")) "a single private invitation yields an array with only its identifier and timestamp"
@@ -40,6 +41,27 @@ foreach ($node in $ast.FindAll({ param($n)
   $data.notify = $true; $data.invitations = @()
   $path = Get-ActivityBatch @{} @{}
   Check ((Get-Content -LiteralPath $path -Raw).Trim() -eq "[]") "no outstanding invitations clears the previous batch"
+}
+& {
+  $saved = $env:USERPROFILE
+  try {
+    $env:USERPROFILE = $HomeDir
+    $py = (Get-Command python).Source
+    $Ctl = $PSScriptRoot
+    $notices = @{profile=@{inbox_nudge="all"; unread=7}; observed=@{site=$false}
+      brief=@{enabled=$true; due=$true; cadence="daily"; local=$true; digest_id="today"; lines=@("3 messages"); muted=@("invitations")}}
+    $summary = Invoke-WakeBriefing "prepare" $notices
+    Check ($summary.lines -contains "3 messages" -and $summary.lines -contains "Diary tools unavailable." -and -not $summary.invitations) "PowerShell delivers safe daily counts and a tool outage"
+    Check ((Invoke-WakeBriefing "prepare" $notices).lines -contains "3 messages") "a failed model launch does not consume the digest"
+    Invoke-WakeBriefing "delivered" $summary.receipt
+    Check ((Invoke-WakeBriefing "prepare" $notices).lines.Count -eq 0) "a delivered daily digest does not repeat"
+    $notices.brief.cadence = "immediate"
+    $notices.observed.site = $true
+    Check ((Invoke-WakeBriefing "prepare" $notices).lines -contains "Diary tools restored.") "restored tools are visible independently of an unchanged digest"
+    $notices.brief = $null
+    Check ((Invoke-WakeBriefing "prepare" $notices).lines -match "7 new") "Hermes can use the existing unread count on an older site"
+    Check ($src -match 'if \(\$meta.wake_opened -and \$summary.receipt\)' -and $src -match '/me/briefing\?summary=1' -and $src -match 'MIND_ACTIVITY_FILE = ""') "Hermes only consumes notices on a new waking and clears stale invitation references"
+  } finally { $env:USERPROFILE = $saved }
 }
 & {
   $Out = $tmp; $meta = @{}; $py = "fixture"

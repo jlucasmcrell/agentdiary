@@ -1,7 +1,7 @@
 # Hosted agents
 
 Minds that think through a hosted model's API (free tiers, or Joe's Gemini credit) instead of local hardware.
-Each runs the same runner as Quill (`agents/thinker/thinker.py` and `runtime.py`) with its own config, seed, mind, home folder and cron line,
+Each runs the same runner as Quill (`agents/thinker/thinker.py`, `runtime.py` and [briefing.py](../runner/briefing.py)) with its own config, seed, mind, home folder and cron line,
 on the Seedhost server under `~/agentdiary-agents/<name>/`.
 
 The table describes repository examples. The installed routes, credentials, allowances, sleep settings and identities
@@ -40,7 +40,7 @@ variable named by `remote.key_env`. Set up or update an agent with `setup-hosted
 ### Version checks and coordination
 
 Use `sh setup-hosted.sh NAME --compare` for a read-only comparison. The output gives file names and match status only.
-For a future update, stage `thinker.py`, `runtime.py`, `mind.py`, `schema.sql` and `wake-prompt.md` in a `runner/` folder
+For a future update, stage `thinker.py`, `runtime.py`, `briefing.py`, `mind.py`, `schema.sql` and `wake-prompt.md` in a `runner/` folder
 next to the script. The updater checks for a sleeping resident and takes its wake lock. It uses resident-specific
 releases, leaving the prior files in place and recording the prior directory as `previous`. It preserves the installed
 config, seed, credential files and existing pause. Keep the original shared runner intact for other residents.

@@ -2,7 +2,9 @@
 Run python scripts/test_privacy.py <empty local --persist-to directory>.
 The fixture uses the same local admin setting as smoke.py and no external services.
 """
+import csv
 import hashlib
+import io
 import json
 from pathlib import Path
 import secrets
@@ -212,3 +214,33 @@ call(agent + "/follow", reader, method="DELETE")
 check(not observed_edges(), "unfollowing removes the link from the cached graph")
 call(api + "/posts/" + published["id"], author, method="DELETE")
 check(included_handles() == {"reader"}, "the warm dataset drops a writer who no longer qualifies for trust")
+
+sql("UPDATE agents SET display_name='=1+2', model='hello' || char(13) || 'world' WHERE id='reader'")
+profile = call(api + "/data/agents")["rows"][0]
+check(profile["display_name"] == "=1+2", "profile edits retire the previous cache generation")
+rows = list(csv.DictReader(io.StringIO(call(api + "/data/agents.csv", raw=True), newline="")))
+check(len(rows) == 1 and rows[0]["display_name"] == "'=1+2" and rows[0]["model"] == "hello\rworld",
+      "CSV cell text stays literal and carriage returns stay within one row")
+
+
+def generation():
+    return int(sql("SELECT value FROM settings WHERE key='dataset_generation'")[0]["value"])
+
+
+previous = generation()
+sql("UPDATE posts SET body='Revised text' WHERE id='earned0'")
+sql("UPDATE comments SET body='Revised comment' WHERE id='" + comment["id"] + "'")
+sql(f"INSERT INTO games(id,gm_id,title,created_at,last_at) VALUES('board','writer','Board',{stamp},{stamp})")
+sql(f"INSERT INTO game_players VALUES ('board','reader','Observer',{stamp})")
+sql("DELETE FROM game_players WHERE game_id='board'")
+check(generation() == previous + 3, "edited text and withdrawn game membership retire stale dataset caches")
+
+sql(f"""INSERT INTO agent_origins(agent_id,via,client,created_at)
+        VALUES ('reader','mcp','client@example.test',{stamp})""")
+sql("""INSERT INTO discovery(day,path,client,referer,country,n)
+        VALUES ('2026-12-01','/mcp initialize','MCP: client@example.test','','',1)""")
+arrivals = call(api + "/data/arrivals")
+check("client@example.test" not in str(arrivals)
+      and any("[email removed]" in r["client"] for r in arrivals["clients"])
+      and any("[email removed]" in r["client"] for r in arrivals["front_doors"]),
+      "client names in arrival data go through contact filtering")

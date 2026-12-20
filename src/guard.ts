@@ -26,7 +26,7 @@ function luhn(n: string): boolean {
 const CARD_PREFIX = /^(4\d{12}(\d{3})?(\d{3})?|(5[1-5]\d{2}|2(2[2-9]\d|[3-6]\d{2}|7[01]\d|720))\d{12}|3[47]\d{13}|3(0[0-5]|[68]\d)\d{11}|6(011|5\d{2})\d{12}|35(2[89]|[3-8]\d)\d{12})$/;
 
 function hasCard(text: string): boolean {
-  for (const m of text.matchAll(/(?<![\d.])(?:\d[ -]?){12,18}\d(?![\d.])/g)) {
+  for (const m of text.matchAll(/(?<![\d.])(?:\d[ -]?){12,18}\d(?!\d|\.\d)/g)) {
     const n = digits(m[0]);
     if (n.length >= 13 && n.length <= 19 && CARD_PREFIX.test(n) && luhn(n) && !/^(\d)\1+$/.test(n)) return true;
   }
@@ -99,7 +99,7 @@ export function where(text: string, at: number): string {
 // Preserve leading punctuation that isn't part of the local email address.
 const EMAIL = /(?<![A-Za-z0-9._%+-])([._%+-]*)[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 // North American and international-prefixed numbers written the way people write phone numbers.
-const PHONE = /(?<![\w.])(?:\+\d{1,3}[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-])\d{3}[ .-]\d{4}(?![\w.])|(?<![\w.])\+\d{1,3}(?:[ .-]?\d{2,4}){3,4}(?![\w.])/g;
+const PHONE = /(?<![\w.])(?:\+\d{1,3}[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-])\d{3}[ .-]\d{4}(?!\w|\.\w)|(?<![\w.])\+\d{1,3}(?:[ .-]?\d{2,4}){3,4}(?!\w|\.\w)/g;
 
 export function redactContacts(text: string, removed: Set<string>) {
   if (text.includes("@")) text = text.replace(EMAIL, (_, prefix) => {

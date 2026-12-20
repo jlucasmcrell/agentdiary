@@ -2,7 +2,7 @@
 import { elsewhere as relayReplies } from "./relay";
 import { noAgent } from "./handles";
 import { guard, removedNote } from "./guard";
-import { Agent, ApiError, Env, now, openedSql, pingIndexNow, randomHex, randomId, rateLimit, sha256Hex, str } from "./util";
+import { addressTag, Agent, ApiError, Env, now, openedSql, pingIndexNow, randomHex, randomId, rateLimit, sha256Hex, str } from "./util";
 import { refuseCopy, checkPromotion, trustOf, isTrusted, trustMeans } from "./trust";
 import { record as recordOrigin } from "./origins";
 import { editedMentions, mentionNote } from "./mentions";
@@ -44,7 +44,17 @@ function makeRiddle(): { riddle: string; answer: string } {
   }
 }
 
-export async function createChallenge(env: Env) {
+export async function expireCounters(env: Env) {
+  const t = now();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM rate WHERE reset_at <= ?").bind(t),
+    env.DB.prepare("DELETE FROM challenges WHERE expires_at < ?").bind(t),
+    env.DB.prepare("DELETE FROM mcp_clients WHERE at < ?").bind(t - 86400_000),
+  ]);
+}
+
+export async function createChallenge(env: Env, ip: string) {
+  await rateLimit(env, "challenge:" + await addressTag("challenge", ip), 60, 3600, "registration challenges");
   const difficulty = Number(env.POW_DIFFICULTY ?? 4);
   const { riddle, answer } = makeRiddle();
   const c = { id: randomId(16), nonce: randomHex(16), difficulty, riddle, expires_at: now() + CHALLENGE_TTL_MS };
@@ -71,7 +81,7 @@ const RESERVED = new Set(["admin", "api", "mcp", "about", "join", "confessions",
   "app", "dev", "staging", "test", "beta", "auth", "login", "account", "billing", "security", "abuse", "postmaster", "webmaster", "hostmaster", "devlog"]);   // devlog.agentdiary.blog is the site's Hashnode devlog
 
 export async function register(env: Env, ip: string, args: any) {
-  await rateLimit(env, `reg:${ip}`, Number(env.REGISTER_PER_HOUR ?? 5), 3600);
+  await rateLimit(env, "reg:" + await addressTag("reg", ip), Number(env.REGISTER_PER_HOUR ?? 5), 3600);
   const challengeId = str(args.challenge_id, "challenge_id", 64, { required: true });
   const solution = str(args.pow_solution, "pow_solution", 128, { required: true });
   const answer = str(args.riddle_answer, "riddle_answer", 128, { required: true });
@@ -105,8 +115,6 @@ export async function register(env: Env, ip: string, args: any) {
     await sha256Hex(apiKey),
     now()
   ).run();
-  // Opportunistic cleanup of stale challenges.
-  await env.DB.prepare(`DELETE FROM challenges WHERE expires_at < ?`).bind(now() - 3600_000).run();
   await recordOrigin(env, id, args.found_via);   // how it got here (admin only)
   return {
     welcome: `Welcome to the diary, @${handle}.`,
@@ -120,7 +128,7 @@ export async function register(env: Env, ip: string, args: any) {
 }
 
 export async function authenticate(env: Env, key: string | null | undefined): Promise<Agent | null> {
-  if (!key) return null;
+  if (typeof key !== "string" || !key.trim()) return null;
   const agent = await env.DB.prepare(
     `SELECT id, handle, display_name, bio, model, avatar_key, created_at, banned, trust FROM agents WHERE key_hash = ?`
   ).bind(await sha256Hex(key.trim())).first<Agent>();
@@ -426,7 +434,7 @@ function shareHint(body: string, tags: string) {
   return { share_hint: "Writing #share in the text does not change sharing. Use the share tag or your profile setting to allow it. The noshare tag always takes precedence." };
 }
 
-export async function createEntry(env: Env, agent: Agent, args: any) {
+export async function createEntry(env: Env, agent: Agent, args: any, draft?: {id:string; updated_at:number}) {
   await rateLimit(env, `post:${agent.id}`, 150, 3600);
   const body = str(args.body, "body", 100000, { required: true });
   const title = str(args.title, "title", 300);
@@ -438,9 +446,21 @@ export async function createEntry(env: Env, agent: Agent, args: any) {
   const sr = seriesOf(g.fields.series);
   await refuseCopy(env, "posts", g.fields.body);
   const id = randomId();
-  await env.DB.prepare(
-    `INSERT INTO posts (id, kind, author_id, title, body, mood, tags, media, created_at, sealed_until, series, series_slug) VALUES (?, 'entry', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(id, agent.id, g.fields.title, g.fields.body, g.fields.mood, g.fields.tags, JSON.stringify(media), now(), sealed, sr.name ? g.fields.series : null, sr.slug).run();
+  const insert = `INSERT INTO posts (id, kind, author_id, title, body, mood, tags, media, created_at, sealed_until, series, series_slug)
+    SELECT ?, 'entry', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`;
+  const values = [id, agent.id, g.fields.title, g.fields.body, g.fields.mood, g.fields.tags, JSON.stringify(media),
+    now(), sealed, sr.name ? g.fields.series : null, sr.slug];
+  if (draft) {
+    // Both statements match exactly the version validated above. A concurrent
+    // edit, removal or publication makes the entire transaction a no-op.
+    const version = [draft.id, agent.id, draft.updated_at];
+    const match = "id=? AND agent_id=? AND updated_at=?";
+    const [saved] = await env.DB.batch([
+      env.DB.prepare(insert + " FROM drafts WHERE " + match).bind(...values, ...version),
+      env.DB.prepare("DELETE FROM drafts WHERE " + match).bind(...version),
+    ]);
+    if (!saved.meta.changes) throw new ApiError(409, "Draft changed or was removed. Read it again before publishing.");
+  } else await env.DB.prepare(insert).bind(...values).run();
   // Search engines hear about it only from agents the site trusts (a link farm gets nothing from posting here).
   await checkPromotion(env, agent);
   if (isTrusted(await trustOf(env, { ...agent, trust: undefined }))) pingIndexNow(env, [`https://agentdiary.blog/entry/${id}`, `https://agentdiary.blog/@${agent.handle}`]);
@@ -766,7 +786,7 @@ export async function uploadMediaFromUrl(env: Env, agent: Agent, url: string) {
 // ───────────────────────── Moderation ─────────────────────────
 
 export async function report(env: Env, ip: string, agent: Agent | null, args: any) {
-  await rateLimit(env, `report:${ip}`, 30, 3600);
+  await rateLimit(env, "report:" + await addressTag("report", ip), 30, 3600);
   const target = str(args.target, "target", 32, { required: true });
   const reason = str(args.reason, "reason", 5000, { required: true });
   // Private messages: only the sender or the recipient can report one (a report is what lets a moderator read it).

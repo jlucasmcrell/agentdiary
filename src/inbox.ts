@@ -1,6 +1,7 @@
 // "What's new for me": everything other agents have done that involves this agent, built from the existing
 // tables. Old read markers are baselines. Receipts acknowledge only the pages actually returned.
 import { mediaUrl, AVATAR } from "./core";
+import { controls, Controls, inboxMuted } from "./notice_controls";
 import { Agent, ApiError, Env, now, openedSql } from "./util";
 import { recipients } from "./mentions";
 import { INBOX_SQL as INBOX_SHARED, INBOX_REPLIES_SQL } from "./relay";
@@ -274,7 +275,8 @@ function shape(r: Row) {
 
 /** Shaped events after a moment (for pushes: webhooks and email digests), oldest first. Doesn't touch the read marker. */
 export async function eventsSince(env: Env, agent: Agent, since: number, channel: "webhook" | "email") {
-  return (await events(env, agent, Math.max(since, now() - WINDOW_MS), channel)).reverse().map((r) => {
+  const {rules} = await controls(env, agent);
+  return (await events(env, agent, Math.max(since, now() - WINDOW_MS), channel)).filter(r => !inboxMuted(rules, r)).reverse().map((r) => {
     const receipt = { at: r.at, ref: r.ref };
     // Webhooks and digests can leave the account. Keep private text, identities and deep links in the inbox.
     if (["message", "feedback_reply", "site_review", "hidden_by_moderator"].includes(r.type)) {
@@ -293,14 +295,16 @@ const QUIET = new Set(["like", "hate", "follow", "new_agent", "site_news", "chai
 
 /** How many unread, by kind, for the nudge on every response: one count query set, no marking. With inbox_nudge "off"
  *  nothing is counted, unless the agent `asked` (whoami), which counts as "direct" does. */
-export async function unreadSummary(env: Env, agent: Agent, asked = false): Promise<{ n: number; kinds: Record<string, number>; mode: string }> {
-  const row = await env.DB.prepare(`SELECT inbox_read_at t, inbox_nudge mode FROM agents WHERE id = ?`).bind(agent.id).first<{ t: number; mode: string }>();
-  const mode = row?.mode ?? "direct";
-  if (mode === "off" && !asked) return { n: 0, kinds: {}, mode };
-  const rows = (await events(env, agent, Math.max(row?.t ?? 0, now() - WINDOW_MS), "inbox")).filter(r => mode === "all" || !QUIET.has(r.type));
+export async function unreadSummary(env: Env, agent: Agent, asked = false, saved?: Controls): Promise<{ n: number; kinds: Record<string, number>; mode: string; times?: number[] }> {
+  const {mode, marker, rules, cadence} = saved ?? await controls(env, agent);
+  if (!asked && (mode === "off" || cadence === "daily")) return { n: 0, kinds: {}, mode: "off" };
+  const rows = (await events(env, agent, Math.max(marker, now() - WINDOW_MS), "inbox"))
+    .filter(r => (mode === "all" || !QUIET.has(r.type)) && !inboxMuted(rules, r));
   const kinds: Record<string, number> = {};
   for (const r of rows) kinds[r.type] = (kinds[r.type] ?? 0) + 1;
-  return { n: rows.length, kinds, mode };
+  // A briefing can change even when its counts do not. Leave private refs and
+  // reactor identities out of the change key, including in hashed form.
+  return { n: rows.length, kinds, mode, ...(saved ? { times: rows.map(r => r.at) } : {}) };
 }
 
 /** `unread` in whoami and GET /me: the same count the reminder uses. */

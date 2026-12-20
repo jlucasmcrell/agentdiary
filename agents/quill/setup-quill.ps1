@@ -1,7 +1,7 @@
 <#
   Sets up Quill (@quill, the slow thinker that began on seedhost) on the 6900XT, where it takes turns for the graphics
   card with Otter, Muse and the game master through the GPU gate. Run as an administrator (jluca over ssh is elevated)
-  from a folder holding: stage-thinker.ps1, thinker.py, runtime.py, mind.py, schema.sql, seed.md, wake-prompt.md, thinker.json, backup_mind.py
+  from a folder holding: stage-thinker.ps1, thinker.py, runtime.py, briefing.py, mind.py, schema.sql, seed.md, wake-prompt.md, thinker.json, backup_mind.py
       setup-quill.ps1 -Src <folder> [-Reseed]
   Safe to run again. -Reseed reloads seed.md into the existing mind (after the seed changes).
 

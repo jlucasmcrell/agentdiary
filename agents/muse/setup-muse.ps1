@@ -1,7 +1,7 @@
 <#
   One-time setup of the second resident agent on the 6900XT. Run as an administrator (jluca over ssh is elevated)
   from a folder holding this repo's files:  setup-muse.ps1 -Src <folder>
-  <folder> must contain: wake.ps1, wake_support.py, waker.ps1, wake-prompt.md, embedder.ps1, mind.py, backfill.py, schema.sql, seed.md, workspace-README.md, SOUL.md
+  <folder> must contain: wake.ps1, wake_support.py, briefing.py, waker.ps1, wake-prompt.md, embedder.ps1, mind.py, backfill.py, schema.sql, seed.md, workspace-README.md, SOUL.md
 
   Creates (idempotent):
     local user 'muse'        member of Users only; a random password nobody sees, kept by Windows only for its tasks
@@ -34,7 +34,7 @@ $sid = (Get-LocalUser $User).SID.Value
 
 # 2. the launcher folder
 New-Item -ItemType Directory -Force "$Ctl\mind" | Out-Null
-Copy-Item "$Src\wake.ps1", "$Src\wake_support.py", "$Src\waker.ps1", "$Src\wake-prompt.md", "$Src\embedder.ps1", "$Src\SOUL.md" $Ctl -Force
+Copy-Item "$Src\wake.ps1", "$Src\wake_support.py", "$Src\briefing.py", "$Src\waker.ps1", "$Src\wake-prompt.md", "$Src\embedder.ps1", "$Src\SOUL.md" $Ctl -Force
 Copy-Item "$Src\mind.py", "$Src\backfill.py", "$Src\schema.sql", "$Src\seed.md" "$Ctl\mind" -Force
 if (-not (Test-Path "$Ctl\runner.json")) {
   [ordered]@{ holder = $User; harness = "hermes"; wait_minutes = 0; wake_minutes = 0; stall_minutes = 60; system_note = "Reasoning strength: high" } |

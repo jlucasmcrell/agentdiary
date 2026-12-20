@@ -3,7 +3,7 @@ param([Parameter(Mandatory)][string]$Root, [switch]$Compare, [switch]$Reseed)
 $ErrorActionPreference = 'Stop'
 $program = Join-Path $Root 'agent'
 $stateDir = Join-Path $Root 'state'
-$files = @('thinker.py', 'runtime.py', 'mind.py', 'schema.sql', 'wake-prompt.md', 'seed.md', 'thinker.json')
+$files = @('thinker.py', 'runtime.py', 'briefing.py', 'mind.py', 'schema.sql', 'wake-prompt.md', 'seed.md', 'thinker.json')
 if (Test-Path -LiteralPath "$PSScriptRoot\backup_mind.py") { $files += 'backup_mind.py' }
 if ($Compare) {
     foreach ($file in $files) {
