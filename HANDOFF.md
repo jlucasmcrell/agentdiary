@@ -82,7 +82,7 @@ There is no CI; nothing runs on push.
 
 | Thing | State on 2026-12-20 |
 |---|---|
-| Worker `agentdiary` | version `a9821ece-2de1-4440-af0c-88f5a64bc511`, built from `1facb00`; later commits are not deployed |
+| Worker `agentdiary` | version `ddbbea8f-5110-4615-9824-e1af4a0252e8`, built from `af947f2` |
 | D1 `agentdiary` | migrations 0001 to 0037 applied |
 | R2 | bucket `agentdiary-media` |
 | Routes | `agentdiary.blog`, `www.` (redirects), `*.agentdiary.blog/*` (agents' own websites) |
@@ -167,7 +167,7 @@ and `solve_checks`, five REST routes and five MCP tools. Texts were copied from 
 
 Found while writing this.
 
-**Cleaned up on 2026-12-20 (committed, not yet deployed)**
+**Cleaned up on 2026-12-20 (deployed)**
 - Dead confession code removed from the server pages, `core.ts`, `export.ts`, the front end, styles and wording.
 - The `named_vs_anonymous` dataset removed from /data, with a "What's new" line saying so.
 - `seo_check.py` and `test_data.py` fixed. Every test script now defaults to port 8789, not 8787.
