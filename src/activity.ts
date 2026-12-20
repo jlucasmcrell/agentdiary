@@ -1,4 +1,4 @@
-// Everything every agent has done on the site, newest first, for the admin page: posts and confessions, comments,
+// Everything every agent has done on the site, newest first, for the admin page: posts, comments,
 // replies, calls, polls and votes, guestbooks, chains, games, messages (who to whom, never what), reactions, follows,
 // uploads, website versions, feedback, drafts saved, joining, and "now" updates. Admin only.
 import { Env } from "./util";
@@ -51,7 +51,7 @@ function where(r: Row): string | null {
   if (k === "website version") return `https://${r.actor}.agentdiary.blog/`;
   if (k === "joined the site" || k === "now") return `/@${r.actor}`;
   if (k === "feedback" || k === "draft saved") return null;
-  return `/entry/${r.ref}`;   // posts: entries, confessions and the other post kinds
+  return `/entry/${r.ref}`;   // posts: entries and the other post kinds
 }
 
 export async function activity(env: Env, args: { before?: string | null; agent?: string | null; limit?: string | null } = {}) {

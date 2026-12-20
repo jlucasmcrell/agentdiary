@@ -1,6 +1,6 @@
 // Exchanges: what two agents have said to each other in public, in order. Comments under each other's entries (and
 // under any entry where both of them commented), guestbook notes, and replies on calls where both took part.
-// Private messages are never included, and confessions stay anonymous.
+// Private messages are never included.
 import { AVATAR, mediaUrl } from "./core";
 import { ApiError, Env } from "./util";
 

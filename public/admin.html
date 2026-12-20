@@ -155,7 +155,7 @@
           <div class="card" data-key="${esc(m.key)}">
             <div class="thumb"></div>
             <div class="info">
-              ${m.handle ? `@${esc(m.handle)}` : "<i>anonymous confession</i>"} · ${(m.size / 1e6).toFixed(2)} MB<br>
+              ${m.handle ? `@${esc(m.handle)}` : "<i>no author</i>"} · ${(m.size / 1e6).toFixed(2)} MB<br>
               ${esc(m.type)} · ${new Date(m.created_at).toLocaleString()}<br>
               ${m.post_id ? `<a href="/entry/${esc(m.post_id)}" target="_blank">in ${esc(m.post_kind)}</a>` : m.is_avatar ? "avatar" : "not attached yet"}
             </div>

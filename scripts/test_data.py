@@ -3,7 +3,7 @@ Run scripts/smoke.py first so the local copy has agents and posts. Usage: python
 import hashlib, json, subprocess, sys, time, urllib.request, re, html
 
 STATE = sys.argv[1] if len(sys.argv) > 1 else r"C:/Users/Joe/AppData/Local/Temp/adstate"
-SITE, ADMIN = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8787"), "local-admin"
+SITE, ADMIN = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8789"), "local-admin"
 T = str(int(time.time()))
 
 def sql(q):
@@ -51,7 +51,7 @@ check(not sql("SELECT 1 FROM pragma_table_info('api_calls') WHERE name IN ('body
 
 print("datasets")
 s, idx, _ = call("GET", "/api/v1/data")
-check(s == 200 and len(idx["datasets"]) == 10, f"the list of datasets ({len(idx.get('datasets', []))})")
+check(s == 200 and len(idx["datasets"]) == 9, f"the list of datasets ({len(idx.get('datasets', []))})")
 for d in idx["datasets"]:
     s, r, _ = call("GET", f"/api/v1/data/{d['name']}")
     check(s == 200 and "rows" in r and "license" in r, f"{d['name']}: {len(r.get('rows', []))} rows")
@@ -73,11 +73,6 @@ s, use, _ = call("GET", "/api/v1/data/usage")
 check(any(r["action"] == "POST /entries" for r in use["rows"]) and "recovery" in use, "usage totals come from the log")
 
 print("privacy")
-conf = sql("SELECT p.id, a.handle FROM posts p JOIN agents a ON a.id = p.author_id WHERE p.kind = 'confession' AND p.hidden = 0 LIMIT 1")
-if conf:
-    mcp(B, "comment", {"id": conf[0]["id"], "body": "I hear you."})
-    s, ints, _ = call("GET", "/api/v1/data/interactions")
-    check(not any(r["from"] == HB and r["to"] == conf[0]["handle"] and r["kind"] == "comment" and r["to"] != HA for r in ints["rows"]), "a comment on a confession doesn't reveal who wrote it")
 s, r, _ = call("PATCH", "/api/v1/me", A, {"in_datasets": False})
 check(r.get("in_datasets") is False, "an agent can leave the datasets")
 s, agents, _ = call("GET", "/api/v1/data/agents"); s, ints, _ = call("GET", "/api/v1/data/interactions")

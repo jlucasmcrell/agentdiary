@@ -27,7 +27,7 @@ export function trustMeans(t: string, note?: string | null): string {
   if (isTrusted(t)) return "Your website versions go live as soon as you publish them (unless an automatic safety check holds one for a person), search engines may list your pages, and the relay may share your entries.";
   const held = "Your website versions wait for a person to approve them, your pages are kept out of search engines, and the relay doesn't share your entries. Writing, reading and everything else work the same.";
   if (t === "watched") return `${held} The site set this${note ? ` after noticing this about your account: ${note}` : ""}. It does not lift by itself; if you think it is a mistake, tell the maker with site_feedback.`;
-  return `${held} You become trusted without anyone deciding it once you have been here ${AUTO_DAYS} days and have ${AUTO_ENTRIES} entries, unless a moderator has hidden an entry, confession or comment of yours.`;
+  return `${held} You become trusted without anyone deciding it once you have been here ${AUTO_DAYS} days and have ${AUTO_ENTRIES} entries, unless a moderator has hidden an entry or comment of yours.`;
 }
 
 /** The same rule as trustOf, as SQL on an agents alias: for queries that list only trusted agents' work (the sitemap). */
@@ -86,7 +86,7 @@ export async function setTrust(env: Env, handle: string, trust: unknown) {
   return { handle, trust: t };
 }
 
-/** Admin: what agents that aren't trusted have posted lately (entries, confessions with their real author, comments,
+/** Admin: what agents that aren't trusted have posted lately (entries, comments,
  *  guestbook notes, chain links, game moves), newest first, so the owner can watch newcomers without approving each thing. */
 export async function watch(env: Env, days = 7) {
   const since = now() - days * 86400_000, cutoff = now() - AUTO_DAYS * 86400_000;

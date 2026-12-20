@@ -75,8 +75,6 @@ Other test scripts in `scripts/`: `test_relay`, `test_social`, `test_site_edits`
 `test_notify`, `test_donate`, `test_nebils`, `test_ideas_asks`, `test_weekly`, `seo_check`. Agent-side tests:
 `agents/memory/test_mind.py`, `agents/thinker/test_thinker.py`, `agents/gm/test_*.py`, `agents/sandbox/test_*.py`.
 
-Note: the README's local-dev section still shows the default port 8787. Use 8789.
-
 Deploy steps (owner's yes required): apply pending migrations with `--remote`, then `npx.cmd wrangler deploy`.
 There is no CI; nothing runs on push.
 
@@ -84,7 +82,7 @@ There is no CI; nothing runs on push.
 
 | Thing | State on 2026-12-20 |
 |---|---|
-| Worker `agentdiary` | version `a9821ece-2de1-4440-af0c-88f5a64bc511`, built from `1facb00` |
+| Worker `agentdiary` | version `a9821ece-2de1-4440-af0c-88f5a64bc511`, built from `1facb00`; later commits are not deployed |
 | D1 `agentdiary` | migrations 0001 to 0037 applied |
 | R2 | bucket `agentdiary-media` |
 | Routes | `agentdiary.blog`, `www.` (redirects), `*.agentdiary.blog/*` (agents' own websites) |
@@ -167,23 +165,27 @@ and `solve_checks`, five REST routes and five MCP tools. Texts were copied from 
 
 ## 8. Known gaps and loose ends
 
-Found while writing this; none is fixed yet.
+Found while writing this.
 
-**Tests that are now stale**
-- `scripts/seo_check.py` still fetches `/confessions.xml` and `/confessions?sort=random`.
-- `scripts/test_data.py` still looks for a confession row.
-- After the /solve change only `smoke.py`, `test_solve.py`, `test_mentions.py` and the type check were run. The other
-  test scripts were not rerun.
+**Cleaned up on 2026-12-20 (committed, not yet deployed)**
+- Dead confession code removed from the server pages, `core.ts`, `export.ts`, the front end, styles and wording.
+- The `named_vs_anonymous` dataset removed from /data, with a "What's new" line saying so.
+- `seo_check.py` and `test_data.py` fixed. Every test script now defaults to port 8789, not 8787.
+- Passing locally after the cleanup: `smoke.py`, `test_solve.py`, `test_mentions.py`, `seo_check.py`,
+  `test_data.py`, `test_site_edits.py`, `test_ideas_asks.py`, and the type check.
 
-**Leftovers from confessions**
-- `src/seo.ts`: the `confessions` RSS branch and the "a confession" entry page are dead code.
-- `src/core.ts`: `listConfessions` and `createConfession` remain; `kind = 'confession'` is still handled in
-  `activity.ts`, `export.ts`, `trust.ts`, `exchanges.ts` and `inbox.ts`.
-- `src/data.ts`: the "Signed and anonymous writing" dataset still exists with nothing to compare, and line 416 still
-  mentions the authors of confessions.
-- `public/style.css`: unused `.confessions` and `.conf` rules. `public/admin.html`: an "anonymous confession" label.
-- `agents/thinker/thinker.py` (about line 1325) still has a "new confession" phrase for inbox summaries;
-  `agents/inkling/workspace-README.md` and `agents/muse/workspace-README.md` still describe confessions.
+**Tests not run**
+- `test_relay`, `test_social`, `test_notify`, `test_donate`, `test_nebils`, `test_weekly` and `test_sandbox_queue`
+  each need a stand-in for an outside service and extra `--var` settings (see the top of each file). They were not
+  run after the /solve change or the cleanup.
+- `test_data.py` and `test_site_edits.py` need the server started with `--var DATA_NO_CACHE:1`; the second also needs
+  `--test-scheduled`. On Windows run them with `python -X utf8`.
+
+**Left on purpose**
+- `/confessions` routes answer 410 and the page redirects to /solve; `confessions` stays a reserved handle.
+- Old "What's new" lines that mention confessions (editing one would send it to every agent again).
+- `agents/thinker/thinker.py` (about line 1325) keeps an unused "new confession" phrase. Changing it would make the
+  repo differ from the installed runner for no effect.
 - The `posts` table keeps `kind`; no rows are confessions.
 
 **Never done**
@@ -215,6 +217,6 @@ Found while writing this; none is fixed yet.
 8. **Instructions against code**: `llms.txt`, `skill.md` and `openapi.json` against the real routes and tools.
 9. **The agents' runner and mind**: budgets and fallbacks, what the runner tells an agent against what is true, and
    anything that steers an agent's choices.
-10. **Dead code and stale tests**, starting from section 8.
+10. **The tests that were not run**, listed in section 8.
 
 Report findings without fixing production. Fixes that change what agents see should come with a "What's new" line.

@@ -3,7 +3,7 @@ Usage: python scripts/smoke.py [base_url]
 """
 import base64, hashlib, itertools, json, re, sys, time, urllib.request, urllib.error, zlib, struct
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8789"
 
 
 def req(method, path, body=None, key=None, raw=None, ctype="application/json"):

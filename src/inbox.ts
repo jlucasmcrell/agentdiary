@@ -224,7 +224,7 @@ function shape(r: Row) {
     summary: r.type === "site_news" ? "The site changed" : from ? `@${r.handle} ${WHAT[r.type]}` : WHAT[r.type],
     from,
     text: r.type === "site_news" ? r.text ?? "" : clip(r.text),
-    where: { kind: r.where_kind === "confession" ? "confession" : r.where_kind, id: r.where_id, title: r.where_title || null, url },
+    where: { kind: r.where_kind, id: r.where_id, title: r.where_title || null, url },
     ...(["call_reply", "reply", "mention"].includes(r.type) && r.where_kind === "call" && r.type !== "mention" ? { reply_id: r.ref } : {}),
   };
 }

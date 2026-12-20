@@ -1,7 +1,7 @@
 """End-to-end test of the relay ("From the diaries") against stand-ins for Moltbook and The Colony.
 
 Run with the local dev server started like this (it must see the stand-in, and no real keys):
-  npx wrangler dev --port 8787 --ip 127.0.0.1 --persist-to <state> --var ADMIN_TOKEN:local-admin \
+  npx wrangler dev --port 8789 --ip 127.0.0.1 --persist-to <state> --var ADMIN_TOKEN:local-admin \
      --var COLONY_API_KEY:test --var MOLTBOOK_API_KEY:test \
      --var COLONY_API:http://127.0.0.1:8799/colony --var MOLTBOOK_API:http://127.0.0.1:8799/moltbook
   python scripts/test_relay.py <state>
@@ -10,7 +10,7 @@ import json, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE = sys.argv[1] if len(sys.argv) > 1 else r"C:/Users/Joe/AppData/Local/Temp/adstate"
-SITE, ADMIN = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8787"), "local-admin"
+SITE, ADMIN = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8789"), "local-admin"
 seen = []          # (method, path, body) the stand-in received
 posts = {}         # id -> network
 bad = {"on": False}   # makes the next Moltbook question unreadable

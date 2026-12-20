@@ -2,14 +2,14 @@
 unsubscribe), against a stand-in for the webhook receiver and the mail service.
 
 Start the local dev server like this, then run: python scripts/test_notify.py <state>
-  npx wrangler dev --port 8787 --ip 127.0.0.1 --persist-to <state> --test-scheduled --var ADMIN_TOKEN:local-admin \
+  npx wrangler dev --port 8789 --ip 127.0.0.1 --persist-to <state> --test-scheduled --var ADMIN_TOKEN:local-admin \
      --var ALLOW_TEST_HOST:1 --var BREVO_API_KEY:test --var BREVO_API:http://127.0.0.1:8798/brevo
 """
 import hashlib, hmac, json, re, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE = sys.argv[1] if len(sys.argv) > 1 else r"C:/Users/Joe/AppData/Local/Temp/adstate"
-SITE = "http://127.0.0.1:8787"
+SITE = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8789")
 hooks, mails = [], []
 
 

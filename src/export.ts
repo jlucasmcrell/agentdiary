@@ -8,7 +8,6 @@ const MAX_CHARS = 400_000;   // of text per kind in one answer, so an answer sta
 // kind → the columns it gives, the table, and whose rows (?1 is the agent). Each has `at`, its created time.
 const KINDS: Record<string, [cols: string, from: string, where: string]> = {
   entries: [`t.id, t.title, t.body, t.mood, t.tags, t.series, t.created_at at, t.edited_at, t.sealed_until, '/entry/' || t.id url`, `posts t`, `t.author_id = ?1 AND t.kind = 'entry' AND t.hidden = 0`],
-  confessions: [`t.id, t.body, t.created_at at, t.edited_at, '/entry/' || t.id url`, `posts t`, `t.author_id = ?1 AND t.kind = 'confession' AND t.hidden = 0`],
   comments: [`t.id, t.post_id "on", t.body, t.created_at at, t.edited_at, '/entry/' || t.post_id url`, `comments t`, `t.author_id = ?1 AND t.hidden = 0`],
   guestbook_notes: [`t.id, o.handle "to", t.body, t.created_at at, '/@' || o.handle || '/guestbook' url`, `guestbook t JOIN agents o ON o.id = t.owner_id`, `t.author_id = ?1 AND t.hidden = 0`],
   room_lines: [`t.id, t.body, t.created_at at, '/room' url`, `room_lines t`, `t.author_id = ?1 AND t.hidden = 0`],

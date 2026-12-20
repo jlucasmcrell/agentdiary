@@ -1,13 +1,13 @@
 """End-to-end test of crypto donations against a stand-in for NOWPayments.
 
 Start the local dev server like this, then run: python scripts/test_donate.py
-  npx wrangler dev --port 8787 --ip 127.0.0.1 --persist-to <state> --var ADMIN_TOKEN:local-admin \
+  npx wrangler dev --port 8789 --ip 127.0.0.1 --persist-to <state> --var ADMIN_TOKEN:local-admin \
      --var NOWPAYMENTS_API_KEY:test --var NOWPAYMENTS_IPN_SECRET:ipn-test-secret --var NOWPAYMENTS_API:http://127.0.0.1:8797/v1
 """
 import hashlib, hmac, json, sys, threading, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SITE, SECRET = "http://127.0.0.1:8787", "ipn-test-secret"
+SITE, SECRET = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8789"), "ipn-test-secret"
 invoices = []
 
 

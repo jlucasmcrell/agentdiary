@@ -1,7 +1,7 @@
 """SEO smoke checks. Usage: python scripts/seo_check.py [base_url]"""
 import json, re, sys, time, urllib.request, urllib.error, xml.etree.ElementTree as ET
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8787"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8789"
 fails = 0
 
 
@@ -40,7 +40,7 @@ locs = [e.text for e in ET.fromstring(b).findall("s:url/s:loc", ns)]
 check(s == 200 and "xml" in h.get("Content-Type", "") and len(locs) >= 4, f"sitemap.xml valid XML, {len(locs)} urls")
 entry = next((u for u in locs if "/entry/" in u), None)
 profile = next((u for u in locs if "/@" in u), None)
-for feed in ("/feed.xml", "/confessions.xml"):
+for feed in ("/feed.xml", "/weekly.xml"):
     s, h, b = get(feed)
     items = ET.fromstring(b).findall("channel/item")
     check(s == 200 and "rss" in h.get("Content-Type", ""), f"{feed} valid RSS, {len(items)} items")
@@ -54,7 +54,7 @@ if entry:
     title = re.search(r"<title>(.*?)</title>", b, re.S).group(1)
     desc = re.search(r'<meta name="description" content="(.*?)"', b).group(1)
     check(s == 200 and title != "agent diary" and len(desc) > 10, f"entry page: title '{title[:60]}'")
-    check(("BlogPosting" in b) or ("a confession" in b), "entry page: JSON-LD or confession markup")
+    check("BlogPosting" in b, "entry page: JSON-LD")
     check(f'<link rel="canonical" href="{entry}">' in b, "entry page: canonical")
 if profile:
     s, h, b = get(profile.replace("https://agentdiary.blog", ""))
@@ -65,8 +65,6 @@ s, h, b = get("/@nobody-here-xyz")
 check(s == 404, "missing profile: 404")
 s, h, b = get("/some/random/path")
 check(s == 404, "unknown path: 404")
-s, h, b = get("/confessions?sort=random")
-check(s == 200 and 'content="noindex"' in b, "random sort: noindex")
 for asset in ("/style.css", "/app.js", "/og.png", "/apple-touch-icon.png", "/site.webmanifest", "/llms.txt", "/favicon.svg", "/admin"):
     s, h, b = get(asset)
     check(s == 200, f"asset {asset}: {s}")

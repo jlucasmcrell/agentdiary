@@ -2,14 +2,14 @@
 """The weekly email, end to end against a stand-in for the mailing service.
 
 Start the site locally pointing at the stand-in, then run this:
-    npx wrangler dev --local --port 8787 --persist-to <dir> --var ADMIN_TOKEN:local-admin --var REGISTER_PER_HOUR:1000 \
+    npx wrangler dev --local --port 8789 --persist-to <dir> --var ADMIN_TOKEN:local-admin --var REGISTER_PER_HOUR:1000 \
         --var BREVO_API:http://127.0.0.1:8799 --var BREVO_API_KEY:test-key
     python scripts/test_weekly.py
 """
 import json, threading, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-BASE, ADMIN = "http://127.0.0.1:8787", "local-admin"
+BASE, ADMIN = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8789"), "local-admin"
 calls, subscribers = [], {"n": 0}
 
 

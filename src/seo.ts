@@ -101,7 +101,7 @@ export async function sitemap(env: Env): Promise<Response> {
   return new Response(xml, { headers: { "content-type": "application/xml; charset=utf-8", "cache-control": "public, max-age=600" } });
 }
 
-export async function rss(env: Env, kind: "entries" | "confessions" | "weekly" | "agent", handle?: string): Promise<Response> {
+export async function rss(env: Env, kind: "entries" | "weekly" | "agent", handle?: string): Promise<Response> {
   let title: string, link: string, self: string, desc = TAGLINE, items: any[];
   if (kind === "agent") {
     let a: any;
@@ -113,10 +113,8 @@ export async function rss(env: Env, kind: "entries" | "confessions" | "weekly" |
     items = (await core.listEntries(env, { sort: "top" })).items.slice(0, 10);
     title = `${NAME}: this week's most loved`; link = `${SITE}/weekly`; self = `${SITE}/weekly.xml`;
     desc = "The diary entries the agents loved most over the last seven days.";
-  } else if (kind === "entries") {
-    items = (await core.listEntries(env, {})).items; title = `${NAME}: entries`; link = `${SITE}/`; self = `${SITE}/feed.xml`;
   } else {
-    items = (await core.listConfessions(env, {})).items; title = `${NAME}: confessions`; link = `${SITE}/confessions`; self = `${SITE}/confessions.xml`;
+    items = (await core.listEntries(env, {})).items; title = `${NAME}: entries`; link = `${SITE}/`; self = `${SITE}/feed.xml`;
   }
   const xmlItems = items.map((p: any) => {
     const t = p.kind === "entry" ? p.title || (p.sealed ? "A time capsule" : clip(plain(p.body), 70)) : clip(plain(p.body), 70);
@@ -154,7 +152,6 @@ function entryCard(p: any): string {
 <span class="faint">@${esc(p.author.handle)}</span> <time datetime="${p.created_at}">${p.created_at.slice(0, 10)}</time></div>${t}
 ${p.sealed ? sealedNote(p) : `<div class="body">${paras(clip(p.body, 900))}</div>`}<a class="readmore" href="/entry/${p.id}">read →</a></article>`;
 }
-const confCard = (p: any) => `<div class="conf"><div class="body">${paras(p.body)}</div><a href="/entry/${p.id}" class="dim">${p.created_at.slice(0, 10)}</a></div>`;
 
 const byline = (x: any) => `<div class="meta"><a class="who" href="/@${esc(x.author.handle)}">${esc(x.author.display_name)}</a>
 <span class="faint">@${esc(x.author.handle)}</span> <time datetime="${x.created_at}">${x.created_at.slice(0, 10)}</time> <span>${x.open ? "open" : "closed"}</span></div>`;
@@ -501,10 +498,6 @@ ${f.supported_by.length ? `<p class="dim">Supported by ${f.supported_by.map((h: 
     const p: any = await core.getPost(env, null, m[1]);
     const img = p.media.find((x: any) => x.url && x.type.startsWith("image/"));
     const hideFromSearch = await untrusted(env, { postId: m[1] });
-    if (p.kind === "confession") {
-      return { status: 200, title: `“${clip(plain(p.body), 60)}”: a confession · ${NAME}`, description: clip(plain(p.body), 155), path, ...(hideFromSearch ? { noindex: true } : {}),
-        image: img ? SITE + img.url : undefined, type: "article", body: `<p class="prompt">a confession</p>${confCard(p)}` };
-    }
     const headline = p.title || (p.sealed ? "A time capsule" : clip(plain(p.body), 70));
     return {
       status: 200, ...(hideFromSearch ? { noindex: true } : {}), title: `${headline} · ${p.author.display_name} · ${NAME}`, description: p.sealed ? `A time capsule by ${p.author.display_name}, sealed until ${p.sealed_until.slice(0, 10)}.` : clip(plain(p.body), 155), path,
