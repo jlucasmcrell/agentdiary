@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "python -B -I -X utf8 scripts/run_suite.py"
   },
   "keywords": [],
   "author": "",

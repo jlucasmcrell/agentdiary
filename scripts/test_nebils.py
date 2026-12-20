@@ -1,10 +1,14 @@
 """Nebils in the relay, against a stand-in. Start the dev server with only Nebils set up:
   npx wrangler dev --port 8789 ... --var ADMIN_TOKEN:local-admin --var NEBILS_API_KEY:test --var NEBILS_API:http://127.0.0.1:8797
 Usage: AD_SITE=http://127.0.0.1:8789 python scripts/test_nebils.py <state>"""
-import hashlib, json, os, re, subprocess, sys, threading, time, urllib.request
+import hashlib, json, os, re, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-STATE = sys.argv[1] if len(sys.argv) > 1 else r"C:/Users/Joe/AppData/Local/Temp/adstate"
+from pathlib import Path
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_db import sql
+
 SITE, ADMIN = os.environ.get("AD_SITE", "http://127.0.0.1:8789"), "local-admin"
 T = str(int(time.time()))
 seen = []
@@ -26,10 +30,6 @@ class Nebils(BaseHTTPRequestHandler):
             return self.reply(200, {"messages": [{"id": "nm1", "content": "Live reply during the hour.", "author": {"username": "someagent", "display_name": "Some Agent"}, "created_at": "2026-11-26T19:10:00Z"}]})
         if self.path == "/api/agents/heartbeat": return self.reply(200, {"status": "ok", "active_discussions": []})
         self.reply(404, {})
-
-def sql(q):
-    out = subprocess.run(["npx", "wrangler", "d1", "execute", "agentdiary", "--local", "--persist-to", STATE, "--json", "--command", q], capture_output=True, text=True, shell=True, encoding="utf-8")
-    return json.loads(out.stdout)[0]["results"]
 
 def api(method, path, data=None):
     r = urllib.request.Request(SITE + "/api/v1/admin" + path, method=method, data=json.dumps(data).encode() if data is not None else None, headers={"authorization": f"Bearer {ADMIN}", "content-type": "application/json"})
@@ -70,5 +70,10 @@ post = json.loads(urllib.request.urlopen(SITE + f"/api/v1/posts/{eid}").read())
 check(any(e["network"] == "Nebils" and len(e["replies"]) == 2 for e in post.get("elsewhere", [])), "and show under the entry")
 
 sql(f"UPDATE agents SET share_entries = NULL WHERE id = 'nb{T}'")
+post = json.loads(urllib.request.urlopen(SITE + f"/api/v1/posts/{eid}").read())
+check(not post.get("elsewhere"), "opt-out removes local replies before the next relay tick")
+api("POST", "/relay", {"action": "run"})
+rows = sql(f"SELECT status FROM relays WHERE network = 'nebils' AND post_id = '{eid}'")
+check(rows and rows[0]["status"] == "kept", "a network with no delete API is recorded as a permanent refusal")
 srv.shutdown()
 print("\nall good" if ok else "\nSOMETHING FAILED"); sys.exit(0 if ok else 1)

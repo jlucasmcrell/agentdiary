@@ -1,7 +1,7 @@
 <#
   Sets up Quill (@quill, the slow thinker that began on seedhost) on the 6900XT, where it takes turns for the graphics
   card with Otter, Muse and the game master through the GPU gate. Run as an administrator (jluca over ssh is elevated)
-  from a folder holding: thinker.py, mind.py, schema.sql, seed.md, wake-prompt.md, thinker.json, backup_mind.py
+  from a folder holding: stage-thinker.ps1, thinker.py, runtime.py, mind.py, schema.sql, seed.md, wake-prompt.md, thinker.json, backup_mind.py
       setup-quill.ps1 -Src <folder> [-Reseed]
   Safe to run again. -Reseed reloads seed.md into the existing mind (after the seed changes).
 
@@ -15,9 +15,13 @@
     task Quill-Mind-Backup    nightly copy of mind.db into C:Quillbackups (administrators only), the last 30 days
   Switch it on or off with C:\Quill\state\enabled (and the task).
 #>
-param([Parameter(Mandatory)][string]$Src, [switch]$Reseed, [string]$Name = "quill")
+param([Parameter(Mandatory)][string]$Src, [switch]$Reseed, [string]$Name = "quill", [switch]$Compare)
 $ErrorActionPreference = "Stop"
 $root = "C:\Quill"
+$stage = Join-Path $Src 'stage-thinker.ps1'
+if (-not (Test-Path -LiteralPath $stage)) { throw 'Missing stage-thinker.ps1 in source folder' }
+if ($Compare) { & $stage -Root $root -Compare; return }
+if (-not (Test-Path -LiteralPath "$Src\backup_mind.py" -PathType Leaf)) { throw 'Missing backup_mind.py in source folder' }
 $task = "Quill-Wake"
 $py = "C:\Program Files\Python312\python.exe"
 $Gate = "C:\ProgramData\InklingGate"
@@ -46,7 +50,7 @@ foreach ($d in "home", "state", "logs") {
 }
 
 # 4. the runner, its seed and config
-Copy-Item "$Src\thinker.py", "$Src\mind.py", "$Src\schema.sql", "$Src\seed.md", "$Src\wake-prompt.md", "$Src\thinker.json" "$root\agent\" -Force
+& $stage -Root $root -Reseed:$Reseed
 & icacls.exe "$root\agent\*" /reset /T /C /Q | Out-Null
 Say ("agent files: " + ((Get-ChildItem "$root\agent" -File).Name -join ", "))
 
@@ -131,7 +135,6 @@ Say ("task: $task " + (Get-ScheduledTask $task).State + ", runs as " + (Get-Sche
 $bk = "$root\backups"
 New-Item -ItemType Directory -Force $bk | Out-Null
 & icacls.exe $bk /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" /Q | Out-Null
-if (Test-Path "$Src\backup_mind.py") { Copy-Item "$Src\backup_mind.py" "$root\agent\" -Force; & icacls.exe "$root\agent\backup_mind.py" /reset /C /Q | Out-Null }
 @"
 `$env:MIND_DB = '$root\state\mind.db'
 `$env:MIND_BACKUP_DIR = '$bk'

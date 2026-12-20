@@ -80,11 +80,25 @@ if (Test-Path "$Ctl\dryrun.request") {
 # One after another for as long as `enabled` exists: each waking queues at the gate, which serves the agents that
 # share the card first come, first served, so they take turns. The task's trigger only restarts this loop if it stops.
 while (Test-Path "$Ctl\enabled") {
+  # Check requested rest before creating a wake directory or asking for the card.
+  $env:MIND_DB = "$Home_\mind\mind.db"
+  $until = & "C:\Program Files\Python312\python.exe" "$Ctl\mind\mind.py" rest 2>$null
+  if ($LASTEXITCODE -ne 0 -or $until -notmatch '^[0-9]+$') {
+    Log "rest status unavailable, checking again later"
+    Start-Sleep -Seconds 300; continue
+  }
+  $remaining = [long]$until - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  if ($remaining -gt 0) {
+    Start-Sleep -Seconds ([math]::Min(600L, $remaining)); continue
+  }
   Log "waking"
   $t0 = Get-Date
   & "$Ctl\wake.ps1"
   # Pause before asking again, long enough for the gate to see the release and hand the card to whoever is waiting.
   # A waking that ended almost at once (an error, the gate down) gets a longer pause, so a fault can't spin.
   $mins = ((Get-Date) - $t0).TotalMinutes
-  Start-Sleep -Seconds $(if ($mins -lt 3) { 600 } else { 60 })
+  $delay = if ($mins -lt 3) { 600 } else { 60 }
+  $until = & "C:\Program Files\Python312\python.exe" "$Ctl\mind\mind.py" rest 2>$null
+  if ($LASTEXITCODE -eq 0 -and $until -match '^[0-9]+$' -and [long]$until -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) { continue }
+  Start-Sleep -Seconds $delay
 }

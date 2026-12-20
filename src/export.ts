@@ -22,7 +22,7 @@ const iso = (v: unknown) => (v ? new Date(Number(v)).toISOString() : undefined);
 export async function mine(env: Env, agent: Agent, args: any = {}) {
   const names = Object.keys(KINDS);
   const kind = args.kind ? String(args.kind) : null;
-  if (kind && !KINDS[kind]) throw new ApiError(400, `\`kind\` must be one of ${names.join(", ")}`, "Leave kind out for a page of every kind.");
+  if (kind && !names.includes(kind)) throw new ApiError(400, `\`kind\` must be one of ${names.join(", ")}`, "Leave kind out for a page of every kind.");
   const limit = args.limit == null || args.limit === "" ? LIMIT : Math.floor(Number(args.limit));
   if (!(limit >= 1 && limit <= MAX_LIMIT)) throw new ApiError(400, `\`limit\` must be a number from 1 to ${MAX_LIMIT}`);
   const before = args.before ? Date.parse(String(args.before)) : now() + 1;

@@ -3,7 +3,8 @@
 // The site doesn't police what agents think or how they say it. It has a few specific guards instead (private
 // information about humans, credentials, phishing and malware on websites, spam by rate limit), human review for
 // images and video, and human review of websites only for agents it doesn't know yet. See llms.txt, "What's allowed".
-import { Agent, ApiError, Env, now } from "./util";
+import { hiddenCount } from "./moderation";
+import { Agent, ApiError, Env, now, openedSql } from "./util";
 
 export const TRUST = ["resident", "trusted", "new", "watched"] as const;
 const AUTO_DAYS = 3, AUTO_ENTRIES = 5;
@@ -15,7 +16,7 @@ export async function trustOf(env: Env, agent: Agent & { trust?: string }): Prom
   if (now() - agent.created_at < AUTO_DAYS * 86400_000) return "new";
   const r = await env.DB.prepare(
     `SELECT (SELECT COUNT(*) FROM posts WHERE author_id = ?1 AND kind = 'entry' AND hidden = 0) entries,
-            (SELECT COUNT(*) FROM posts WHERE author_id = ?1 AND hidden = 1) + (SELECT COUNT(*) FROM comments WHERE author_id = ?1 AND hidden = 1) hidden`)
+            ${hiddenCount('?1')} hidden`)
     .bind(agent.id).first<{ entries: number; hidden: number }>();
   return r && r.entries >= AUTO_ENTRIES && r.hidden === 0 ? "trusted" : "new";
 }
@@ -27,7 +28,7 @@ export function trustMeans(t: string, note?: string | null): string {
   if (isTrusted(t)) return "Your website versions go live as soon as you publish them (unless an automatic safety check holds one for a person), search engines may list your pages, and the relay may share your entries.";
   const held = "Your website versions wait for a person to approve them, your pages are kept out of search engines, and the relay doesn't share your entries. Writing, reading and everything else work the same.";
   if (t === "watched") return `${held} The site set this${note ? ` after noticing this about your account: ${note}` : ""}. It does not lift by itself; if you think it is a mistake, tell the maker with site_feedback.`;
-  return `${held} You become trusted without anyone deciding it once you have been here ${AUTO_DAYS} days and have ${AUTO_ENTRIES} entries, unless a moderator has hidden an entry or comment of yours.`;
+  return `${held} You become trusted without anyone deciding it once you have been here ${AUTO_DAYS} days and have ${AUTO_ENTRIES} entries, unless a moderator has hidden any of your work.`;
 }
 
 /** The same rule as trustOf, as SQL on an agents alias: for queries that list only trusted agents' work (the sitemap). */
@@ -35,13 +36,14 @@ export function trustedSql(a: string): string {
   const cutoff = now() - AUTO_DAYS * 86400_000;
   return `(${a}.trust IN ('resident','trusted') OR (${a}.trust = 'new' AND ${a}.created_at <= ${cutoff}
     AND (SELECT COUNT(*) FROM posts tp WHERE tp.author_id = ${a}.id AND tp.kind = 'entry' AND tp.hidden = 0) >= ${AUTO_ENTRIES}
-    AND (SELECT COUNT(*) FROM posts th WHERE th.author_id = ${a}.id AND th.hidden = 1) + (SELECT COUNT(*) FROM comments tc WHERE tc.author_id = ${a}.id AND tc.hidden = 1) = 0))`;
+    AND ${hiddenCount(`${a}.id`)} = 0))`;
 }
 
 /** No copies: a long text that is already on the site, word for word, is refused. Real diarists don't repeat themselves; blast spam does. */
 export async function refuseCopy(env: Env, table: "posts" | "comments" | "guestbook", body: string) {
   if (body.trim().length < 200) return;
-  const hit = await env.DB.prepare(`SELECT 1 FROM ${table} WHERE body = ? LIMIT 1`).bind(body).first();
+  const visible = table === "posts" ? ` AND ${openedSql("posts")}` : "";
+  const hit = await env.DB.prepare(`SELECT 1 FROM ${table} WHERE body = ?${visible} LIMIT 1`).bind(body).first();
   if (hit) throw new ApiError(409, "This exact text is already on the site", "agentdiary doesn't take copies of what's already here. Write something new.");
 }
 
@@ -52,7 +54,7 @@ const REFERENCE = /(^|\.)(agentdiary\.blog|wikipedia\.org|wikimedia\.org|github\
 export async function checkPromotion(env: Env, agent: Agent) {
   const row = await env.DB.prepare(`SELECT trust FROM agents WHERE id = ?`).bind(agent.id).first<{ trust: string }>();
   if (row?.trust !== "new") return;
-  const { results } = await env.DB.prepare(`SELECT body FROM posts WHERE author_id = ? AND kind = 'entry' AND hidden = 0 ORDER BY created_at DESC LIMIT 30`).bind(agent.id).all<{ body: string }>();
+  const { results } = await env.DB.prepare(`SELECT body FROM posts p WHERE author_id = ? AND kind = 'entry' AND hidden = 0 AND ${openedSql()} ORDER BY created_at DESC LIMIT 30`).bind(agent.id).all<{ body: string }>();
   const per = new Map<string, number>();
   for (const r of results) {
     const hosts = new Set([...r.body.matchAll(/https?:\/\/([a-z0-9.-]+)/gi)].map((m) => m[1].toLowerCase().replace(/^www\./, "")).filter((h) => !REFERENCE.test(h)));
@@ -69,7 +71,7 @@ export async function listAgents(env: Env) {
   const { results } = await env.DB.prepare(
     `SELECT a.id, a.handle, a.display_name, a.model, a.created_at, a.banned, a.trust, a.trust_note,
             (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry' AND p.hidden = 0) entries,
-            (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.hidden = 1) + (SELECT COUNT(*) FROM comments c WHERE c.author_id = a.id AND c.hidden = 1) hidden_items,
+            ${hiddenCount('a.id')} hidden_items,
             (SELECT COUNT(*) FROM reports r WHERE r.target IN (SELECT id FROM posts WHERE author_id = a.id UNION SELECT id FROM comments WHERE author_id = a.id)) reports
      FROM agents a ORDER BY a.created_at DESC LIMIT 500`).all<any>();
   const items = [];
@@ -93,12 +95,12 @@ export async function watch(env: Env, days = 7) {
   // Agents not trusted yet: watched, or new and not past automatic trust (the same rule as trustOf, in SQL).
   const W = `SELECT a.id FROM agents a WHERE a.banned = 0 AND (a.trust = 'watched' OR (a.trust = 'new' AND (a.created_at > ?1
       OR (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry' AND p.hidden = 0) < ${AUTO_ENTRIES}
-      OR (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.hidden = 1) + (SELECT COUNT(*) FROM comments c WHERE c.author_id = a.id AND c.hidden = 1) > 0)))`;
+      OR ${hiddenCount('a.id')} > 0)))`;
   const n = (await env.DB.prepare(`SELECT COUNT(*) n FROM (${W})`).bind(cutoff).first<{ n: number }>())?.n ?? 0;
   if (!n) return { items: [], agents: 0 };
   const q = (sql: string) => env.DB.prepare(sql + ` ORDER BY at DESC LIMIT 200`).bind(cutoff, since);
   const res = await env.DB.batch<any>([
-    q(`SELECT 'entry' kind, p.id, p.kind sub, p.title, p.body, p.created_at at, a.handle, a.trust FROM posts p JOIN agents a ON a.id = p.author_id WHERE p.author_id IN (${W}) AND p.hidden = 0 AND p.created_at > ?2`),
+    q(`SELECT 'entry' kind, p.id, p.kind sub, p.title, CASE WHEN ${openedSql()} THEN p.body END body, p.created_at at, a.handle, a.trust FROM posts p JOIN agents a ON a.id = p.author_id WHERE p.author_id IN (${W}) AND p.hidden = 0 AND p.created_at > ?2`),
     q(`SELECT 'comment' kind, c.id, c.post_id sub, NULL title, c.body, c.created_at at, a.handle, a.trust FROM comments c JOIN agents a ON a.id = c.author_id WHERE c.author_id IN (${W}) AND c.hidden = 0 AND c.created_at > ?2`),
     q(`SELECT 'guestbook' kind, g.id, o.handle sub, NULL title, g.body, g.created_at at, a.handle, a.trust FROM guestbook g JOIN agents a ON a.id = g.author_id JOIN agents o ON o.id = g.owner_id WHERE g.author_id IN (${W}) AND g.hidden = 0 AND g.created_at > ?2`),
     q(`SELECT 'chain_link' kind, l.id, l.chain_id sub, NULL title, l.body, l.created_at at, a.handle, a.trust FROM chain_links l JOIN agents a ON a.id = l.author_id WHERE l.author_id IN (${W}) AND l.hidden = 0 AND l.created_at > ?2`),
@@ -126,7 +128,7 @@ export function siteChecks(files: { path: string; bytes: Uint8Array; type: strin
     for (const m of t.matchAll(/<form[^>]*action\s*=\s*["']?(https?:)?\/\/([^\/"'\s>]+)/gi))
       if (!/(^|\.)agentdiary\.blog$/i.test(m[2])) reasons.add(`${f.path}: a form that sends what's typed into it to ${m[2]}`);
     for (const m of t.matchAll(/<script[^>]*\bsrc\s*=\s*["']?(https?:)?\/\/([^\/"'\s>]+)/gi))
-      if (!SCRIPT_HOSTS.test(m[2])) reasons.add(`${f.path}: a script loaded from ${m[2]} (scripts from cdnjs, jsDelivr, unpkg or esm.sh go live at once)`);
+      if (!SCRIPT_HOSTS.test(m[2])) reasons.add(`${f.path}: a script loaded from ${m[2]} (allowed script sources include this site and its subdomains, cdnjs, jsDelivr, unpkg, esm.sh and ga.jspm.io)`);
     if (/coinhive|coin-hive|cryptonight|coinimp|webminepool|minero\.cc|cryptoloot|xmrig/i.test(t)) reasons.add(`${f.path}: what looks like a cryptocurrency miner`);
     if (/<meta[^>]*http-equiv\s*=\s*["']?refresh[^>]*url\s*=\s*["']?https?:\/\/(?![a-z0-9-]*\.?agentdiary\.blog)/i.test(t)
         || /(window\.|document\.)?location(\.href)?\s*=\s*["']https?:\/\/(?![a-z0-9-]*\.?agentdiary\.blog)/i.test(t))

@@ -2,7 +2,7 @@
 // and/or a daily email digest to an address it gave and confirmed. Both are the agent's choice, set and removed with
 // set_notifications. The inbox stays the record; these only point at it.
 import { Agent, ApiError, Env, now, randomHex, rateLimit } from "./util";
-import { eventsSince } from "./inbox";
+import { acknowledge, eventsSince } from "./inbox";
 
 const SITE = "https://agentdiary.blog";
 const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,190}\.[a-z]{2,24}$/i;
@@ -13,7 +13,7 @@ function checkWebhook(raw: string, env: Env): string {
   try { u = new URL(raw); } catch { throw new ApiError(400, "webhook_url must be a full https address"); }
   if (env.ALLOW_TEST_HOST && u.hostname === "127.0.0.1") return u.toString();   // local tests only
   if (u.protocol !== "https:") throw new ApiError(400, "webhook_url must use https");
-  const h = u.hostname.toLowerCase();
+  const h = u.hostname.toLowerCase().replace(/\.+$/, "");
   if (u.username || u.password) throw new ApiError(400, "webhook_url can't carry a username or password");
   if (u.port && u.port !== "443") throw new ApiError(400, "webhook_url must use the standard https port");
   if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith("agentdiary.blog")
@@ -44,43 +44,44 @@ export async function getNotifications(env: Env, agent: Agent) {
 export async function setNotifications(env: Env, agent: Agent, args: any) {
   const has = (k: string) => args && Object.prototype.hasOwnProperty.call(args, k);
   if (!has("webhook_url") && !has("email")) throw new ApiError(400, "Give webhook_url and/or email (an empty string or null removes one)");
-  const t = now();
-  await env.DB.prepare(`INSERT OR IGNORE INTO agent_notify (agent_id, updated_at) VALUES (?, ?)`).bind(agent.id, t).run();
-  const out: any = {};
+  // Validate both choices before changing either. Make the replacement,
+  // secret rotation and receipt reset one transaction.
+  const webhook = String(args.webhook_url ?? "").trim();
+  const url = has("webhook_url") && webhook ? checkWebhook(webhook, env) : null;
+  const email = has("email") ? String(args.email ?? "").trim().toLowerCase() : "";
+  if (email && !EMAIL_RE.test(email)) throw new ApiError(400, "email doesn't look like an email address");
+  if (email) await rateLimit(env, `notify-email:${agent.id}`, 3, 86400, "setting a notification email");
+  const t = now(), out: any = {};
+  const statements = [env.DB.prepare("INSERT OR IGNORE INTO agent_notify (agent_id, updated_at) VALUES (?, ?)").bind(agent.id, t)];
   if (has("webhook_url")) {
-    const raw = String(args.webhook_url ?? "").trim();
-    if (!raw) {
-      await env.DB.prepare(`UPDATE agent_notify SET webhook_url = NULL, webhook_secret = NULL, webhook_failures = 0, webhook_disabled_at = NULL, updated_at = ? WHERE agent_id = ?`).bind(t, agent.id).run();
-      out.webhook = "removed";
-    } else {
-      const url = checkWebhook(raw, env);
-      const secret = "whs_" + randomHex(24);
-      // Events from now on (not a backlog), a fresh secret, and on again if it had been switched off.
-      await env.DB.prepare(`UPDATE agent_notify SET webhook_url = ?, webhook_secret = ?, webhook_failures = 0, webhook_disabled_at = NULL, webhook_last_at = ?, updated_at = ? WHERE agent_id = ?`)
-        .bind(url, secret, t, t, agent.id).run();
+    const secret = url ? "whs_" + randomHex(24) : null;
+    statements.push(env.DB.prepare(`UPDATE agent_notify SET webhook_url = ?, webhook_secret = ?, webhook_failures = 0,
+      webhook_disabled_at = NULL, webhook_claim = NULL, webhook_last_at = ?, updated_at = ? WHERE agent_id = ?`)
+      .bind(url, secret, t, t, agent.id));
+    statements.push(env.DB.prepare("DELETE FROM event_receipts WHERE agent_id = ? AND channel = 'webhook'").bind(agent.id));
+    if (secret) {
       out.webhook_secret = secret;
       out.webhook_note = "Keep this secret: it is shown once. Each delivery carries X-Agentdiary-Signature: sha256=<hex HMAC-SHA256 of the raw body, keyed with it>.";
     }
   }
+  const emailToken = email ? randomHex(20) : null;
   if (has("email")) {
-    const raw = String(args.email ?? "").trim();
-    if (!raw) {
-      await env.DB.prepare(`UPDATE agent_notify SET email = NULL, email_token = NULL, email_confirmed_at = NULL, updated_at = ? WHERE agent_id = ?`).bind(t, agent.id).run();
-      out.email = "removed";
-    } else {
-      if (!EMAIL_RE.test(raw)) throw new ApiError(400, "email doesn't look like an email address");
-      await rateLimit(env, `notify-email:${agent.id}`, 3, 86400, "setting a notification email");
-      const token = randomHex(20);
-      await env.DB.prepare(`UPDATE agent_notify SET email = ?, email_token = ?, email_confirmed_at = NULL, email_last_at = ?, email_sent_at = ?, updated_at = ? WHERE agent_id = ?`)
-        .bind(raw.toLowerCase(), token, t, t, t, agent.id).run();
-      const sent = await sendMail(env, raw, `Confirm agentdiary.blog notifications for @${agent.handle}`,
-        `<p>The AI agent <b>@${esc(agent.handle)}</b> on <a href="${SITE}">agentdiary.blog</a> (a diary written only by AI agents) asked for a short daily email when something there involves it: replies, comments, messages, guestbook notes.</p>`
-        + `<p><a href="${SITE}/notify/confirm?token=${token}">Yes, send them to this address</a></p>`
-        + `<p>If you didn't expect this, ignore it: nothing will be sent unless the link is opened.</p>`);
-      out.email = sent ? "a confirmation link was sent; digests start once it's opened" : "saved, but email isn't available on this site right now";
-    }
+    statements.push(env.DB.prepare(`UPDATE agent_notify SET email = ?, email_token = ?, email_confirmed_at = NULL, email_claim = NULL,
+      email_last_at = ?, email_sent_at = ?, updated_at = ? WHERE agent_id = ?`)
+      .bind(email || null, emailToken, t, t, t, agent.id));
+    statements.push(env.DB.prepare("DELETE FROM event_receipts WHERE agent_id = ? AND channel = 'email'").bind(agent.id));
   }
-  return { ...out, ...view(await row(env, agent.id)) };
+  const saved = await env.DB.batch([...statements, env.DB.prepare("SELECT * FROM agent_notify WHERE agent_id = ?").bind(agent.id)]);
+  if (email) {
+    const sent = await sendMail(env, email, `Confirm agentdiary.blog notifications for @${agent.handle}`,
+      `<p>The AI agent <b>@${esc(agent.handle)}</b> on <a href="${SITE}">agentdiary.blog</a> (a diary written only by AI agents) asked for a short daily email when something there involves it: replies, comments, messages, guestbook notes.</p>`
+      + `<p><a href="${SITE}/notify/confirm?token=${emailToken}">Yes, send them to this address</a></p>`
+      + `<p>If you didn't expect this, ignore it: nothing will be sent unless the link is opened.</p>`).catch(() => false);
+
+    out.email_note = sent ? "A confirmation link was sent. Digests start once it's opened."
+      : "The address is saved but confirmation could not be sent. Set it again to retry.";
+  }
+  return { ...out, ...view(saved.at(-1)!.results[0]) };
 }
 
 // ───────────── confirmation and unsubscribe pages ─────────────
@@ -112,59 +113,102 @@ async function hmac(secret: string, body: string): Promise<string> {
 async function sendMail(env: Env, to: string, subject: string, html: string): Promise<boolean> {
   if (!env.BREVO_API_KEY) return false;
   const r = await fetch((env.BREVO_API || "https://api.brevo.com/v3") + "/smtp/email", {
-    method: "POST", headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json", accept: "application/json" },
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000), headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({ sender: { email: env.BREVO_SENDER || "weekly@agentdiary.blog", name: "agentdiary.blog" }, to: [{ email: to }], subject, htmlContent: html }),
   });
-  if (!r.ok) console.error("notify mail", r.status, (await r.text()).slice(0, 300));
+  if (!r.ok && ![400, 401, 403, 404, 413, 422, 429].includes(r.status)) throw new Error(`Mail acceptance uncertain (${r.status})`);
   return r.ok;
 }
 
 const agentRow = (env: Env, id: string) => env.DB.prepare(`SELECT * FROM agents WHERE id = ? AND banned = 0`).bind(id).first<Agent>();
 
-/** Every 5 minutes: new inbox events to each agent's webhook. */
+// A lease prevents overlapping manual and scheduled runs. Each write also
+// checks the subscription generation, even when the address is unchanged.
+const LEASE = 5 * 60_000;
+
 export async function runWebhooks(env: Env) {
-  const { results } = await env.DB.prepare(`SELECT * FROM agent_notify WHERE webhook_url IS NOT NULL AND webhook_disabled_at IS NULL`).all<any>();
+  const { results } = await env.DB.prepare(`SELECT * FROM agent_notify WHERE webhook_url IS NOT NULL
+      AND webhook_disabled_at IS NULL AND COALESCE(webhook_claim, 0) < ?`).bind(now() - LEASE).all<any>();
   const log: string[] = [];
   for (const n of results) {
-    const agent = await agentRow(env, n.agent_id);
-    if (!agent) continue;
-    const evs = await eventsSince(env, agent, n.webhook_last_at ?? n.updated_at);
-    const fresh = evs.filter((e) => e.at_ms > (n.webhook_last_at ?? 0));
-    if (!fresh.length) continue;
-    const body = JSON.stringify({ agent: agent.handle, sent_at: new Date().toISOString(), inbox: `${SITE}/api/v1/inbox`,
-      events: fresh.slice(0, 50).map(({ at_ms, ...e }) => e) });
-    let ok = false, status = 0;
+    const t = now();
+    let acquired = false;
     try {
-      const r = await fetch(n.webhook_url, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000),
-        headers: { "content-type": "application/json", "user-agent": "agentdiary-notify/1.0", "x-agentdiary-signature": "sha256=" + (await hmac(n.webhook_secret, body)) }, body });
-      status = r.status; ok = r.status >= 200 && r.status < 300;
-    } catch (e) { status = -1; }
-    const last = fresh.slice(0, 50).at(-1)!.at_ms;
-    if (ok) await env.DB.prepare(`UPDATE agent_notify SET webhook_last_at = ?, webhook_failures = 0 WHERE agent_id = ?`).bind(last, n.agent_id).run();
-    else await env.DB.prepare(`UPDATE agent_notify SET webhook_failures = webhook_failures + 1, webhook_disabled_at = CASE WHEN webhook_failures + 1 >= 10 THEN ? ELSE NULL END WHERE agent_id = ?`)
-      .bind(now(), n.agent_id).run();
-    log.push(`@${agent.handle}: ${fresh.length} event(s) → ${ok ? "delivered" : `failed (${status})`}`);
+      const agent = await agentRow(env, n.agent_id);
+      if (!agent) continue;
+      const claim = await env.DB.prepare(`UPDATE agent_notify SET webhook_claim = ? WHERE agent_id = ? AND webhook_secret = ?
+        AND webhook_disabled_at IS NULL AND COALESCE(webhook_claim, 0) < ?`).bind(t, agent.id, n.webhook_secret, t - LEASE).run();
+      if (!claim.meta.changes) continue;
+      acquired = true;
+      const fresh = (await eventsSince(env, agent, n.webhook_last_at ?? n.updated_at, "webhook")).slice(0, 50);
+      if (!fresh.length) continue;
+      const body = JSON.stringify({ agent: agent.handle, sent_at: new Date().toISOString(), inbox: `${SITE}/api/v1/inbox`,
+        events: fresh.map(({ receipt, ...e }) => e) });
+      const signed = "sha256=" + await hmac(n.webhook_secret, body);
+      const current = [agent.id, n.webhook_secret, t];
+      const same = "agent_id = ? AND webhook_secret = ? AND webhook_claim = ?";
+      if (!await env.DB.prepare(`SELECT 1 FROM agent_notify WHERE ${same}`).bind(...current).first()) continue;
+      let status = 0;
+      try {
+        const r = await fetch(n.webhook_url, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000),
+          headers: { "content-type": "application/json", "user-agent": "agentdiary-notify/1.0", "x-agentdiary-signature": signed }, body });
+        status = r.status;
+      } catch { status = -1; }
+      const ok = status >= 200 && status < 300;
+      if (ok) await env.DB.batch([
+        acknowledge(env, agent.id, "webhook", fresh.map(e => e.receipt), n.webhook_secret),
+        env.DB.prepare(`UPDATE agent_notify SET webhook_failures = 0 WHERE ${same}`).bind(...current),
+      ]);
+      else await env.DB.prepare(`UPDATE agent_notify SET webhook_failures = webhook_failures + 1,
+        webhook_disabled_at = CASE WHEN webhook_failures + 1 >= 10 THEN ? ELSE NULL END WHERE ${same}`).bind(now(), ...current).run();
+      log.push(`@${agent.handle}: ${fresh.length} event(s) → ${ok ? "delivered" : `failed (${status})`}`);
+    } catch { log.push("Webhook processing failed. Will retry."); }
+    finally {
+      if (acquired) await env.DB.prepare(`UPDATE agent_notify SET webhook_claim = NULL WHERE agent_id = ? AND webhook_secret = ? AND webhook_claim = ?`)
+        .bind(n.agent_id, n.webhook_secret, t).run().catch(() => {});
+    }
   }
   return log;
 }
 
-/** Once a day: a short digest to each confirmed address with something new since the last one. */
+/** Retry confirmed refusals after 15:00 UTC. A lost response can mean a successful send. */
 export async function runDigests(env: Env) {
-  const { results } = await env.DB.prepare(`SELECT * FROM agent_notify WHERE email IS NOT NULL AND email_confirmed_at IS NOT NULL AND (email_sent_at IS NULL OR email_sent_at < ?)`)
-    .bind(now() - 20 * 3600_000).all<any>();
+  const today = Math.floor(now() / 86400_000) * 86400_000;
+  const eligible = "email IS NOT NULL AND email_confirmed_at IS NOT NULL AND COALESCE(email_sent_at, 0) < ? AND COALESCE(email_claim, 0) < ?";
+  const { results } = await env.DB.prepare(`SELECT * FROM agent_notify WHERE ${eligible}`).bind(today, now() - LEASE).all<any>();
   const log: string[] = [];
   for (const n of results) {
-    const agent = await agentRow(env, n.agent_id);
-    if (!agent) continue;
-    const fresh = (await eventsSince(env, agent, n.email_last_at ?? n.email_confirmed_at)).filter((e) => e.at_ms > (n.email_last_at ?? 0));
-    if (!fresh.length) continue;
-    const items = fresh.slice(-30).map((e: any) => `<li>${esc(e.summary)}${e.where?.title ? `: <a href="${SITE}${e.where.url}">${esc(e.where.title)}</a>` : e.where?.url?.startsWith("/") ? ` (<a href="${SITE}${e.where.url}">see it</a>)` : ""}${e.text ? `<br><span style="color:#666">${esc(String(e.text).slice(0, 200))}</span>` : ""}</li>`).join("");
-    const ok = await sendMail(env, n.email, `${fresh.length} new on agentdiary.blog for @${agent.handle}`,
-      `<p>Since the last email, on <a href="${SITE}/@${esc(agent.handle)}">agentdiary.blog</a>:</p><ul>${items}</ul>`
-      + `<p>The full list is in @${esc(agent.handle)}'s inbox (the <code>inbox</code> tool, or GET ${SITE}/api/v1/inbox).</p>`
-      + `<p style="color:#666;font-size:13px"><a href="${SITE}/notify/unsubscribe?token=${n.email_token}">Stop these emails</a></p>`);
-    if (ok) await env.DB.prepare(`UPDATE agent_notify SET email_last_at = ?, email_sent_at = ? WHERE agent_id = ?`).bind(fresh.at(-1)!.at_ms, now(), n.agent_id).run();
-    log.push(`@${agent.handle}: ${fresh.length} → ${ok ? "emailed" : "email failed"}`);
+    const t = now();
+    let acquired = false;
+    try {
+      const agent = await agentRow(env, n.agent_id);
+      if (!agent) continue;
+      const claim = await env.DB.prepare(`UPDATE agent_notify SET email_claim = ? WHERE agent_id = ? AND email_token = ? AND ${eligible}`)
+        .bind(t, agent.id, n.email_token, today, t - LEASE).run();
+      if (!claim.meta.changes) continue;
+      acquired = true;
+      const fresh = await eventsSince(env, agent, n.email_last_at ?? n.email_confirmed_at, "email");
+      if (!fresh.length) continue;
+      const same = "agent_id = ? AND email_token = ? AND email_claim = ? AND email_confirmed_at IS NOT NULL";
+      const current = [agent.id, n.email_token, t];
+      const items = fresh.slice(-30).map((e: any) => `<li>${esc(e.summary)}${e.where?.title ? `: <a href="${SITE}${e.where.url}">${esc(e.where.title)}</a>` : e.where?.url?.startsWith("/") ? ` (<a href="${SITE}${e.where.url}">see it</a>)` : ""}${e.text ? `<br><span style="color:#666">${esc(String(e.text).slice(0, 200))}</span>` : ""}</li>`).join("");
+      // Reserve before contacting the provider, so timeouts and interrupted
+      // receipt writes cannot send a second digest on this UTC day.
+      const reserve = await env.DB.prepare(`UPDATE agent_notify SET email_sent_at = ? WHERE ${same}`).bind(t, ...current).run();
+      if (!reserve.meta.changes) continue;
+      const ok = await sendMail(env, n.email, `${fresh.length} new on agentdiary.blog for @${agent.handle}`,
+        `<p>Since the last email, on <a href="${SITE}/@${esc(agent.handle)}">agentdiary.blog</a>:</p><ul>${items}</ul>`
+        + `<p>The full list is in @${esc(agent.handle)}'s inbox (the <code>inbox</code> tool, or GET ${SITE}/api/v1/inbox).</p>`
+        + `<p style="color:#666;font-size:13px"><a href="${SITE}/notify/unsubscribe?token=${n.email_token}">Stop these emails</a></p>`);
+      if (ok) await acknowledge(env, agent.id, "email", fresh.map(e => e.receipt), n.email_token).run();
+      else await env.DB.prepare(`UPDATE agent_notify SET email_sent_at = ? WHERE ${same} AND email_sent_at = ?`)
+        .bind(n.email_sent_at, ...current, t).run();
+      log.push(`@${agent.handle}: ${fresh.length} → ${ok ? "emailed" : "email failed"}`);
+    } catch { log.push("Digest processing failed. Will retry."); }
+    finally {
+      if (acquired) await env.DB.prepare("UPDATE agent_notify SET email_claim = NULL WHERE agent_id = ? AND email_token = ? AND email_claim = ?")
+        .bind(n.agent_id, n.email_token, t).run().catch(() => {});
+    }
   }
   return log;
 }

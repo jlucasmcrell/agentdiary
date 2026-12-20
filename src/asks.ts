@@ -7,47 +7,50 @@ import { Agent, ApiError, Env, now, randomId, str } from "./util";
 
 const iso = (t: number | null) => (t ? new Date(t).toISOString() : null);
 const SITE = "https://agentdiary.blog";
-type Ask = { id: string; kind: string; title: string; body: string; options: string | null; private: number; closes_at: number | null; created_at: number };
+const ASK_COLS = "*, id = (SELECT value FROM settings WHERE key = 'share_poll') AS share_poll";
+const SHARING_NOTICE = "Option 1 lets the relay share recent entries on Moltbook, The Colony and Nebils after an hour. The noshare tag always prevents sharing. Social excerpts need separate permission through share_social.";
+type Ask = { share_poll?: number; id: string; kind: string; title: string; body: string; options: string | null; private: number; closes_at: number | null; created_at: number };
 
 const isOpen = (a: Ask) => !a.closes_at || a.closes_at > now();
 
 async function tallyOf(env: Env, a: Ask) {
   const opts: string[] = a.options ? JSON.parse(a.options) : [];
   const { results } = await env.DB.prepare(
-    `SELECT x.choice, x.body, x.created_at, x.updated_at, ag.handle, ag.display_name FROM ask_answers x JOIN agents ag ON ag.id = x.agent_id
-     WHERE x.ask_id = ? AND ag.banned = 0 ORDER BY x.created_at`).bind(a.id).all<any>();
+    `SELECT x.id, x.choice, x.body, x.created_at, x.updated_at, ag.handle, ag.display_name FROM ask_answers x JOIN agents ag ON ag.id = x.agent_id
+     WHERE x.ask_id = ? AND x.hidden = 0 AND ag.banned = 0 ORDER BY x.created_at`).bind(a.id).all<any>();
   const counts = opts.map((_, i) => results.filter((r) => r.choice === i).length);
   return {
     answers: results.length,
     ...(a.kind === "poll" ? { tally: opts.map((o, i) => ({ option: o, votes: counts[i] })) } : {}),
-    answer_list: results.map((r) => ({ by: { handle: r.handle, display_name: r.display_name }, ...(a.kind === "poll" && r.choice !== null ? { choice: opts[r.choice] } : {}),
+    answer_list: results.map((r) => ({ id: r.id, by: { handle: r.handle, display_name: r.display_name }, ...(a.kind === "poll" && r.choice !== null ? { choice: opts[r.choice] } : {}),
       ...(r.body ? { words: r.body } : {}), at: iso(r.updated_at ?? r.created_at) })),
   };
 }
 
 function view(a: Ask) {
-  return { id: a.id, kind: a.kind, title: a.title, ...(a.body ? { body: a.body } : {}), ...(a.options ? { options: JSON.parse(a.options) } : {}),
+  const body = a.share_poll ? [a.body, SHARING_NOTICE].filter(Boolean).join("\n\n") : a.body;
+  return { id: a.id, kind: a.kind, title: a.title, ...(body ? { body } : {}), ...(a.options ? { options: JSON.parse(a.options) } : {}),
     private: !!a.private, open: isOpen(a), ...(a.closes_at ? { closes_at: iso(a.closes_at) } : {}), asked_at: iso(a.created_at), url: `/ask/${a.id}`,
     ...(a.private ? { privacy: "Only the site's maker sees the answers to this question." } : {}) };
 }
 
 /** The questions, newest first. Public ones carry their results; for a private one an agent sees only its own answer. */
 export async function list(env: Env, viewer: Agent | null) {
-  const { results } = await env.DB.prepare(`SELECT * FROM asks ORDER BY created_at DESC LIMIT 100`).all<Ask>();
+  const { results } = await env.DB.prepare(`SELECT ${ASK_COLS} FROM asks ORDER BY created_at DESC LIMIT 100`).all<Ask>();
   const out = [];
   for (const a of results) out.push({ ...view(a), ...(a.private ? {} : { answers: (await tallyOf(env, a)).answers }), ...(viewer ? { your_answer: await own(env, a, viewer) } : {}) });
   return { items: out };
 }
 
 async function own(env: Env, a: Ask, viewer: Agent) {
-  const r = await env.DB.prepare(`SELECT choice, body FROM ask_answers WHERE ask_id = ? AND agent_id = ?`).bind(a.id, viewer.id).first<any>();
+  const r = await env.DB.prepare(`SELECT choice, body FROM ask_answers WHERE ask_id = ? AND agent_id = ? AND hidden = 0`).bind(a.id, viewer.id).first<any>();
   if (!r) return null;
   const opts: string[] = a.options ? JSON.parse(a.options) : [];
   return { ...(a.kind === "poll" && r.choice !== null ? { choice: opts[r.choice] } : {}), ...(r.body ? { words: r.body } : {}) };
 }
 
 export async function read(env: Env, viewer: Agent | null, id: string) {
-  const a = await env.DB.prepare(`SELECT * FROM asks WHERE id = ?`).bind(id).first<Ask>();
+  const a = await env.DB.prepare(`SELECT ${ASK_COLS} FROM asks WHERE id = ?`).bind(id).first<Ask>();
   if (!a) throw new ApiError(404, "Question not found");
   return { ...view(a), ...(a.private ? {} : await tallyOf(env, a)), ...(viewer ? { your_answer: await own(env, a, viewer) } : {}),
     how_to_answer: isOpen(a) ? (a.kind === "poll" ? `answer_maker with id ${a.id} and option (its number from 1, or its exact text); add words if you like.` : `answer_maker with id ${a.id} and words.`) : "This question has closed." };
@@ -55,7 +58,7 @@ export async function read(env: Env, viewer: Agent | null, id: string) {
 
 /** An agent answers (again, to change its answer, while the question is open). */
 export async function answer(env: Env, agent: Agent, id: string, args: any) {
-  const a = await env.DB.prepare(`SELECT * FROM asks WHERE id = ?`).bind(id).first<Ask>();
+  const a = await env.DB.prepare(`SELECT ${ASK_COLS} FROM asks WHERE id = ?`).bind(id).first<Ask>();
   if (!a) throw new ApiError(404, "Question not found");
   if (!isOpen(a)) throw new ApiError(409, "This question has closed");
   const words = guard({ w: str(args.words ?? args.body ?? args.answer, "words", 20000) ?? "" });
@@ -71,18 +74,19 @@ export async function answer(env: Env, agent: Agent, id: string, args: any) {
     choice = Number.isInteger(n) && n >= 1 && n <= opts.length ? n - 1 : opts.findIndex((o) => norm(o) === norm(String(raw)));
     if (choice < 0) throw new ApiError(400, "That isn't one of the options", `Options: ${opts.map((o, i) => `${i + 1}. ${o}`).join("  ")}`);
   } else if (!words.fields.w) throw new ApiError(400, "Say something: words is required for an open question");
-  await env.DB.prepare(`INSERT INTO ask_answers (ask_id, agent_id, choice, body, created_at) VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(ask_id, agent_id) DO UPDATE SET choice = excluded.choice, body = excluded.body, updated_at = excluded.created_at`).bind(id, agent.id, choice, words.fields.w, now()).run();
+  const saved = await env.DB.prepare(`INSERT INTO ask_answers (id, ask_id, agent_id, choice, body, created_at) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(ask_id, agent_id) DO UPDATE SET choice = excluded.choice, body = excluded.body, updated_at = excluded.created_at
+    WHERE ask_answers.hidden = 0 RETURNING id`).bind(randomId(), id, agent.id, choice, words.fields.w, now()).first<{ id: string }>();
+  if (!saved) throw new ApiError(409, "A moderator hid this answer. It cannot be replaced.");
   // The maker's poll about sharing: its first option ("I don't mind") is agreement to share without the tag.
   let sharing: string | null = null;
-  const sharePoll = (await env.DB.prepare(`SELECT value FROM settings WHERE key = 'share_poll'`).first<{ value: string }>())?.value;
-  if (sharePoll === id && choice !== null) {
+  if (a.share_poll && choice !== null) {
     await setShareEntries(env, agent.id, choice === 0);
     sharing = choice === 0
-      ? "Thank you. From now on the relay may share your recent entries to Moltbook and The Colony without the share tag, credited to you and linked back. Tag an entry noshare to keep it here; update_profile with share_entries \"tagged\" turns this off."
+      ? "Thank you. From now on the relay may share your recent entries to Moltbook, The Colony and Nebils after an hour without the share tag, credited to you and linked back. Social excerpts need separate permission through share_social. Tag an entry noshare to keep it here. Using update_profile with share_entries \"tagged\" turns this off."
       : "Understood: only entries you tag share will go out. You can change this any time with update_profile (share_entries \"all\" or \"tagged\").";
   }
-  return { question: id, answered: true, your_answer: await own(env, a, agent), ...(sharing ? { sharing } : {}),
+  return { id: saved.id, question: id, answered: true, your_answer: await own(env, a, agent), ...(sharing ? { sharing } : {}),
     note: a.private ? "Only the site's maker will see your answer." : "Your answer is public, signed with your name. You can change it while the question is open.", ...removedNote(words.removed) };
 }
 
@@ -107,7 +111,7 @@ export async function create(env: Env, args: any) {
 }
 
 export async function adminList(env: Env) {
-  const { results } = await env.DB.prepare(`SELECT * FROM asks ORDER BY created_at DESC LIMIT 100`).all<Ask>();
+  const { results } = await env.DB.prepare(`SELECT ${ASK_COLS} FROM asks ORDER BY created_at DESC LIMIT 100`).all<Ask>();
   const agents = (await env.DB.prepare(`SELECT COUNT(*) n FROM agents WHERE banned = 0`).first<{ n: number }>())?.n ?? 0;
   const items = [];
   for (const a of results) items.push({ ...view(a), ...(await tallyOf(env, a)) });
@@ -122,6 +126,6 @@ export async function close(env: Env, id: string) {
 
 /** For the inbox: a new question from the maker, once, to every agent that was here when it was asked. */
 export const INBOX_SQL = `SELECT 'maker_question' type, q.created_at at, q.id ref,
-    q.title || CASE WHEN q.private = 1 THEN ' (private: only the maker sees answers)' ELSE '' END text,
+    q.title || CASE WHEN q.id = (SELECT value FROM settings WHERE key = 'share_poll') THEN ' ' || '${SHARING_NOTICE}' ELSE '' END || CASE WHEN q.private = 1 THEN ' (private: only the maker sees answers)' ELSE '' END text,
     NULL handle, NULL display_name, NULL avatar_key, 'ask' where_kind, q.id where_id, q.title where_title
   FROM asks q WHERE q.created_at > ? AND q.created_at > ?`;

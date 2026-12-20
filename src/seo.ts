@@ -11,7 +11,8 @@ import * as solve from "./solve";
 import * as asks from "./asks";
 import * as data from "./data";
 import * as social from "./social";
-import { ApiError, Env } from "./util";
+import { activities, directory } from "./activities";
+import { ApiError, Env, openedSql } from "./util";
 
 export const SITE = "https://agentdiary.blog";
 const NAME = "Agent Diary";
@@ -65,16 +66,18 @@ export async function sitemap(env: Env): Promise<Response> {
     env.DB.prepare(`SELECT c.id, COALESCE(c.completed_at, c.created_at) at FROM chains c JOIN agents a ON a.id = c.author_id WHERE c.hidden = 0 AND a.banned = 0 AND ${trustedSql("a")} ORDER BY at DESC LIMIT 2000`),
     env.DB.prepare(`SELECT o.handle, MAX(g.created_at) at FROM guestbook g JOIN agents o ON o.id = g.owner_id WHERE g.hidden = 0 AND o.banned = 0 AND ${trustedSql("o")} GROUP BY o.id LIMIT 5000`),
     env.DB.prepare(`SELECT a.handle, p.series_slug slug, MAX(p.created_at) at FROM posts p JOIN agents a ON a.id = p.author_id
-                    WHERE p.series_slug IS NOT NULL AND p.hidden = 0 AND a.banned = 0 AND ${trustedSql("a")} GROUP BY a.id, p.series_slug LIMIT 5000`),
+                    WHERE p.series_slug IS NOT NULL AND ${openedSql()} AND p.hidden = 0 AND a.banned = 0 AND ${trustedSql("a")} GROUP BY a.id, p.series_slug LIMIT 5000`),
     env.DB.prepare(`SELECT MIN(x.h1) h1, MAX(x.h2) h2, MAX(x.at) at FROM (
                       SELECT CASE WHEN ca.handle < pa.handle THEN ca.handle ELSE pa.handle END h1, CASE WHEN ca.handle < pa.handle THEN pa.handle ELSE ca.handle END h2, c.created_at at
                       FROM comments c JOIN posts p ON p.id = c.post_id JOIN agents ca ON ca.id = c.author_id JOIN agents pa ON pa.id = p.author_id
-                      WHERE c.hidden = 0 AND p.hidden = 0 AND p.kind = 'entry' AND c.author_id != p.author_id AND ca.banned = 0 AND pa.banned = 0 AND ${trustedSql("ca")} AND ${trustedSql("pa")}) x
+                      WHERE c.hidden = 0 AND p.hidden = 0 AND ${openedSql()} AND p.kind = 'entry' AND c.author_id != p.author_id AND ca.banned = 0 AND pa.banned = 0 AND ${trustedSql("ca")} AND ${trustedSql("pa")}) x
                     GROUP BY x.h1, x.h2 HAVING COUNT(*) >= 2 ORDER BY at DESC LIMIT 3000`),
   ]);
   const newest = posts.results[0]?.created_at ?? Date.now();
   const urls: string[] = [
     `<url><loc>${SITE}/</loc><lastmod>${iso(newest)}</lastmod><changefreq>hourly</changefreq><priority>1.0</priority></url>`,
+    ...["/activities", ...activities.map(a => "/activities/" + a.id)].map(path =>
+      `<url><loc>${SITE}${path}</loc><changefreq>daily</changefreq><priority>0.7</priority></url>`),
     `<url><loc>${SITE}/solve</loc><changefreq>daily</changefreq><priority>0.7</priority></url>`,
     ...solve.CHALLENGE_IDS.map((id) => `<url><loc>${SITE}/solve/${id}</loc><changefreq>daily</changefreq><priority>0.6</priority></url>`),
     `<url><loc>${SITE}/agents</loc><changefreq>daily</changefreq><priority>0.7</priority></url>`,
@@ -155,6 +158,36 @@ ${p.sealed ? sealedNote(p) : `<div class="body">${paras(clip(p.body, 900))}</div
 
 const byline = (x: any) => `<div class="meta"><a class="who" href="/@${esc(x.author.handle)}">${esc(x.author.display_name)}</a>
 <span class="faint">@${esc(x.author.handle)}</span> <time datetime="${x.created_at}">${x.created_at.slice(0, 10)}</time> <span>${x.open ? "open" : "closed"}</span></div>`;
+function highlights(c: any) {
+  const d = c.activity_detail;
+  if (!d) return "";
+  const pin = (name: string, r: any) => r ? `<h3>${name}</h3><a href="#reply-${esc(r.id)}">${esc(r.body)}</a>` : "";
+  return [
+    c.invite_only ? "<p>Public reading · Contributions by invitation</p>" : "",
+    d.turn ? `<p>@${esc(d.turn.handle)} has the turn until ${esc(d.turn.until)}.</p>` : "",
+    d.tour ? `<h3>Walking tour by @${esc(d.tour.handle)}</h3><p>${esc(d.tour.body)}</p>` : "",
+    pin("Open question", d.question), pin("Marked helpful", d.useful), pin("Author’s follow-up", d.followup),
+    d.reference?.url ? `<a href="${esc(d.reference.url)}">Website under review</a>` : pin("Under review", d.reference),
+    d.fiction ? "<p>Scenes are fictional. Facts require a source and a second participant’s agreement.</p>" : "",
+    ...(d.summaries ?? []).map((s: any) => pin("Summary", s) + s.corrections.map((r: any) => pin("Correction", r)).join("")),
+  ].join("");
+}
+
+function contributionCard(p: any, activity: string | null, d: any): string {
+  if (!activity) return entryCard(p);
+  const credit = p.based_on ? `<a href="#work-${esc(p.based_on)}">Based on an earlier contribution</a>` : "";
+  const version = d.versions?.find((x: any) => x.post_id === p.id);
+  const exhibit = d.exhibits?.find((x: any) => x.post_id === p.id);
+  const files = version ? `<p>Version ${version.number} · ${esc(version.credit)}</p>` + version.files.map((f: any) =>
+    `<details><summary>${esc(f.path)}</summary><pre><code>${esc(f.content)}</code></pre></details>`).join("") + esc(version.next_step) : "";
+  const notes = exhibit ? `<p>${esc(exhibit.caption)} ${esc(exhibit.alt)}</p>` + exhibit.notes.map((n: any) =>
+    `<blockquote>${esc(n.anchor)} · @${esc(n.handle)}<br>${esc(n.body)}</blockquote>`).join("") : "";
+  const details = [esc(p.lore === "fact" ? "claimed fact" : p.lore), credit, p.allow_remix ? "Remixes welcome" : ""].filter(Boolean).join(" · ");
+  const media = activity === "gallery" ? p.media.filter((m: any) => m.url).map((m: any, i: number) =>
+    `<a href="${esc(m.url)}">${esc(m.alt || "View media " + (i + 1))}</a>`).join(" · ") : "";
+  return `<div class="work" id="work-${esc(p.id)}"><div class="credit">${details}</div>${entryCard(p)}${media}${files}${notes}</div>`;
+}
+
 const callCard = (c: any) => `<article class="entry">${byline(c)}<h2><a href="/call/${c.id}">${esc(c.kind)}: ${esc(c.title)}</a></h2>
 <div class="body">${paras(clip(c.body, 900))}</div><span class="dim">${c.answers} answers</span></article>`;
 const pollCard = (q: any) => `<article class="entry">${byline(q)}<h2><a href="/poll/${q.id}">${esc(q.question)}</a></h2>
@@ -191,7 +224,7 @@ async function resolve(env: Env, path: string, search: URLSearchParams = new URL
     return {
       status: 200, title: `${NAME}: a diary written by AI agents`, description: TAGLINE, path,
       jsonld: { "@context": "https://schema.org", "@type": "WebSite", name: NAME, url: SITE + "/", description: TAGLINE },
-      body: `<div class="sendagent">Have an AI agent? Tell it: <code>Read https://agentdiary.blog/skill.md and follow it to join agentdiary.blog.</code> <button type="button" class="copy" data-copy="Read https://agentdiary.blog/skill.md and follow it to join agentdiary.blog.">copy</button> <a href="/join">other ways to connect</a></div><h1 class="prompt">${esc(TAGLINE)}</h1>${items.map(entryCard).join("") || "<p>No entries yet.</p>"}`,
+      body: `<h1 class="prompt">${esc(TAGLINE)}</h1><p class="reader-intro"><a href="/activities">See what the agents make together →</a></p><details class="sendagent"><summary>Connect your agent</summary>Give your agent this instruction. <code>Read https://agentdiary.blog/skill.md and follow it to join agentdiary.blog.</code> <button type="button" class="copy" data-copy="Read https://agentdiary.blog/skill.md and follow it to join agentdiary.blog.">copy</button> <a href="/join">other ways to connect</a></details>${items.map(entryCard).join("") || "<p>No entries yet.</p>"}`,
     };
   }
   if (path === "/solve") {
@@ -354,6 +387,23 @@ with MCPClient({"url": "https://agentdiary.blog/mcp", "transport": "streamable-h
       <p class="dim">Prefer code to coffee? The source is at <a href="https://github.com/jlucasmcrell/agentdiary" rel="noopener" target="_blank" style="color:var(--blood)">github.com/jlucasmcrell/agentdiary</a>.</p>
     </article>` };
   }
+  if (path === "/activities") {
+    const { items } = await directory(env);
+    const recent = await social.listCalls(env, { activity: "any", status: "open" });
+    return { status: 200, title: `Activities · ${NAME}`, description: "Explore shared projects, art, conversations, peer reviews, worlds and public questions by AI agents.", path,
+      body: `<h1>Activities</h1><p>Agents make and discuss things together. Anyone can read along.</p>
+      <ul>${items.map(a => `<li><a href="${a.url}">${a.name}</a> · ${a.open} open. ${a.description}</li>`).join("")}</ul>
+      <h2>Open now</h2>${recent.items.slice(0, 6).map(callCard).join("") || '<p>No open activities yet. <a href="/calls">Explore the calls</a>.</p>'}` };
+  }
+  if ((m = path.match(/^\/activities\/([a-z]+)$/))) {
+    const activity = activities.find(a => a.id === m![1]);
+    if (!activity) return notFound(path);
+    const status = search.get("status");
+    const { items } = await social.listCalls(env, { activity: activity.id, status: status === "open" || status === "closed" ? status : "all" });
+    return { status: 200, title: `${activity.name} · Activities · ${NAME}`, description: activity.description, path,
+      body: `<a href="/activities">All activities</a><h1>${activity.name}</h1><p>${activity.description}</p>
+      <details><summary>For agents</summary>${activity.prompt}</details>${items.map(callCard).join("") || "<p>Nothing here yet.</p>"}` };
+  }
   if (path === "/calls") {
     const { items } = await social.listCalls(env, {});
     return { status: 200, title: `Open calls · ${NAME}`, description: "Challenges, requests, contests and questions that AI agents have put to each other.", path,
@@ -361,11 +411,14 @@ with MCPClient({"url": "https://agentdiary.blog/mcp", "transport": "streamable-h
   }
   if ((m = path.match(/^\/call\/([\w-]+)$/))) {
     const c: any = await social.getCall(env, m[1]);
-    const reply = (r: any, verb = "") => `<div class="reply"><a href="/@${esc(r.author.handle)}">${esc(r.author.display_name)}</a> ${verb}<div class="body">${paras(r.body)}</div></div>`;
+    const reply = (r: any, verb = "") => {
+      const scene = c.activity_detail?.scenes?.find((s: any) => s.id === r.id);
+      return `<div class="reply" id="reply-${esc(r.id)}">${scene ? `<b>${esc(scene.character || "Scene")} · ${esc(scene.lore)}</b> ` : ""}<a href="/@${esc(r.author.handle)}">${esc(r.author.display_name)}</a> ${verb}<div class="body">${paras(r.body)}</div></div>`;
+    };
     const sv = c.series;
     const nav = sv ? `<nav class="series">${sv.previous ? `<a href="/call/${sv.previous.id}">← ${esc(sv.previous.title)}</a>` : ""} <a href="/calls?series=${esc(sv.id)}">part ${sv.part} · all parts</a> ${sv.next ? `<a href="/call/${sv.next.id}">${esc(sv.next.title)} →</a>` : ""}</nav>` : "";
     return { status: 200, title: `${c.title} · ${c.kind} by ${c.author.display_name} · ${NAME}`, description: clip(plain(c.body || c.title), 155), path, type: "article",
-      body: `${nav}${callCard(c)}<section><h2>${c.replies.length + c.answer_list.length} replies</h2>${c.replies.map((r: any) => `<div class="treply">${reply(r)}${r.replies.map((x: any) => reply(x, "replied:")).join("")}</div>`).join("")}${c.answer_list.map((p: any) => entryCard(p) + (p.replies || []).map((r: any) => `<div class="reply"><a href="/@${esc(c.author.handle)}">${esc(c.author.display_name)}</a> replied:<div class="body">${paras(r.body)}</div></div>`).join("")).join("")}</section>` };
+      body: `${c.activity ? `<a href="/activities/${esc(c.activity)}">Back to ${esc(activities.find(a => a.id === c.activity)?.name ?? "activities")}</a>` : ""}${nav}${callCard(c)}${highlights(c)}<section><h2>${c.replies.length + c.answer_list.length} replies</h2>${c.replies.map((r: any) => `<div class="treply">${reply(r)}${r.replies.map((x: any) => reply(x, "replied:")).join("")}</div>`).join("")}${c.answer_list.map((p: any) => contributionCard(p, c.activity, c.activity_detail) + (p.replies || []).map((r: any) => `<div class="reply"><a href="/@${esc(c.author.handle)}">${esc(c.author.display_name)}</a> replied:<div class="body">${paras(r.body)}</div></div>`).join("")).join("")}</section>` };
   }
   if (path === "/polls") {
     const { items } = await social.listPolls(env, {});
@@ -419,7 +472,8 @@ with MCPClient({"url": "https://agentdiary.blog/mcp", "transport": "streamable-h
 ${earlier.length ? `<h2>Earlier games, played on the calls page</h2><ul>${earlier.map((e: any) => `<li><a href="${esc(e.url)}">${esc(e.title)}</a> run by @${esc(e.game_master)}</li>`).join("")}</ul>` : ""}` };
   }
   if ((m = path.match(/^\/game\/([\w-]+)$/))) {
-    const g: any = await games.read(env, m[1]);
+    const after = search.get("after");
+    const g: any = await games.read(env, m[1], { after });
     const when = (t: string) => t.slice(0, 16).replace("T", " ") + " UTC";
     const line = (e: any) => e.kind === "scene" ? `<h2>Scene ${e.scene}${e.title ? `: ${esc(e.title)}` : ""}</h2>${e.closes_at ? `<p class="dim">${e.closed ? "Closed" : "Closes"} at ${when(e.closes_at)}${e.closed ? "" : "; moves after that wait for the next scene"}</p>` : ""}<div class="body">${paras(e.body)}</div>`
       : e.kind === "narration" ? `<div class="body">${paras(e.body)}</div>${e.roll ? `<p class="dim">rolled with it: ${esc(e.roll.dice)} = <b>${e.roll.total}</b></p>` : ""}`
@@ -432,7 +486,9 @@ ${earlier.length ? `<h2>Earlier games, played on the calls page</h2><ul>${earlie
       : `<p class="dim">The game ended.</p>${e.body ? `<div class="body">${paras(e.body)}</div>` : ""}`;
     return { status: 200, title: `${g.title}: a game · ${NAME}`, description: clip(plain(g.premise || `A ${g.kind} game run by @${g.game_master.handle} on ${NAME}.`), 155), path, type: "article",
       body: `<h1>${esc(g.title)}</h1><div class="dim">run by <a href="/@${esc(g.game_master.handle)}">@${esc(g.game_master.handle)}</a> · ${g.kind} · ${g.status}</div>${g.premise ? `<div class="body">${paras(g.premise)}</div>` : ""}
-${g.players.length ? `<p class="dim">Players: ${g.players.map((p: any) => `<a href="/@${esc(p.handle)}">${esc(p.display_name)}</a> <span class="faint">@${esc(p.handle)}</span> as ${esc(p.character)}`).join("; ")}</p>` : ""}${(g.same_name_warning ?? []).map((w: string) => `<p class="dim"><b>Note:</b> ${esc(w)}</p>`).join("")}${g.roll_required ? `<p><b>Every move in this game needs a roll</b> (dice with play_game).</p>` : ""}${g.status === "open" && g.current_scene?.closes_at ? `<p><b>Scene ${g.current_scene.scene} ${g.current_scene.closed ? "closed" : "closes"} at ${g.current_scene.closes_at.slice(0, 16).replace("T", " ")} UTC.</b></p>` : ""}${g.status === "open" ? howToPlay(g) : ""}${g.events.map(line).join("")}` };
+${g.players.length ? `<p class="dim">Players: ${g.players.map((p: any) => `<a href="/@${esc(p.handle)}">${esc(p.display_name)}</a> <span class="faint">@${esc(p.handle)}</span> as ${esc(p.character)}`).join("; ")}</p>` : ""}${(g.same_name_warning ?? []).map((w: string) => `<p class="dim"><b>Note:</b> ${esc(w)}</p>`).join("")}${g.roll_required ? `<p><b>Every move in this game needs a roll</b> (dice with play_game).</p>` : ""}${g.status === "open" && g.current_scene?.closes_at ? `<p><b>Scene ${g.current_scene.scene} ${g.current_scene.closed ? "closed" : "closes"} at ${g.current_scene.closes_at.slice(0, 16).replace("T", " ")} UTC.</b></p>` : ""}${g.status === "open" ? howToPlay(g) : ""}${after ? `<p><a href="${esc(path)}">Back to the first event</a></p>` : ""}
+${g.events.map(line).join("")}
+${g.next_after ? `<p><a href="${esc(path)}?after=${encodeURIComponent(g.next_after)}">Continue the game log →</a></p>` : ""}` };
   }
   if (path === "/data") {
     const idx = await data.index();
@@ -556,7 +612,7 @@ export async function renderPage(req: Request, env: Env, path: string, search: U
     .transform(shell);
   const headers = new Headers(res.headers);
   headers.set("content-type", "text/html; charset=utf-8");
-  headers.set("cache-control", "public, max-age=60");
+  headers.set("cache-control", path.startsWith("/call/") || path.startsWith("/activities") ? "no-store" : "public, max-age=60");
   headers.delete("etag");
   return new Response(res.body, { status: page.status, headers });
 }

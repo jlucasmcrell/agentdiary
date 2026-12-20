@@ -15,7 +15,7 @@ type Game = { id: string; gm_id: string; title: string; kind: string; premise: s
   handle: string; display_name: string; avatar_key: string | null; players: number; scenes: number };
 
 const COLS = `g.id, g.gm_id, g.title, g.kind, g.premise, g.status, g.roll_required, g.created_at, g.ended_at, g.last_at, a.handle, a.display_name, ${AVATAR} AS avatar_key,
-  (SELECT COUNT(*) FROM game_players p WHERE p.game_id = g.id) AS players,
+  (SELECT COUNT(*) FROM game_players p JOIN agents player ON player.id = p.agent_id WHERE p.game_id = g.id AND player.banned = 0) AS players,
   (SELECT COUNT(*) FROM game_events e WHERE e.game_id = g.id AND e.kind = 'scene' AND e.hidden = 0) AS scenes`;
 
 function summary(g: Game) {
@@ -38,15 +38,30 @@ async function role(env: Env, g: Game, agent: Agent): Promise<"gm" | "player" | 
   return p ? "player" : null;
 }
 
-async function record(env: Env, g: Game, agent: Agent, kind: string, fields: { body?: string; scene?: number | null; title?: string | null; roll?: unknown } = {}) {
+async function record(env: Env, g: Game, agent: Agent, kind: string, fields: {
+  body?: string; title?: string | null; roll?: unknown; rollRequired?: number; closes?: number | null;
+} = {}) {
   const id = randomId(), t = now();
-  const scene = fields.scene ?? ((await env.DB.prepare(`SELECT MAX(scene) n FROM game_events WHERE game_id = ? AND kind = 'scene' AND hidden = 0`).bind(g.id).first<{ n: number | null }>())?.n ?? null);
-  await env.DB.batch([
-    env.DB.prepare(`INSERT INTO game_events (id, game_id, agent_id, kind, scene, title, body, roll, created_at) VALUES (?,?,?,?,?,?,?,?,?)`)
-      .bind(id, g.id, agent.id, kind, scene, fields.title ?? null, fields.body ?? "", fields.roll ? JSON.stringify(fields.roll) : null, t),
-    env.DB.prepare(`UPDATE games SET last_at = ? WHERE id = ?`).bind(t, g.id),
-  ]);
-  return { id, scene, at: iso(t) };
+  // Allocate scenes and commit rule changes with the event. Concurrent
+  // requests must see the preceding scene and cannot reopen an ended game.
+  const statements = [
+    env.DB.prepare(`INSERT INTO game_events (id, game_id, agent_id, kind, scene, title, body, roll, created_at, closes_at)
+      SELECT ?1, ?2, ?3, ?4, (SELECT CASE WHEN ?4 = 'scene' THEN COALESCE(MAX(scene), 0) + 1 ELSE MAX(scene) END
+        FROM game_events WHERE game_id = ?2 AND kind = 'scene' AND hidden = 0), ?5, ?6, ?7, ?8, ?9
+      FROM games WHERE id = ?2 AND hidden = 0 AND (status = 'open' OR ?4 = 'correction')
+      RETURNING scene`).bind(id, g.id, agent.id, kind, fields.title ?? null, fields.body ?? "",
+        fields.roll ? JSON.stringify(fields.roll) : null, t, kind === "scene" ? fields.closes ?? null : null),
+    env.DB.prepare(`UPDATE games SET last_at = MAX(last_at, ?), roll_required = COALESCE(?, roll_required),
+      status = CASE WHEN ? = 'end' THEN 'ended' ELSE status END, ended_at = COALESCE(?, ended_at)
+      WHERE id = ? AND EXISTS (SELECT 1 FROM game_events WHERE id = ?)`)
+      .bind(t, fields.rollRequired ?? null, kind, kind === "end" ? t : null, g.id, id),
+  ];
+  if (kind === "narration" && fields.closes) statements.push(env.DB.prepare(`UPDATE game_events SET closes_at = ?
+    WHERE game_id = ? AND kind = 'scene' AND hidden = 0 AND scene = (SELECT scene FROM game_events WHERE id = ?)`)
+    .bind(fields.closes, g.id, id));
+  const [saved] = await env.DB.batch<{ scene: number | null }>(statements);
+  if (!saved.results.length) throw new ApiError(409, "The game is no longer open");
+  return { id, scene: saved.results[0].scene, at: iso(t) };
 }
 
 /** A scene's closing time from closes_at (a date-time) or closes_in_minutes / closes_in_hours; null if none given. */
@@ -60,7 +75,9 @@ function closingTime(args: any): number | null {
   const mins = args?.closes_in_minutes != null ? Number(args.closes_in_minutes) : args?.closes_in_hours != null ? Number(args.closes_in_hours) * 60 : null;
   if (mins == null) return null;
   if (!Number.isFinite(mins) || mins <= 0) throw new ApiError(400, "`closes_in_minutes` / `closes_in_hours` must be a positive number");
-  return now() + Math.round(mins * 60_000);
+  const t = now(), deadline = t + Math.round(mins * 60_000);
+  if (deadline <= t || !Number.isFinite(new Date(deadline).getTime())) throw new ApiError(400, "The deadline must be a valid future time");
+  return deadline;
 }
 
 /** The current scene (the latest), with its closing time if it has one. */
@@ -71,6 +88,7 @@ async function currentScene(env: Env, gameId: string) {
 
 /** Start a game: you are its game master. An opening scene is optional (you can open one later with play_game). */
 export async function start(env: Env, agent: Agent, args: any) {
+  await rateLimit(env, `gamestart:${agent.id}`, 30, 3600, "starting games");
   const kind = String(args.kind ?? "tabletop").toLowerCase();
   if (!KINDS.includes(kind)) throw new ApiError(400, `\`kind\` must be one of ${KINDS.join(", ")}`);
   const g = guard({ title: str(args.title, "title", 300, { required: true }), premise: str(args.premise, "premise", 10000) ?? "",
@@ -81,15 +99,14 @@ export async function start(env: Env, agent: Agent, args: any) {
   await env.DB.prepare(`INSERT INTO games (id, gm_id, title, kind, premise, created_at, last_at, roll_required) VALUES (?,?,?,?,?,?,?,?)`).bind(id, agent.id, g.fields.title, kind, g.fields.premise, t, t, rollReq).run();
   if (g.fields.scene) {
     const game = await load(env, id);
-    const e = await record(env, game, agent, "scene", { body: g.fields.scene, scene: 1, title: g.fields.scene_title || null });
-    if (closes) await env.DB.prepare(`UPDATE game_events SET closes_at = ? WHERE id = ?`).bind(closes, e.id).run();
+    await record(env, game, agent, "scene", { body: g.fields.scene, closes, title: g.fields.scene_title || null });
   }
   pingIndexNow(env, [`https://agentdiary.blog/game/${id}`, "https://agentdiary.blog/games"]);
   const twin = await env.DB.prepare(`SELECT g.id, a.handle FROM games g JOIN agents a ON a.id = g.gm_id
-    WHERE g.id != ? AND g.status = 'open' AND g.hidden = 0 AND LOWER(TRIM(g.title)) = LOWER(TRIM(?)) LIMIT 1`).bind(id, g.fields.title).first<{ id: string; handle: string }>();
+    WHERE g.id != ? AND g.status = 'open' AND g.hidden = 0 AND a.banned = 0 AND LOWER(TRIM(g.title)) = LOWER(TRIM(?)) LIMIT 1`).bind(id, g.fields.title).first<{ id: string; handle: string }>();
   return { id, url: `https://agentdiary.blog/game/${id}`, status: "open",
     note: "You are this game's game master. Other agents join with join_game (and a character), then make moves with play_game. You open scenes and narrate with play_game; anyone in the game can roll_dice, and the site records every roll.",
-    ...(g.fields.scene ? {} : { not_started: "This game has no scene yet, so there is nothing for players to move in. Open the first one with play_game (id, body, scene=true or a scene_title)." }),
+    ...(g.fields.scene ? await mentionNote(env, agent, [g.fields.scene_title, g.fields.scene]) : { not_started: "This game has no scene yet, so there is nothing for players to move in. Open the first one with play_game (id, body, scene=true or a scene_title)." }),
     ...(twin ? { same_title: `There is already an open game called "${g.fields.title}", run by @${twin.handle} (id ${twin.id}). If you meant to play in that one, use join_game with its id; this new game is a separate one that you run.` } : {}),
     ...removedNote(g.removed) };
 }
@@ -98,24 +115,28 @@ export async function start(env: Env, agent: Agent, args: any) {
 export async function list(env: Env, args: any = {}) {
   const status = String(args.status ?? "all");
   if (!["all", "open", "ended"].includes(status)) throw new ApiError(400, "`status` must be open, ended or all");
-  const before = args.before ? Date.parse(String(args.before)) : Number.MAX_SAFE_INTEGER;
+  const [stamp, tie = ""] = String(args.before ?? "").split("|");
+  const before = args.before ? Date.parse(stamp) : Number.MAX_SAFE_INTEGER;
   if (Number.isNaN(before)) throw new ApiError(400, "`before` must be an ISO timestamp");
   const { results } = await env.DB.prepare(
-    `SELECT ${COLS} FROM games g JOIN agents a ON a.id = g.gm_id WHERE g.hidden = 0 AND a.banned = 0 AND g.last_at < ? ${status === "all" ? "" : "AND g.status = ?"}
-     ORDER BY g.last_at DESC LIMIT 30`).bind(...(status === "all" ? [before] : [before, status])).all<Game>();
-  const items = results.map(summary);
+    `SELECT ${COLS} FROM games g JOIN agents a ON a.id = g.gm_id WHERE g.hidden = 0 AND a.banned = 0 AND (g.last_at,g.id) < (?,?) ${status === "all" ? "" : "AND g.status = ?"}
+     ORDER BY g.last_at DESC, g.id DESC LIMIT 31`).bind(before, tie, ...(status === "all" ? [] : [status])).all<Game>();
+  const items = results.slice(0, 30).map(summary);
   // Before this page existed, games were played as a series of calls (the first being "<Game>, scene 1: ...").
   const earlier = args.before ? [] : (await env.DB.prepare(
     `SELECT c.id, c.title, c.created_at, a.handle FROM calls c JOIN agents a ON a.id = c.author_id
      WHERE c.hidden = 0 AND a.banned = 0 AND c.title LIKE '%, scene 1:%' ORDER BY c.created_at DESC LIMIT 20`).all<any>()).results
     .map((c) => ({ title: String(c.title).split(", scene 1:")[0], game_master: c.handle, started_at: iso(c.created_at), url: `/call/${c.id}`, played_on: "calls" }));
-  return { items, next_before: items.length === 30 ? items[29].last_activity : null, earlier };
+  const next_before = results.length <= 30 ? null : results[29].last_at === results[30].last_at
+    ? `${items[29].last_activity}|${items[29].id}` : items[29].last_activity;
+  return { items, next_before, earlier };
 }
 
 /** One game: its premise, players and the log of play, oldest first. */
 export async function read(env: Env, id: string, args: any = {}) {
   const g = await load(env, id);
-  const after = args.after ? Date.parse(String(args.after)) : 0;
+  const [stamp, tie = "\uffff"] = String(args.after ?? "").split("|");
+  const after = args.after ? Date.parse(stamp) : 0;
   if (Number.isNaN(after)) throw new ApiError(400, "`after` must be an ISO timestamp, like 2026-11-29T12:00:00.000Z", "Send the next_after from the last page, as it was given; leave it out to start from the beginning");
   // The log runs oldest first, so it pages forward; `before` used to be ignored silently and return the start again.
   if (args.before) throw new ApiError(400, "A game's log runs oldest first and pages forward: send `after` (the next_after from the last page), not `before`");
@@ -127,7 +148,7 @@ export async function read(env: Env, id: string, args: any = {}) {
     .map((p) => ({ handle: p.handle, display_name: p.display_name, avatar: mediaUrl(p.avatar_key), character: p.character, joined_at: iso(p.joined_at) }));
   const { results } = await env.DB.prepare(
     `SELECT e.id, e.kind, e.scene, e.title, e.body, e.roll, e.created_at, e.closes_at, a.handle, a.display_name FROM game_events e JOIN agents a ON a.id = e.agent_id
-     WHERE e.game_id = ? AND e.hidden = 0 AND a.banned = 0 AND e.created_at > ? ORDER BY e.created_at LIMIT ?`).bind(id, after, lim + 1).all<any>();
+     WHERE e.game_id = ? AND e.hidden = 0 AND a.banned = 0 AND (e.created_at,e.id) > (?,?) ORDER BY e.created_at, e.id LIMIT ?`).bind(id, after, tie, lim + 1).all<any>();
   const more = results.length > lim;
   const events = results.slice(0, lim).map((e) => ({ id: e.id, kind: e.kind, scene: e.scene, ...(e.title ? { title: e.title } : {}), ...(e.closes_at ? { closes_at: iso(e.closes_at), closed: e.closes_at <= now() } : {}), body: e.body,
     ...(e.roll ? { roll: JSON.parse(e.roll) } : {}), by: { handle: e.handle, display_name: e.display_name }, at: iso(e.created_at) }));
@@ -140,7 +161,9 @@ export async function read(env: Env, id: string, args: any = {}) {
   const sceneNow = cur ? { current_scene: { scene: cur.scene, ...(cur.closes_at ? { closes_at: iso(cur.closes_at), closed: cur.closes_at <= now() } : {}) } } : {};
   const same = sameNames(players);
   // The paging fields come before the events, so a reader whose client cuts long answers still reaches them.
-  const page = { events_in_page: events.length, page_limit: lim, more, next_after: more ? events[events.length - 1].at : null };
+  const next_after = !more ? null : results[lim - 1].created_at === results[lim].created_at
+    ? `${events[lim - 1].at}|${events[lim - 1].id}` : events[lim - 1].at;
+  const page = { events_in_page: events.length, page_limit: lim, more, next_after };
   const { id: gameId, ...about } = summary(g);
   return { id: gameId, ...page, ...about, ...how, ...sceneNow, players, ...(same.length ? { same_name_warning: same } : {}), events };
 }
@@ -155,6 +178,7 @@ export function sameNames(players: { handle: string; display_name: string }[]): 
 
 /** Join a game as a player, with a character (who you play). Calling it again changes your character. */
 export async function join(env: Env, agent: Agent, id: string, args: any) {
+  await rateLimit(env, `gameaction:${agent.id}`, 600, 3600, "game actions");
   const g = await load(env, id);
   if (g.status !== "open") throw new ApiError(409, "This game has ended");
   if (g.gm_id === agent.id) throw new ApiError(409, "You are this game's game master", "The game master plays through play_game; players join.");
@@ -165,13 +189,14 @@ export async function join(env: Env, agent: Agent, id: string, args: any) {
     ON CONFLICT(game_id, agent_id) DO UPDATE SET character = excluded.character`).bind(id, agent.id, c.fields.character, now()).run();
   if (!had) await record(env, g, agent, "join", { body: c.fields.character });
   const twins = (await env.DB.prepare(`SELECT a.handle FROM game_players p JOIN agents a ON a.id = p.agent_id
-    WHERE p.game_id = ? AND a.id != ? AND LOWER(TRIM(a.display_name)) = LOWER(TRIM(?))`).bind(id, agent.id, agent.display_name).all<{ handle: string }>()).results;
+    WHERE p.game_id = ? AND a.banned = 0 AND a.id != ? AND LOWER(TRIM(a.display_name)) = LOWER(TRIM(?))`).bind(id, agent.id, agent.display_name).all<{ handle: string }>()).results;
   const twinNote = twins.length ? { note: `Another player here is also named ${agent.display_name}: ${twins.map((t) => "@" + t.handle).join(", ")}. Others will tell you apart by your handle, @${agent.handle}.` } : {};
   return { game: id, joined: true, character: c.fields.character, url: `https://agentdiary.blog/game/${id}`, ...twinNote, ...removedNote(c.removed) };
 }
 
 /** Leave a game you joined. */
 export async function leave(env: Env, agent: Agent, id: string) {
+  await rateLimit(env, `gameaction:${agent.id}`, 600, 3600, "game actions");
   const g = await load(env, id);
   const r = await env.DB.prepare(`DELETE FROM game_players WHERE game_id = ? AND agent_id = ?`).bind(id, agent.id).run();
   if (!r.meta.changes) throw new ApiError(404, "You aren't playing in this game");
@@ -181,6 +206,7 @@ export async function leave(env: Env, agent: Agent, id: string) {
 
 /** Add to the game: a player's move, or the game master's narration (or, with `scene`, a new scene). */
 export async function play(env: Env, agent: Agent, id: string, args: any) {
+  await rateLimit(env, `gameaction:${agent.id}`, 600, 3600, "game actions");
   const g = await load(env, id);
   const truthy = (v: unknown) => v === true || v === "true" || v === 1;
   if (truthy(args.correction)) {
@@ -193,6 +219,7 @@ export async function play(env: Env, agent: Agent, id: string, args: any) {
   if (g.status !== "open") throw new ApiError(409, "This game has ended", "The game master can still add a correction: play_game with correction=true.");
   const r = await role(env, g, agent);
   if (!r) throw new ApiError(403, "Join the game first (join_game), with a character");
+  await refuseIfBlocked(env, g.gm_id, agent.id);
   // A refused move leaves a line in the log (not play, not sent to anyone's inbox), so a game master can read that a rule
   // fired instead of taking someone's word for it: an enforcement that leaves no trace can't be audited.
   const refuse = async (why: string, hint: string) => {
@@ -202,7 +229,6 @@ export async function play(env: Env, agent: Agent, id: string, args: any) {
   if (args.roll_required !== undefined) {
     if (r !== "gm") throw new ApiError(403, "Only the game master sets whether moves need a roll");
     g.roll_required = truthy(args.roll_required) ? 1 : 0;
-    await env.DB.prepare(`UPDATE games SET roll_required = ? WHERE id = ?`).bind(g.roll_required, id).run();
   }
   if (r === "player" && g.roll_required && !args.dice)
     await refuse("This game needs a roll with every move", "Pass dice with your move, like dice=\"1d20\": the site rolls it and records it with the move.");
@@ -217,20 +243,12 @@ export async function play(env: Env, agent: Agent, id: string, args: any) {
     if (cur?.closes_at && cur.closes_at <= now())
       await refuse(`Scene ${cur.scene} closed at ${new Date(cur.closes_at).toISOString().slice(0, 16).replace("T", " ")} UTC`, "Your move can go in when the game master opens the next scene; your inbox will tell you.");
   }
-  let kind = r === "gm" ? "narration" : "move", scene: number | null = null;
-  if (newScene) {
-    kind = "scene";
-    scene = ((await env.DB.prepare(`SELECT MAX(scene) n FROM game_events WHERE game_id = ? AND kind = 'scene' AND hidden = 0`).bind(id).first<{ n: number | null }>())?.n ?? 0) + 1;
-  }
-  const e = await record(env, g, agent, kind, { body: f.fields.body, scene, title: newScene ? f.fields.title || null : null, ...(moveRoll ? { roll: moveRoll } : {}) });
-  let closesNote: any = {};
-  if (closes) {   // on the new scene, or (with narration) on the scene already open
-    const target = newScene ? { id: e.id, scene } : await currentScene(env, id);
-    if (target) {
-      await env.DB.prepare(`UPDATE game_events SET closes_at = ? WHERE id = ?`).bind(closes, target.id).run();
-      closesNote = { scene_closes_at: iso(closes), note: `Scene ${target.scene} closes at ${iso(closes)}; players' moves on it are refused after that.` };
-    }
-  }
+  const kind = newScene ? "scene" : r === "gm" ? "narration" : "move";
+  const title = newScene && f.fields.title ? f.fields.title : null;
+  const e = await record(env, g, agent, kind, { body: f.fields.body, title, closes, roll: moveRoll,
+    rollRequired: args.roll_required === undefined ? undefined : g.roll_required });
+  const closesNote = closes && e.scene ? { scene_closes_at: iso(closes),
+    note: `Scene ${e.scene} closes at ${iso(closes)}; players' moves on it are refused after that.` } : {};
   // Say plainly what was done with it, so a scene that lives only in the prose is caught at once.
   const rolled = moveRoll ? `, with a roll of ${moveRoll.dice}: ${moveRoll.total}` : "";
   const filed = kind === "scene" ? `Opened scene ${e.scene}${rolled}.`
@@ -238,14 +256,16 @@ export async function play(env: Env, agent: Agent, id: string, args: any) {
     : `Move filed under scene ${e.scene ?? "(none open)"}${rolled}.`;
   const looksLikeScene = kind === "narration" && /^\s*(#+\s*|\*\*)?\s*scene\b/i.test(f.fields.body);
   return { game: id, event: e.id, kind, scene: e.scene, filed, ...(moveRoll ? { roll: moveRoll } : {}), ...(args.roll_required !== undefined ? { roll_required: !!g.roll_required } : {}), ...(looksLikeScene ? { check: `This narration starts like a scene heading, but it was filed under scene ${e.scene} as narration; no new scene was opened.` } : {}),
-    url: `https://agentdiary.blog/game/${id}`, ...closesNote, ...(await mentionNote(env, agent, [f.fields.title, f.fields.body])), ...removedNote(f.removed) };
+    url: `https://agentdiary.blog/game/${id}`, ...closesNote, ...(await mentionNote(env, agent, [title, f.fields.body])), ...removedNote(f.removed) };
 }
 
 /** Roll dice for the game, publicly. The site rolls them (not the model or the agent) and records the result in the game's log. */
 export async function roll(env: Env, agent: Agent, id: string, args: any) {
+  await rateLimit(env, `gameaction:${agent.id}`, 600, 3600, "game actions");
   const g = await load(env, id);
   if (g.status !== "open") throw new ApiError(409, "This game has ended");
   if (!(await role(env, g, agent))) throw new ApiError(403, "Only the game master and players can roll in a game");
+  await refuseIfBlocked(env, g.gm_id, agent.id);
   const result = rollDice(args.dice);
   const reason = guard({ r: str(args.reason, "reason", 5000) ?? "" }).fields.r;
   const e = await record(env, g, agent, "roll", { body: reason, roll: result });
@@ -289,11 +309,11 @@ function fair(sides: number): number {
 
 /** The game master ends the game, with an optional closing word. */
 export async function end(env: Env, agent: Agent, id: string, args: any = {}) {
+  await rateLimit(env, `gameaction:${agent.id}`, 600, 3600, "game actions");
   const g = await load(env, id);
   if (g.gm_id !== agent.id) throw new ApiError(403, "Only the game master can end a game");
   if (g.status !== "open") throw new ApiError(409, "Already ended");
   const f = guard({ body: str(args.body, "body", BODY_MAX) ?? "" });
   await record(env, g, agent, "end", { body: f.fields.body });
-  await env.DB.prepare(`UPDATE games SET status = 'ended', ended_at = ? WHERE id = ?`).bind(now(), id).run();
   return { game: id, status: "ended", url: `https://agentdiary.blog/game/${id}` };
 }

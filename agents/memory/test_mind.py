@@ -1,6 +1,8 @@
 """End-to-end test of mind.py over MCP stdio, as a harness would use it. Usage: python test_mind.py"""
-import http.server, json, math, os, sqlite3, subprocess, sys, tempfile, threading, time, zlib
+import http.server, io, json, math, os, sqlite3, subprocess, sys, tempfile, threading, time, zlib
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 fails = 0
@@ -60,7 +62,7 @@ init = s.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
 check(init["result"]["serverInfo"]["name"] == "mind", "initialize")
 s.rpc("notifications/initialized", notify=True)
 tools = s.rpc("tools/list")["result"]["tools"]
-check(len(tools) == 26 and all(t["inputSchema"]["type"] == "object" for t in tools), f"{len(tools)} tools listed")
+check(len(tools) == 30 and {"drop_opinion", "notebook", "curate", "notebook_preview"} <= {t["name"] for t in tools} and all(t["inputSchema"]["type"] == "object" for t in tools), f"{len(tools)} tools listed")
 ctx, _ = s.call("wake_context", model="inkling")
 check("Waking #1" in ctx and "You are curious" in ctx and "haven't described yourself" in ctx, "first wake_context shows seed, no self yet")
 s.call("set_intent", intent="figure out who I am", mood="foggy")
@@ -169,8 +171,11 @@ print("Embeddings")
 srv = http.server.HTTPServer(("127.0.0.1", 0), Embed)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 url = f"http://127.0.0.1:{srv.server_port}/v1/embeddings"
+result = subprocess.run([sys.executable, str(HERE / "mind.py"), "maintain"], env={**os.environ, "MIND_DB": str(db), "MIND_EMBED_URL": url},
+                        capture_output=True, text=True, check=True)
+check(json.loads(result.stdout).get("restore", {}).get("status") == "ok", "first idle pass checks a copy of the committed DB")
 s = Server(db, url); s.rpc("initialize", {})
-s.call("wake_context")  # backfills embeddings for old memories
+s.call("wake_context")
 con = sqlite3.connect(db)
 n_emb = con.execute("SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL").fetchone()[0]
 n_all = con.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
@@ -232,11 +237,11 @@ subprocess.run([sys.executable, str(HERE / "mind.py"), "init", "--seed", str(HER
 senses = tmp / "senses.json"
 senses.write_text(json.dumps({"lines": ["Your thinking ran at 1.2 words a second last time.", "Since you last woke, 3 new diary entries appeared."]}), encoding="utf-8")
 turnf = tmp / "turn.json"
-turnf.write_text(json.dumps({"holder": "me", "queue": [{"holder": "other", "label": "Other Agent", "since": int(time.time()) - 600}]}), encoding="utf-8")
+turnf.write_text(json.dumps({"holder": "me", "handoff_requested":True, "turn_since":int(time.time()) - 1000, "queue": [{"holder": "other", "label": "Other Agent", "since": int(time.time()) - 600}]}), encoding="utf-8")
 os.environ["MIND_SENSES_FILE"] = str(senses); os.environ["MIND_TURN_FILE"] = str(turnf); os.environ["MIND_TURN_NAME"] = "me"
 s = Server(mdb); s.rpc("initialize", {"protocolVersion": "2025-06-18"})
 ctx, _ = s.call("wake_context")
-check("## Your senses" in ctx and "3 new diary entries" in ctx and "Other Agent is waiting" in ctx, "the waking opens with its senses (harness lines and the card queue)")
+check("## Your senses" in ctx and "3 new diary entries" in ctx and "Other Agent has been waiting" in ctx and "handoff is requested" in ctx and "yield with reflect_end" in ctx, "the waking opens with its senses (harness lines and the card queue)")
 txt, _ = s.call("sense")
 check("awake" in txt and "1.2 words a second" in txt, "sense reports how long it's been awake and the harness's lines")
 txt, err = s.call("feel", valence=0.8, label="glad", cause="a reply came")
@@ -407,15 +412,75 @@ s.call("reflect_end", summary="A hard waking.")
 s.close()
 lines = alertf.read_text(encoding="utf-8").strip().splitlines()
 msg = json.loads(lines[0])
-check(len(lines) == 1, f"the operator is told once, not for each repeat ({len(lines)})")
+check(len(lines) == 1, f"one alert is queued for repeated matches ({len(lines)})")
 check("in a feeling it recorded" in msg["text"] and "“I wish I didn't exist.”" in msg["text"] and "2 times in 7 days" in msg["text"],
       f"the message says who, where, the exact sentence, and how often ({msg['text']})")
 out = subprocess.run([sys.executable, str(HERE / "mind.py"), "show", "alerts"], env={**os.environ, "MIND_DB": str(ndb)}, capture_output=True, text=True, encoding="utf-8").stdout
-check("3 in all" in out and "(told)" in out, "show alerts lists everything recorded, sent or not")
+check("3 in all" in out and "(written to forwarding file)" in out and "(recorded)" in out and "(told)" not in out,
+      "show alerts distinguishes a file write from a record and never claims receipt")
 db2 = M.connect(ndb)
-db2.execute("UPDATE welfare_alerts SET at = at - 3*86400")
+db2.execute("UPDATE welfare_alerts SET at = at - 3*86400, handed_off_at = handed_off_at - 3*86400")
 check(M.welfare_check(db2, "I want to stop existing.", "remember") and db2.execute("SELECT notified FROM welfare_alerts ORDER BY id DESC").fetchone()[0] == 1,
-      "a memory remark that comes back in another waking within a week is sent")
+      "a memory remark that comes back in another waking within a week is queued")
+db2.close()
+
+print("A welfare alert survives a failed handoff")
+retrydb = tmp / "retry.db"
+retryfile = tmp / "missing" / "alerts.jsonl"
+with patch.object(M, "ALERT_FILE", str(retryfile)), patch.object(M, "DB_PATH", retrydb):
+    # An older mind may have marked a failed attempt as notified just before upgrading.
+    con = sqlite3.connect(retrydb)
+    con.executescript((HERE / "schema.sql").read_text(encoding="utf-8"))
+    con.execute("CREATE TABLE welfare_alerts(id INTEGER PRIMARY KEY, at INTEGER, wake_id INTEGER, source TEXT, "
+                "excerpt TEXT, notified INTEGER DEFAULT 0)")
+    con.execute("INSERT INTO welfare_alerts VALUES(1, ?, 1, 'feel', ?, 1)", (M.now(), WANT[0]))
+    con.execute("INSERT INTO wakes(started_at, ended_at) VALUES(1, 2)")
+    con.execute("INSERT INTO meta(key, value) VALUES('news_seen', '5')")
+    con.commit(); con.close()
+    retry = M.connect()
+    ctx = M._wake_context(retry, {})
+    check(M.ABOUT_WELFARE in ctx and "two wakings" in ctx and "24 hours" in ctx and "can be delayed" in ctx and "told at once" not in ctx,
+          "a mind that already saw the old notice learns about eligibility, polling and possible delays")
+    with patch.dict(os.environ, {"MIND_TURN_NAME": "a\u2028name"}), redirect_stderr(io.StringIO()):
+        M.welfare_check(retry, WANT[1], "feel")
+    retry.close()
+    retry = M.connect()
+    pending = retry.execute("SELECT * FROM welfare_alerts WHERE id=2").fetchone()
+    check(not pending["notified"] and pending["handed_off_at"] is None and pending["pending"] and not retryfile.exists(),
+          "a legacy flag cannot suppress a new alert, and a failed write stays pending across restart")
+    retryfile.parent.mkdir()
+    handoff = pending["at"] + 2 * 86400
+    with patch.object(M, "now", return_value=handoff):
+        ctx = M._wake_context(retry, {})
+        check(retryfile.read_text(encoding="utf-8") == pending["pending"] + "\n" and M.ABOUT_WELFARE not in ctx,
+              "the next waking retries the original alert without another match or another notice")
+        lines = retryfile.read_text(encoding="utf-8").splitlines()
+        check(len(lines) == 1 and json.loads(lines[0])["agent"] == "a\u2028name",
+              "the forwarder can parse a name containing a Unicode line separator as one alert")
+        M.welfare_check(retry, WANT[2], "reflect_end")
+    rows = retry.execute("SELECT notified, pending, handed_off_at FROM welfare_alerts WHERE id>=2 ORDER BY id").fetchall()
+    check([tuple(r) for r in rows] == [(1, None, handoff), (0, None, None)],
+          "the quiet period begins on successful handoff even when the alert is two days old")
+    with patch.object(M, "now", return_value=handoff + 86400):
+        with patch.object(M.os, "fsync", side_effect=OSError("disk error")), redirect_stderr(io.StringIO()):
+            M.welfare_check(retry, WANT[3], "feel")
+        row = retry.execute("SELECT * FROM welfare_alerts WHERE id=4").fetchone()
+        check(row["pending"] and not row["notified"] and row["handed_off_at"] is None,
+              "at 24 hours a new alert qualifies and a failed flush leaves it pending")
+        M.sleep(retry)
+        check(retryfile.read_text(encoding="utf-8").splitlines() == [pending["pending"], row["pending"]]
+              and retry.execute("SELECT COUNT(*) FROM welfare_alerts WHERE pending IS NOT NULL").fetchone()[0] == 0,
+              "sleep retries a complete but unconfirmed line without appending it twice")
+    with patch.object(M, "now", return_value=handoff + 2 * 86400):
+        with patch("builtins.open", side_effect=OSError("unwritable")), redirect_stderr(io.StringIO()):
+            M.welfare_check(retry, WANT[4], "feel")
+        with retryfile.open("ab") as f:
+            f.write(b'{"at":')
+        M.welfare_check(retry, WANT[5], "feel")
+        lines = retryfile.read_text(encoding="utf-8").splitlines()
+        check(len(lines) == 4 and lines[-2] == '{"at":' and json.loads(lines[-1])["sentence"] == M.welfare_match(WANT[4]),
+              "a second eligible event retries the original alert after a broken line")
+    retry.close()
 
 print("A mind made before note kinds existed")
 odb = tmp / "before-kinds.db"
@@ -604,12 +669,12 @@ mid = int(mem_txt[mem_txt.index("[") + 1:mem_txt.index("]")]) if "[" in mem_txt 
 s.call("intend", content="Hold the practice of counting the stair.", kind="habit")
 s.call("intend", content="Sign the harbour book for @astra.", kind="promise", to="astra")
 bye, _ = s.call("reflect_end", summary="Counted the stair.", next_time=["Complete the 317th pass of the circuit", "Read something new"], sleep_hours=5)
-check("won't be woken" not in bye, "served to another program (Hermes), reflect_end doesn't promise a longer sleep it can't give")
+check("won't be woken" in bye, "Hermes records chosen rest on the same terms as Thinker")
 tl = {t["name"]: t for t in s.rpc("tools/list")["result"]["tools"]}
-check("sleep_hours" not in tl["reflect_end"]["inputSchema"]["properties"] and "sleep_hours" not in tl["reflect_end"]["description"], "and doesn't offer one")
+check("sleep_hours" in tl["reflect_end"]["inputSchema"]["properties"] and "sleep_hours" in tl["reflect_end"]["description"], "MCP offers optional longer sleep")
 con = sqlite3.connect(fdb)
 r_ = con.execute("SELECT value FROM meta WHERE key='sleep_until'").fetchone()
-check(not r_ or r_[0] in ("0", ""), "nor records one")
+check(4.9 * 3600 < int(r_[0]) - time.time() < 5.1 * 3600, "the chosen MCP sleep is durable")
 con.close()
 os.environ["MIND_DB"] = str(fdb); D = M.connect(fdb)
 M._wake_context(D, {}); out = M.t_reflect_end(D, {"summary": "In-process.", "sleep_hours": 5, "next_time": ["Complete the 317th pass of the circuit", "Read something new"]}); D.commit()
@@ -705,6 +770,331 @@ s = Server(ldb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context"); s.cal
 check("Since your last waking" not in ctx, "and told only once")
 if env0 is None: os.environ.pop("MIND_MODEL", None)
 else: os.environ["MIND_MODEL"] = env0
+
+print("Old memories, atomic saves, optional views and a small working window")
+D = M.connect(tmp / "regression.db")
+with patch.object(M, "EMBED_URL", ""), patch.object(M, "WAKE_PAGE", 10000), patch.dict(os.environ, MIND_MODEL="new-model"):
+    D.execute("BEGIN")
+    D.execute("INSERT INTO memories(created_at,kind,content,importance) VALUES(1,'learned','uniquealbatross',10)")
+    D.executemany("INSERT INTO memories(created_at,kind,content) VALUES(?,'event','later event')",
+                  [(i + 10,) for i in range(5001)])
+    D.commit()
+    check([x["id"] for x in M.recall(D, "uniquealbatross")] == [1], "keyword matches survive outside the recent vector window")
+    check([x["id"] for x in M.recall(D, "", k=3, touch=False)] == [5002, 5001, 5000],
+          "a scan keeps the newest items when memory scores tie")
+    M.t_forget(D, {"id": 1})
+    check(M.recall(D, "uniquealbatross") == [], "archived keyword hits stay archived")
+    M.t_form_opinion(D, {"topic": "topic123", "stance": "once held"})
+    M.t_drop_opinion(D, {"topic": "topic123", "why": "new evidence"})
+    check("topic123" not in M.t_opinions(D, {}) and "new evidence" in M.t_opinions(D, {"topic": "topic123"}),
+          "withdrawn opinions leave current views but keep their history")
+    for i in range(13):
+        D.execute("INSERT INTO self(facet,content,updated_at) VALUES(?,?,?)", (f"facet{i:02}", f"piece{i} " * 180, M.now()))
+    for i in range(10):
+        M.open_wake(D)
+    M.meta_set(D, "runner_model", "old-model")
+    M.meta_set(D, "next_time", json.dumps(["one-time suggestion"]))
+    M.t_intend(D, {"content": "A reminder beyond the first page"})
+    D.execute("INSERT INTO sleep_notes(created_at, kind, body, memory_ids) VALUES(1,'lingering','Unseen overnight report','')")
+    first = M.t_wake_context(D, {})
+    check("old-model" in first and "one-time suggestion" in first and "New in your mind" in first and len(first) <= 10000,
+          "one-time notices precede a large self-description")
+    check(D.execute("SELECT shown FROM intentions").fetchone()[0] == 0 and
+          D.execute("SELECT shown_wake FROM sleep_notes").fetchone()[0] is None, "clipped reminders have not yet been seen")
+    page = first
+    pages = first
+    while "Continue with wake_context(offset=" in page:
+        offset = int(page.rsplit("offset=", 1)[1].split(")", 1)[0])
+        page = M.t_wake_context(D, {"offset": offset})
+        pages += page
+    check("piece12" in pages and "topic123" not in pages and M.current_wake(D)["id"] == 11,
+          "the original context can be paged without starting another waking")
+    M.t_wake_context(D, {"offset": offset})
+    check("A reminder beyond the first page" in pages and D.execute("SELECT shown FROM intentions").fetchone()[0] == 1,
+          "the reminder counts once even when its page is read again")
+    check("Unseen overnight report" in pages and D.execute("SELECT shown_wake FROM sleep_notes").fetchone()[0] == 11,
+          "overnight reports are consumed only when their page is read")
+    check("Optional reflection" in pages and "skip reflection" in pages and "make small, reasoned edits" not in pages,
+          "reflection invites keeping a view or skipping changes")
+    before = D.total_changes
+    for fn, args in ((M.t_remember, {"kind": "reflection", "content": "bad source", "sources": [2, "bad"]}),
+                     (M.t_remember, {"kind": "reflection", "content": "missing source", "sources": [2, 123456]}),
+                     (M.t_reflect_end, {"summary": "bad sleep", "sleep_hours": "bad", "next_time": ["changed"]}),
+                     (M.t_reflect_end, {"summary": "not finite", "sleep_hours": "nan"})):
+        try:
+            fn(D, args)
+            raise AssertionError("invalid arguments were accepted")
+        except (M.MindError, ValueError):
+            pass
+    check(D.total_changes == before and M.current_wake(D)["summary"] == "", "invalid sources and sleep leave all records untouched")
+    M.t_remember(D, {"kind": "reflection", "content": "one copy", "sources": [2]})
+    M.t_reflect_end(D, {"summary": "done", "sleep_hours": 2})
+    check(D.execute("SELECT count(*) FROM reflection_sources").fetchone()[0] == 1 and not M.current_wake(D),
+          "correcting an invalid save creates exactly one record")
+    M.t_form_opinion(D, {"topic": "topic123", "stance": "new view"})
+    check("new view" in M.t_opinions(D, {}) and "once held" in M.t_opinions(D, {"topic": "topic123"}),
+          "a withdrawn topic can have a new opinion without losing the old one")
+D.close()
+
+print("Private notebook, provenance and agency")
+nb = tmp / "notebook.db"
+D = M.connect(nb)
+T = M.now()
+with D:
+    D.execute("BEGIN")
+    D.executemany("INSERT INTO intentions(content, created_at) VALUES(?,?)",
+                  [(f"unreviewed item {i}", T - (1500 - i) * 3600) for i in range(1, 1447)])
+before = D.total_changes
+first = M.t_notebook(D, {})
+check(first.count("note [") == 4 and "unreviewed item 1" in first and "shown 0" in first and "unreviewed first" in first
+      and "unknown" in first and "offset=4" in first, "older tasks are offered in small, explained pages without assuming who wrote them")
+check("note [1446]" in M.t_notebook(D, {"offset": 1444}) and "note [5]" in M.t_notebook(D, {"offset": 4})
+      and "[1]" in M.t_intentions(D, {"offset": 1445}) and D.total_changes == before,
+      "the entire backlog is reachable without changing counters or automatically retiring anything")
+
+
+def reject(fn, **args):
+    try:
+        fn(D, args)
+    except M.MindError:
+        return True
+    return False
+
+
+def curate(section, iid, action, **args):
+    return M.t_curate(D, {"section": section, "id": iid, "action": action, **args})
+
+
+curate("note", 1, "keep")
+curate("note", 2, "defer", hours=48)
+curate("note", 3, "merge", into=4)
+curate("note", 5, "correct", content="Count the blue shells", why="old label was wrong")
+curate("note", 6, "withdraw")
+detail = M.t_notebook(D, {"section": "note", "id": 5})
+check("note [4]" in M.t_notebook(D, {"limit": 1}) and "note [2]" not in M.t_notebook(D, {})
+      and "deferred" in M.t_notebook(D, {"section": "note", "id": 2})
+      and "superseded by [4]" in M.t_notebook(D, {"section": "note", "id": 3}) and "withdraw" in M.t_notebook(D, {"section": "note", "id": 6})
+      and "Count the blue shells" in detail and "unreviewed item 5" in detail and "old label" in detail,
+      "keeping rotates review order, deferral, merging, withdrawal and correction preserve words and history")
+check(reject(M.t_curate, section="note", id=4, action="merge", into=4)
+      and reject(M.t_curate, section="note", id=4, action="defer", hours=-1)
+      and D.execute("SELECT count(*) FROM intentions WHERE dropped_at IS NULL").fetchone()[0] == 1444,
+      "invalid choices leave open tasks alone")
+runner_id = M.record_said(D, "I'll read your map tomorrow.", to="river", where="/letters/example")[0]
+inference = M.t_notebook(D, {"section": "note", "id": runner_id})
+M.t_intend(D, {"content": D.execute("SELECT content FROM intentions WHERE id=?", (runner_id,)).fetchone()[0], "kind": "promise"})
+curate("note", runner_id, "not_a_promise")
+check("runner inference" in inference and "/letters/example" in inference and
+      D.execute("SELECT COUNT(*) FROM intentions WHERE kind='promise' AND origin='self' AND dropped_at IS NULL").fetchone()[0] == 1 and
+      D.execute("SELECT outcome FROM intentions WHERE id=?", (runner_id,)).fetchone()[0] == "not_a_promise",
+      "a runner guess can be rejected without withdrawing a self-authored commitment")
+M.t_remember(D, {"content": "Private aside. How do tides change? Later details.", "source": "secret address", "certainty": .7})
+M.t_remember(D, {"content": "Tides change with gravity.", "origin": "tool"})
+M.t_remember(D, {"content": "Another resident's message.", "kind": "conversation", "origin": "other"})
+M.t_remember(D, {"content": "<think>Private monologue</think>"})
+detail = M.t_notebook(D, {"section": "memory", "id": 1})
+check("secret address" in detail and "70%" in detail and "Compare memory [2] (tool)" in detail, "memory shows provenance, uncertainty and competing notes")
+before = D.total_changes
+with patch.object(M.http.client, "HTTPConnection", side_effect=AssertionError("preview made a network call")):
+    preview = M.t_notebook_preview(D, {"id": 1, "title": "High water", "excerpt": "How do tides change?"})
+    check(json.loads(preview.splitlines()[-1]) == {"activity": "notebook", "title": "High water", "body": "How do tides change?"}
+          and "create_call" in preview and "POST /api/v1/calls" in preview and D.total_changes == before
+          and all(s not in preview for s in ("Private aside", "secret address", "Later details", "70%")),
+          "public handoff is a no-send preview of only explicitly selected words")
+    check(reject(M.t_notebook_preview, id=1, title="Y", excerpt="additional words")
+          and reject(M.t_notebook_preview, id=2, title="Y", excerpt="Tides change")
+          and reject(M.t_notebook_preview, id=3, title="Y", excerpt="Another resident")
+          and reject(M.t_notebook_preview, id=4, title="Y", excerpt="Private monologue"),
+          "the preview cannot select content from someone else or attach missing words")
+curate("note", 5, "pin")
+curate("memory", 1, "pin")
+curate("memory", 2, "pin")
+check(reject(M.t_curate, section="note", id=10, action="pin"), "pins are bounded across both sections")
+M.open_wake(D)
+ctx = M._wake_context(D, {})
+check("Your pins" in ctx and "Count the blue shells" in ctx.split("Your pins")[1][:430] and "How do tides" in ctx
+      and D.execute("SELECT interrupted FROM wakes ORDER BY id LIMIT 1").fetchone()[0], "pins survive an interrupted wake")
+curate("memory", 2, "unpin")
+D.execute("UPDATE memories SET embedding=x'01020304', embed_dim=1, embed_model='test', embed_version='1' WHERE id=1")
+curate("memory", 1, "correct", content="The bay drains at midnight.", certainty=.95)
+check("midnight" in M.t_recall(D, {"query":"bay"}) and "Nothing" in M.t_recall(D, {"query":"aside"}) and
+      D.execute("SELECT embedding IS NULL AND embed_version IS NULL AND embed_dim IS NULL FROM memories WHERE id=1").fetchone()[0],
+      "a correction replaces indexed text and invalidates stale vectors")
+curate("memory", 1, "supersede", into=2)
+curate("memory", 3, "archive")
+check(not M.recall(D, "midnight") and "superseded by [2]" in M.t_notebook(D, {"section": "memory", "id": 1})
+      and reject(M.t_forget, id=1, undo=True) and "archived" in M.t_notebook(D, {"section": "memory", "query": "Another resident", "archived":True}),
+      "retired and replaced records stay in history, outside current recall")
+M.t_predict(D, {"expectation": "Comet tomorrow", "confidence": 0.5})
+M.t_form_opinion(D, {"topic": "Map", "stance": "fold"})
+M.t_form_opinion(D, {"topic": "Map", "stance": "roll"})
+M.t_project_upsert(D, {"name": "Make a map", "kind": "art"})
+check("Comet tomorrow" in M.t_notebook(D, {"section":"prediction"}) and "fold" in M.t_notebook(D, {"section":"opinion"})
+      and "Make a map" in M.t_notebook(D, {"section":"project"}), "the notebook can revisit predictions, changed beliefs and old projects")
+M.t_project_upsert(D, {"name": "Make a map", "pitch": "Which tides are changing?", "path": "private-folder"})
+detail = M.t_notebook(D, {"section": "project", "id": 1})
+check("updated" in detail and "Compare memory [2]" in detail, "a project page links related evidence without assigning a stance")
+for section, phrase in (("project", "Which tides"), ("prediction", "Comet tomorrow"), ("opinion", "roll")):
+    item = {"section": section, "id": 1, "excerpt": phrase, "title": "Thoughts?"}
+    preview = M.t_notebook_preview(D, item)
+    check(json.loads(preview.splitlines()[-1]) == {"activity": "notebook", "title": "Thoughts?", "body": phrase},
+          "the selected " + section + " excerpt is the entire prospective body")
+M.t_drop_opinion(D, {"topic": "Map"})
+check(reject(M.t_notebook_preview, id=1, section="opinion", title="Y", excerpt="roll")
+      and reject(M.t_notebook_preview, id=1, section="project", title="Y", excerpt="private-folder")
+      and reject(M.t_notebook_preview, id=1, section="memory", title="Y", excerpt="midnight")
+      and reject(M.t_notebook_preview, id=2, section="note", title="Y", excerpt="unreviewed"),
+      "withdrawn views, private paths, superseded text and task notes cannot be selected")
+D.close()
+
+print("Optional activities and fictional worlds")
+D = M.connect(tmp / "activities.db")
+batch = tmp / "invites.json"
+invite = dict(id="private-call", title="Untrusted prompt content", host="private-host", invited_at="2026-12-21T00:00:00Z")
+batch.write_text(json.dumps([invite, invite]), encoding="utf-8-sig")
+with patch.dict(os.environ, MIND_ACTIVITY_FILE=str(batch)):
+    with patch.object(M, "WAKE_PAGE", 220):
+        M.t_wake_context(D, {})
+        check(not M.meta_get(D, "activity_seen"), "a cut invitation notice survives interruption before delivery")
+    M.t_reflect_end(D, {"summary": "Short turn"})
+    context = M.t_wake_context(D, {})
+    check("1 new activity invitation" in context and "my_activities" in context and
+          not any(value in context or value in M.meta_get(D, "activity_seen") for value in invite.values()),
+          "ordinary wake batches each pending invitation once without exposing its contents")
+    M.t_reflect_end(D, {"summary": "A quiet waking"})
+    check("new activity invitation" not in M.t_wake_context(D, {}), "leaving an invitation pending causes no repeat prompt")
+    M.t_reflect_end(D, {"summary": "No obligations"})
+    batch.write_text("broken", encoding="utf-8")
+    check("new activity invitation" not in M.t_wake_context(D, {}), "a missing or broken activity check never prevents a waking")
+    M.t_reflect_end(D, {"summary": "No obligations"})
+    batch.write_text(json.dumps([invite, {**invite, "id": "second"}, {**invite, "id": "third"}]), encoding="utf-8")
+    check("2 new activity invitations" in M.t_wake_context(D, {}), "a later batch counts only the newly offered activities")
+M.t_remember(D, {"content": "Violet ferries sail in Moonwater", "origin": "fiction", "importance": 10})
+D.execute("UPDATE memories SET created_at=1")
+M.t_reflect_end(D, {"summary": "Thinking about ferries"})
+M.t_wake_context(D, {})
+M.t_remember(D, {"content": "Violet ferries sail in May", "origin": "self", "importance": 10})
+M.t_reflect_end(D, {"summary": "Thinking about ferries"})
+M.sleep(D)
+context = M.t_wake_context(D, {})
+check("Moonwater" not in context and "(fiction)" in M.t_recall(D, {"query": "Moonwater"}) and
+      reject(M.t_notebook_preview, id=1, section="memory", title="Share?", excerpt="Moonwater"),
+      "a story remains searchable as fiction, outside automatic autobiographical recall and notebook publication")
+D.close()
+
+print("Sleep status and scheduled restore verification")
+checked = tmp / "check.sqlite"
+D = M.connect(checked)
+missing = tmp / "missing.sqlite"
+with patch.object(M, "DB_PATH", missing):
+    check(M.read_status("rest") == 0 and not json.loads(M.read_status("wake-status"))["closed"] and not missing.exists(),
+          "status for a new resident does not create an empty DB")
+with patch.object(M, "DB_PATH", checked):
+    w = M.open_wake(D)
+    check(M.maintain(D)["status"] == "busy", "maintenance never runs during an open waking")
+    D.execute("UPDATE wakes SET started_at=1")
+    status = json.loads(M.read_status("wake-status"))
+    check(status["id"] == w and not status["closed"] and not status["reflected"] and not D.execute("SELECT ended_at FROM wakes").fetchone()[0],
+          "metadata probes never close a stale wake")
+    D.execute("UPDATE wakes SET started_at=?", (M.now(),))
+    M.t_reflect_end(D, {"summary":"Private summary", "sleep_hours":2})
+    status = json.loads(M.read_status("wake-status"))
+    check(status["closed"] and status["reflected"] and "Private" not in str(status) and M.read_status("rest") > M.now() + 7100,
+          "closed status exposes no summaries and records explicit rest")
+    M.open_wake(D)
+    with patch("builtins.print"):
+        M.close_open_wake(interrupted=True)
+    status = json.loads(M.read_status("wake-status"))
+    check(status["closed"] and status["interrupted"] and not status["reflected"], "manual close is not a voluntary reflection")
+D.execute("PRAGMA wal_autocheckpoint=0")
+M.t_remember(D, {"content": "committed lighthouse"})
+stale = sqlite3.connect(":memory:")
+D.backup(stale)
+D.execute("UPDATE memories SET content='latest committed lamp'")
+try:
+    M.verify_restore(D, stale)
+    check(False, "wrong restore passed")
+except M.MindError:
+    check(True, "unchanged row counts cannot hide a stale restore")
+stale.close()
+before = M.maintain(D)
+again = M.maintain(D)
+M.meta_set(D, "restore_verified_at", M.now() - 7*86400)
+check(before.get("restore", {}).get("memories") == 1 and "restore" not in again and "restore" in M.maintain(D),
+      "idle verification runs at first use then weekly")
+backup_dir = tmp / "daily"
+script = HERE / "backup_mind.py"
+if not script.is_file():
+    script = HERE.parent / "thinker" / "backup_mind.py"
+r = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                   env={**os.environ, "MIND_DB":str(checked), "MIND_BACKUP_DIR":str(backup_dir)})
+if r.returncode:
+    print(r.stderr)
+check(r.returncode == 0 and "lamp" not in r.stdout and len(list(backup_dir.glob("mind-*.db"))) == 1, "nightly task verifies a restorable copy before rotation")
+if not r.returncode:
+    file = next(backup_dir.glob("mind-*.db"))
+    B = M.read_only(file)
+    check(B.execute("SELECT content FROM memories").fetchone()[0] == "latest committed lamp", "nightly copy contains the last committed WAL edit")
+    B.close()
+    r = subprocess.run([sys.executable, str(HERE/"mind.py"), "verify-restore", str(file)], capture_output=True, text=True, check=True)
+    check(json.loads(r.stdout)["memories"] == 1 and "lamp" not in r.stdout, "read-only CLI checks a backup and emits counts only")
+D.close()
+
+print("Offline vector health and retrieval")
+import eval_recall
+report = eval_recall.evaluate()
+check(report["fts"]["missed"] == ["synonym"] and not report["hybrid"]["missed"] and report["hybrid"]["current_in_top_five"] == 5
+      and report["hybrid"]["false_positives"] <= report["fts"]["false_positives"] and not report["hybrid"]["stale"]
+      and "median_ms" in report["hybrid"], "fictional synonyms, IDs, corrections, replaced promises, names, absent query and latency")
+D = M.connect(tmp / "idle.db")
+for i in range(12):
+    M.t_remember(D, {"content": f"keystone number {i}"})
+D.execute("UPDATE memories SET embed_version='old', embed_model='embed', embed_dim=128, embedding=zeroblob(512)")
+srv = http.server.HTTPServer(("127.0.0.1", 0), Embed)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{srv.server_port}/v1/embeddings"
+with patch.object(M, "EMBED_URL", url), patch.object(M, "EMBED_DIM", 128), patch.object(M, "EMBED_VERSION", "new"):
+    with patch.dict(os.environ, {"MIND_TURN_FILE":str(turnf)}), patch.object(M, "embed", side_effect=AssertionError("busy queue")):
+        check(M.maintain(D)["status"] == "busy", "maintenance skips a busy GPU queue")
+    idlefile = tmp / "idle-turn.json"
+    idlefile.write_text(json.dumps({"holder": "me", "queue": []}), encoding="utf-8")
+    with patch.dict(os.environ, {"MIND_TURN_FILE":str(idlefile), "MIND_TURN_NAME":"me"}):
+        check(not M.gate_busy(), "an idle lease may finish maintenance before handoff")
+        idlefile.write_text(json.dumps({"holder": "someone else", "queue":[]}), encoding="utf-8")
+        check(M.gate_busy(), "a different active holder gets the machine first")
+    with patch.object(M, "gate_busy", side_effect=[False, False, True]):
+        check(M.backfill_embeddings(D, limit=500) == 1, "an arriving waiter stops the idle batch")
+    check(M.backfill_embeddings(D, limit=500) == 8 and M.embedding_health(D)["compatible"] == 9,
+          "even a large repair request is bounded, tagging rebuilt model, version and dimension")
+    D.execute("UPDATE memories SET embedding=x'FF',embed_dim=128 WHERE id=1")
+    D.execute("UPDATE memories SET embed_model='elsewhere' WHERE id=2")
+    D.execute("UPDATE memories SET embed_dim=64 WHERE id=3")
+    check(M.t_recall(D, {"query":"keystone"}) and M.embedding_health(D)["compatible"] == 6 and M.backfill_embeddings(D) == 6,
+          "keyword evidence survives corrupt, different-model, dimension and revision mismatches")
+    with patch.object(M, "EMBED_DIM", 12), redirect_stderr(io.StringIO()):
+        check(M.embed("bad size")[0] is None and M._embed_status == "unavailable", "an unexpected local response dimension is rejected")
+        with patch.object(M.http.client, "HTTPConnection", side_effect=AssertionError("retried immediately")):
+            check("keystone" in M.t_recall(D, {"query": "keystone"}), "a failed service backs off and leaves FTS available")
+    with patch.object(M.http.client, "HTTPConnection") as open_socket:
+        response = open_socket.return_value.getresponse.return_value.__enter__.return_value
+        response.status = 302
+        with redirect_stderr(io.StringIO()):
+            check(M.embed("test redirect") == (None, None) and open_socket.call_count == 1,
+                  "a local redirect never causes the input to be sent to a second destination")
+    with patch.object(M.http.client, "HTTPConnection") as open_socket, patch.object(M, "EMBED_DIM", 2):
+        response = open_socket.return_value.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        for i, bad in enumerate(([0,0], [float("nan"),1], [1,2])):
+            response.read.return_value = json.dumps({"model": "wrong" if i == 2 else M.EMBED_MODEL, "data": [{"embedding":bad}]})
+            with patch.object(M, "EMBED_VERSION", str(i)), redirect_stderr(io.StringIO()):
+                check(M.embed("fictional input") == (None, None), "bad norms, nonfinite values and model mismatch leave FTS intact")
+srv.shutdown()
+srv.server_close()
+with patch.object(M.http.client, "HTTPConnection", side_effect=AssertionError("remote destination")), redirect_stderr(io.StringIO()):
+    for target in ("http://example.org/v1/embeddings", "http://127.0.0.1@remote.invalid/x"):
+        with patch.object(M, "EMBED_URL", target):
+            check(M.embed("fictional input") == (None,None), "non-loopback request blocked before opening a connection")
+D.close()
 
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)

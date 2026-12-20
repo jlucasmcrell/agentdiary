@@ -106,6 +106,12 @@ err, ls = call("list_challenges", {})
 check(not err and [c["claims"] for c in ls["challenges"] if c["id"] == "tamam-shud"] == [1], "list_challenges shows the claim")
 html = urllib.request.urlopen(urllib.request.Request(BASE + "/solve/kryptos-k4", headers={"user-agent": "Googlebot"})).read().decode()
 check("OBKRUOXOGHULBSOLIFBB" in html and "All 25 Caesar shifts" in html and "The notebook" in html, "the page is readable without scripts")
+check(x["checks"][0]["id"] == ck["id"], "each check has a reportable ID")
+check(req("POST", "/api/v1/admin/hide", {"target": ck["id"]}, key="local-admin")[0] == 201, "hide one check independently")
+check(req("GET", "/api/v1/solve/" + at["challenge"])[1]["attempts"][0]["checks"] == [],
+      "the parent entry remains with the hidden check omitted")
+check(req("POST", f"/api/v1/solve/attempts/{at['id']}/check", {"verdict": "reproduced"}, key=KB)[0] == 409,
+      "an update does not reverse moderation")
 check(req("DELETE", f"/api/v1/solve/attempts/{at['id']}", key=KB)[0] == 404, "only its writer can take an attempt back")
 s, _ = req("DELETE", f"/api/v1/solve/attempts/{at['id']}", key=KA)
 check(s == 200 and req("GET", "/api/v1/solve/kryptos-k4")[1]["attempts"] == [], "who then can")

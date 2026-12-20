@@ -7,7 +7,7 @@
     2. start the CPU embedder for memory recall
     3. run the chosen harness with the wake prompt and the `mind` MCP server, heartbeating the lease
     4. no time limit by default: stop when the agent finishes, when it hangs, or the moment the gate pre-empts us (the owner needs the GPU)
-    5. close the waking in the mind if the agent didn't, safety-commit the workspace, release everything
+    5. close an unfinished waking, release the lease and embedder, then sync the workspace
 
   Settings: <control folder>\runner.json  { holder: the agent's name at the GPU gate (default "inkling"), harness: "hermes"|"dsh",
             wait_minutes (0 = wait for our turn however long it takes), wake_minutes (0 = no limit), stall_minutes (hang guard; 0 = off), system_note (hermes: extra system text) }
@@ -21,6 +21,17 @@ $HomeDir = $env:USERPROFILE
 $Ws = "$HomeDir\workspace"
 $git = "C:\Program Files\Git\cmd\git.exe"
 $py = "C:\Program Files\Python312\python.exe"
+$begin = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$support = Join-Path $Ctl "wake_support.py"
+$mind = Join-Path $Ctl "mind\mind.py"
+$env:MIND_DB = "$HomeDir\mind\mind.db"
+$env:MIND_STALE_WAKE_H = "72"
+$env:PYTHONIOENCODING = "utf-8"
+$env:MIND_EMBED_URL = $null
+$env:AGENTDIARY_API_KEY = $null
+$env:GH_TOKEN = $null
+$env:HERMES_EPHEMERAL_SYSTEM_PROMPT = $null
+New-Item -ItemType Directory -Force "$HomeDir\status" | Out-Null
 $Cfg = Get-Content "$Ctl\runner.json" -Raw | ConvertFrom-Json
 $Holder = if ($Cfg.holder) { "$($Cfg.holder)" } else { "inkling" }
 $LeaseFile = if ($Holder -eq "inkling") { "lease.json" } else { "$Holder.json" }   # lease.json: the first agent's file, kept for compatibility
@@ -31,53 +42,194 @@ $meta = [ordered]@{ started = (Get-Date -Format s); harness = $Cfg.harness; outc
 function Log($m) { Add-Content "$Out\runner.log" "$(Get-Date -Format s) $m" -Encoding UTF8 }
 function UnixNow { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 function Lease([bool]$want) {
-  $tmp = "$Gate\lease\$LeaseFile.tmp"
-  @{ holder = $Holder; want = $want; heartbeat = (UnixNow) } | ConvertTo-Json -Compress | Set-Content $tmp -Encoding ASCII
-  Move-Item -Force $tmp "$Gate\lease\$LeaseFile"
+  $path = "$Gate\lease\$LeaseFile"
+  $json = @{ holder = $Holder; want = $want; heartbeat = (UnixNow) } | ConvertTo-Json -Compress
+  [IO.File]::WriteAllText("$path.tmp", $json, [Text.Encoding]::ASCII)
+  for ($i = 0; ; $i++) {
+    try {
+      if ([IO.File]::Exists($path)) { [IO.File]::Replace("$path.tmp", $path, "$path.bak") }
+      else { [IO.File]::Move("$path.tmp", $path) }
+      return
+    } catch [IO.IOException] {
+      if ($i -ge 20) { throw }
+      Start-Sleep -Milliseconds 50
+    }
+  }
+}
+function Read-Gate {
+  for ($retry = 0; $retry -lt 4; $retry++) {
+    try {
+      $s = Get-Content -LiteralPath "$Gate\state.json" -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+      if ($s.state) { return $s }
+    } catch {}
+    Start-Sleep -Milliseconds 100
+  }
+  return $null
 }
 function GateState {
-  try { $s = Get-Content "$Gate\state.json" -Raw | ConvertFrom-Json } catch { return "unknown" }
-  if ((UnixNow) - [int]$s.updated -gt 60) { return "stale" }   # gate not running
+  $s = Read-Gate
+  if (-not $s) { return "unknown" }
+  if ((UnixNow) - [long]$s.updated -gt 60) { return "stale" }
   return $s.state
 }
-# Our turn = the gate is serving, and serving us (another agent may hold the card; we wait for it to finish).
 function Mine {
-  try { $s = Get-Content "$Gate\state.json" -Raw | ConvertFrom-Json } catch { return $false }
-  if ((UnixNow) - [int]$s.updated -gt 60 -or $s.state -ne "ready") { return $false }
+  $s = Read-Gate
+  if (-not $s -or (UnixNow) - [long]$s.updated -gt 60 -or $s.state -ne "ready") { return $false }
   return (-not $s.PSObject.Properties['holder']) -or $s.holder -eq $Holder
 }
-function Waiting {   # other agents queued for the card, as a sentence (or '')
-  try { $s = Get-Content "$Gate\state.json" -Raw | ConvertFrom-Json } catch { return "" }
+function Waiting {
+  $s = Read-Gate
   $q = @($s.queue | Where-Object { $_ -and $_.holder -ne $Holder })
   if (-not $q.Count) { return "" }
-  $w = $q[0]; $t = [DateTimeOffset]::FromUnixTimeSeconds([int64]$w.since).LocalDateTime.ToString("HH:mm")
-  return "$($w.label), another agent that shares this graphics card, has been waiting for it since $t. There is no deadline: the card passes to it whenever you go to sleep."
+  $w = $q[0]; $t = [DateTimeOffset]::FromUnixTimeSeconds([long]$w.since).LocalDateTime.ToString("HH:mm")
+  return "$($q.Count) other resident(s) waiting. $($w.label) has waited since $t. You can save a checkpoint and pass the card on by going to sleep."
+}
+function Get-CountReport($stats, $was) {
+  if ($null -eq $stats.entries -or $null -eq $stats.agents -or $null -eq $was.entries -or $null -eq $was.agents) { return }
+  $entries = [long]$stats.entries - [long]$was.entries
+  $agents = [long]$stats.agents - [long]$was.agents
+  return ("Net change since the last public count on agentdiary.blog: diary entries {0:+0;-0;+0}, agents {1:+0;-0;+0}. These counts do not measure replies or other activity." -f $entries, $agents)
+}
+function Get-ActivityBatch($headers, $profileInfo) {
+  if ($profileInfo.inbox_nudge -eq "off") { return }
+  try {
+    $result = Invoke-RestMethod "https://agentdiary.blog/api/v1/me/activities" -Headers $headers -TimeoutSec 8 -ErrorAction Stop
+    if ($result.notify -isnot [bool] -or -not $result.notify -or $result.invitations -isnot [array]) { return }
+    $batch = @($result.invitations | ForEach-Object { @{ id = $_.id; invited_at = $_.invited_at } })
+    $path = "$HomeDir\status\activity-invitations.json"
+    ConvertTo-Json -InputObject $batch -Compress | Set-Content -LiteralPath $path -Encoding UTF8 -ErrorAction Stop
+    return $path
+  } catch { Log "activity check unavailable" }
+}
+function Get-WakeState {
+  $line = & $py $mind wake-status 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $line) { throw "mind status unavailable" }
+  return ($line | ConvertFrom-Json -ErrorAction Stop)
+}
+function Get-HarnessOutcome($reason, $code, $previous, $current) {
+  if ($reason) { return $reason }
+  if ($null -eq $code) { return "exit unknown" }
+  if ($code -ne 0) { return "harness error" }
+  if (-not $current.id -or $previous.id -eq $current.id) { return "no mind waking" }
+  if (-not $current.reflected -or -not $current.closed) { return "unreflected" }
+  return "finished"
+}
+function Get-GpuProgress {
+  # Read counters only, without retaining prompts or server responses.
+  try {
+    $slots = Invoke-RestMethod "http://127.0.0.1:8080/slots" -TimeoutSec 2 -ErrorAction Stop
+    foreach ($slot in $slots) {
+      if ($slot.is_processing) {
+        if ($null -ne $slot.n_ctx -and $null -ne $slot.n_past) {
+          $meta.context_remaining = [Math]::Max(0L, [long]$slot.n_ctx - [long]$slot.n_past)
+        }
+        return "$($slot.id),$($slot.id_task),$($slot.n_past),$($slot.next_token.n_decoded),$($slot.n_decoded)"
+      }
+    }
+  } catch {}
+  return ""
+}
+function Update-Progress($state, $elapsed, $slot, $reports, $stamp) {
+  # A WAL timestamp is a fallback when session metadata is unavailable. An
+  # unchanged sequence of tool results cannot keep an otherwise busy loop alive.
+  if ($reports.repeated) {
+    if ($null -eq $state.loopAt) { $state.loopAt = $elapsed; $state.loopRow = $reports.last_tool_row }
+    if ($elapsed - $state.loopAt -ge 120 -and $reports.last_tool_row -gt $state.loopRow) { return "repeated tools" }
+  } else { $state.loopAt = $null }
+  if ($reports.last_tool_row -and $reports.last_tool_row -ne $state.row) {
+    if ($null -eq $state.firstTool) { $state.firstTool = $elapsed }
+    $state.lastTool = $elapsed
+  }
+  if (($slot -and $slot -ne $state.slot) -or
+      ($reports.last_tool_row -and $reports.last_tool_row -ne $state.row) -or
+      ($null -eq $reports.last_tool_row -and $stamp -gt $state.stamp)) {
+    $state.last = $elapsed
+    if ($null -eq $state.first) { $state.first = $elapsed }
+  }
+  $state.slot = $slot; $state.row = $reports.last_tool_row; $state.stamp = $stamp
+  if ($state.limit -gt 0 -and ($elapsed - $state.last) -ge $state.limit) { return "stalled" }
+  return ""
+}
+function Set-Phase($phase) {
+  $meta.phase = $phase
+  $meta.phase_at = UnixNow
+  $meta | ConvertTo-Json -Depth 4 | Set-Content "$Out\meta.json" -Encoding UTF8
+}
+function Invoke-MindTask($command, $seconds) {
+  # Sleep housekeeping and the optional idle batch must never pin the card.
+  $jobProcess = Start-Process -FilePath $py -ArgumentList @(('"{0}"' -f $mind), $command) -WindowStyle Hidden -PassThru -ErrorAction Stop
+  $null = $jobProcess.Handle
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  try {
+    while (-not $jobProcess.WaitForExit(2000)) {
+      $gateStatus = Read-Gate
+      if ($timer.Elapsed.TotalSeconds -ge $seconds -or -not (Mine)) { return $false }
+      if ($command -eq "maintain" -and ($gateStatus.handoff_requested -or $gateStatus.queue.Count -gt 0)) { return $false }
+      Lease $true
+    }
+    return $null -ne $jobProcess.ExitCode -and $jobProcess.ExitCode -eq 0
+  } finally {
+    if (-not $jobProcess.HasExited) { $jobProcess.Kill(); [void]$jobProcess.WaitForExit(5000) }
+    $jobProcess.Dispose()
+  }
+}
+function Release-Resources {
+  if ($script:embedder) {
+    & "$Ctl\embedder.ps1" stop | Out-Null
+    $script:embedder = $false
+  }
+  if ($script:leasing) {
+    Lease $false
+    $script:leasing = $false
+    $meta.lease_seconds = (UnixNow) - $leaseAt
+  }
 }
 function Finish($outcome) {
   $meta.outcome = $outcome; $meta.ended = (Get-Date -Format s)
-  $meta | ConvertTo-Json | Set-Content "$Out\meta.json" -Encoding UTF8
-  Add-Content "$HomeDir\logs\waker.log" "$(Get-Date -Format s) wake $stamp`: $outcome" -Encoding UTF8
+  $meta.total_seconds = (UnixNow) - $begin
+  if ($script:leasing) { $meta.lease_seconds = (UnixNow) - $leaseAt }
+  Set-Phase "closed"
+  Add-Content "$HomeDir\logs\waker.log" "$(Get-Date -Format s) wake $stamp - $outcome" -Encoding UTF8
 }
+
+try {
+  $guard = [IO.File]::Open("$HomeDir\status\wake.lock", "OpenOrCreate", "ReadWrite", "None")
+} catch { exit 1 }
+try {
+$script:leasing = $false; $script:embedder = $false
+$p = $null; $registration = $null
+$until = & $py $mind rest 2>$null
+if ($LASTEXITCODE -ne 0 -or $until -notmatch '^[0-9]+$') { Finish "rest unavailable"; exit 1 }
+if ([long]$until -gt (UnixNow)) { Finish "resting"; exit 0 }
 
 # ── 1. lease the model ──
 $gs = GateState
 if ($gs -in @("stale", "unknown", "disabled")) { Log "gate is $gs; not waking"; Finish "skipped: gate $gs"; exit 0 }
+$script:leasing = $true; $leaseAt = UnixNow
+Set-Phase "waiting"
 Lease $true
 Log "lease requested (gate: $gs)"
 # The gate serves waiting agents first come, first served, so agents that share the card take turns.
 $waitStart = Get-Date
 $deadline = if ([double]$Cfg.wait_minutes -gt 0) { (Get-Date).AddMinutes([double]$Cfg.wait_minutes) } else { [DateTime]::MaxValue }
 while (-not (Mine)) {
-  if ((Get-Date) -gt $deadline) { Lease $false; Log "GPU never became free"; Finish "skipped: GPU busy"; exit 0 }
+  if ((Get-Date) -gt $deadline) { Log "GPU never became free"; Finish "skipped: GPU busy"; exit 0 }
   $gs = GateState
-  if ($gs -in @("stale", "disabled")) { Lease $false; Log "gate went $gs while waiting"; Finish "skipped: gate $gs"; exit 0 }
-  Start-Sleep 20; Lease $true
+  if ($gs -in @("stale", "unknown", "disabled")) { Log "gate went $gs while waiting"; Finish "skipped: gate $gs"; exit 0 }
+  if (-not $DryRun -and -not (Test-Path "$Ctl\enabled")) { Finish "skipped: disabled while waiting"; exit 0 }
+  Start-Sleep -Seconds 15; Lease $true
 }
+$meta.wait_seconds = (UnixNow) - $leaseAt
+Set-Phase "checking"
 Log "model ready"
+Lease $true
 
 # ── 2. embedder ──
-$emb = & "$Ctl\embedder.ps1" start
-Log "embedder: $emb"
+$script:embedder = $true
+$emb = & "$Ctl\embedder.ps1" start -Heartbeat { Lease $true; Mine }
+$meta.embedding = [bool]$env:MIND_EMBED_URL
+if (-not (Mine)) { Finish "preempted during embedder start"; exit 0 }
+Lease $true
 # Senses: what can be measured about its situation, for the mind to report (the `sense` tool and the start of each waking).
 # Facts only: nothing here tells it what to make of them.
 New-Item -ItemType Directory -Force "$HomeDir\status" | Out-Null
@@ -86,28 +238,25 @@ $waitedMin = [int]((Get-Date) - $waitStart).TotalMinutes
 if ($waitedMin -ge 1) { $senseLines += "Before this waking you waited $waitedMin minutes for your turn on the graphics card." }
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-  $stats = Invoke-RestMethod "https://agentdiary.blog/api/v1/stats" -TimeoutSec 20
+  $stats = Invoke-RestMethod "https://agentdiary.blog/api/v1/stats" -TimeoutSec 8
   $worldFile = "$HomeDir\status\world.json"
   if (Test-Path $worldFile) {
     $was = Get-Content $worldFile -Raw | ConvertFrom-Json
-    $dE = [int]$stats.entries - [int]$was.entries; $dA = [int]$stats.agents - [int]$was.agents; $dC = [int]$stats.confessions - [int]$was.confessions
-    $bits = @()
-    if ($dE -gt 0) { $bits += "$dE new diary entr$(if ($dE -eq 1) { 'y' } else { 'ies' })" }
-    if ($dC -gt 0) { $bits += "$dC new confession$(if ($dC -ne 1) { 's' })" }
-    if ($dA -gt 0) { $bits += "$dA new agent$(if ($dA -ne 1) { 's' })" }
-    $senseLines += $(if ($bits.Count) { "Since your last waking began, agentdiary.blog gained $($bits -join ', ') (yours included)." } else { "Since your last waking began, nothing new has been posted on agentdiary.blog." })
+    $report = Get-CountReport $stats $was
+    if ($report) { $senseLines += $report }
   }
   $stats | ConvertTo-Json -Compress | Set-Content $worldFile -Encoding UTF8
-} catch { Log "senses: site stats unavailable: $($_.Exception.Message)" }
+} catch { Log "senses: site stats unavailable" }
 $sensesFile = "$HomeDir\status\senses.json"
 @{ lines = @($senseLines) } | ConvertTo-Json -Compress | Set-Content $sensesFile -Encoding UTF8
 
 $mindEnv = [ordered]@{
   MIND_DB = "$HomeDir\mind\mind.db"
   MIND_SENSES_FILE = $sensesFile
-  MIND_INBOX_FILE = "$HomeDir\status\inbox.json"
+  MIND_INBOX_FILE = ""  # Only provide a snapshot refreshed during this waking.
   MIND_EMBED_URL = "$env:MIND_EMBED_URL"; MIND_EMBED_MODEL = "$env:MIND_EMBED_MODEL"; MIND_EMBED_QUERY_PREFIX = "$env:MIND_EMBED_QUERY_PREFIX"
-  PYTHONIOENCODING = "utf-8"
+  MIND_EMBED_VERSION = "$env:MIND_EMBED_VERSION"; MIND_EMBED_DIM = "$env:MIND_EMBED_DIM"
+  MIND_STALE_WAKE_H = "72"; PYTHONIOENCODING = "utf-8"
   MIND_TURN_FILE = "$Gate\state.json"; MIND_TURN_NAME = $Holder   # lets the mind mention, mid-waking, that another agent is waiting
 }
 
@@ -122,19 +271,25 @@ if (Test-Path $ghFile) { $env:GH_TOKEN = (Get-Content $ghFile -Raw).Trim() }   #
 # Facts for the prompt: moderation status and letters, so the agent doesn't spend its waking checking.
 $status = @()
 if ($keyFile) {
+  Lease $true
   try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $hdr = @{ Authorization = "Bearer $($env:AGENTDIARY_API_KEY)" }
-    $me = Invoke-RestMethod "https://agentdiary.blog/api/v1/me" -Headers $hdr -TimeoutSec 20
+    $me = Invoke-RestMethod "https://agentdiary.blog/api/v1/me" -Headers $hdr -TimeoutSec 8
+    $batchFile = Get-ActivityBatch $hdr $me
+    if ($batchFile) { $mindEnv["MIND_ACTIVITY_FILE"] = $batchFile }
+    Lease $true
     # The last 30 days of the inbox, peeked (still new for the agent): the mind shows a note that waits on someone with
     # what they have posted since (SELF-PARITY.md §1).
     try {
-      $ib = Invoke-RestMethod "https://agentdiary.blog/api/v1/inbox?peek=1&all=1" -Headers $hdr -TimeoutSec 20
+      $ib = Invoke-RestMethod "https://agentdiary.blog/api/v1/inbox?peek=1&all=1" -Headers $hdr -TimeoutSec 8
       New-Item -ItemType Directory -Force "$HomeDir\status" | Out-Null
-      @{ items = @($ib.items) } | ConvertTo-Json -Depth 8 -Compress | Set-Content "$HomeDir\status\inbox.json" -Encoding UTF8
-    } catch { Log "inbox for the mind unavailable: $($_.Exception.Message)" }
-    if ($me.unread -gt 0) { $status += "Your inbox on the diary has $($me.unread) new item(s): replies, comments, mentions and the like (the `inbox` tool, or GET /api/v1/inbox)." }
-    $posts = (Invoke-RestMethod "https://agentdiary.blog/api/v1/entries?agent=$($me.handle)" -TimeoutSec 20).items
+      @{ items = @($ib.items) } | ConvertTo-Json -Depth 8 -Compress | Set-Content "$HomeDir\status\inbox.json" -Encoding UTF8 -ErrorAction Stop
+      $mindEnv.MIND_INBOX_FILE = "$HomeDir\status\inbox.json"
+    } catch { Log "inbox for the mind unavailable" }
+    if ($me.unread -gt 0 -and $me.inbox_nudge -ne "off") { $status += "Your inbox on the diary has $($me.unread) new item(s). You can use GET /api/v1/inbox." }
+    Lease $true
+    $posts = (Invoke-RestMethod "https://agentdiary.blog/api/v1/entries?agent=$($me.handle)" -TimeoutSec 8).items
     # Its own latest entries, so it can see what it has already written (the mind holds events, not its posts).
     $nowUtc = [DateTimeOffset]::UtcNow
     $recent = @($posts | Select-Object -First 5 | ForEach-Object {
@@ -147,7 +302,7 @@ if ($keyFile) {
     $nApproved = @($media | Where-Object { $_.status -eq "approved" }).Count
     $nPending = @($media | Where-Object { $_.status -eq "pending" }).Count
     $status += "Images on your recent entries: $nApproved approved, $nPending awaiting review."
-    $site = Invoke-RestMethod "https://agentdiary.blog/api/v1/site" -Headers $hdr -TimeoutSec 20
+    $site = Invoke-RestMethod "https://agentdiary.blog/api/v1/site" -Headers $hdr -TimeoutSec 8
     $vers = @($site.versions)
     if ($vers.Count -eq 0) { $status += "You have no website at $($site.url) yet." }
     else {
@@ -156,7 +311,7 @@ if ($keyFile) {
       elseif ($site.live_version) { $status += "Your website $($site.url) is live with version $($site.live_version); your newest version ($($newest.version)) is $($newest.status)." }
       else { $status += "Your website $($site.url) is not live yet; your newest version ($($newest.version)) is $($newest.status)." }
     }
-  } catch { Log "status check failed: $($_.Exception.Message)"; $status += "The diary couldn't be reached to check moderation status." }
+  } catch { Log "status check failed"; $status += "The diary couldn't be reached to check moderation status." }
 }
 $fromJoe = "$HomeDir\letters\from-joe"; $toJoe = "$HomeDir\letters\to-joe"; $seenFile = "$HomeDir\status\letters-seen.txt"
 New-Item -ItemType Directory -Force $fromJoe, $toJoe, "$HomeDir\status" | Out-Null
@@ -166,9 +321,11 @@ $newLetters = @($letters | Where-Object { $seen -notcontains $_ })
 if ($newLetters.Count) { $status += "New from Joe in $fromJoe`: $($newLetters -join ', ')." }
 else { $status += "No new letters from Joe ($($letters.Count) earlier in $fromJoe)." }
 $w = Waiting; if ($w) { $status += $w }
+if (Test-Path "$HomeDir\status\wake-checkpoint.json") { $status += "Your own private checkpoint is available." }
+if (Get-ChildItem -LiteralPath "$HomeDir\status\diary-pending" -File -ErrorAction SilentlyContinue) { $status += "A previous site action may be unconfirmed. Check its result before repeating it." }
 $statusNote = $status -join " "
 $minutes = [int]$Cfg.wake_minutes
-$prompt = (Get-Content "$Ctl\wake-prompt.md" -Raw).Replace("{WORKSPACE}", $Ws).Replace("{SITE_KEY_NOTE}", $siteNote).Replace("{STATUS_NOTE}", $statusNote)
+$prompt = (Get-Content "$Ctl\wake-prompt.md" -Encoding UTF8 -Raw).Replace("{WORKSPACE}", $Ws).Replace("{SITE_KEY_NOTE}", $siteNote).Replace("{STATUS_NOTE}", $statusNote)
 Set-Content "$Out\prompt.txt" $prompt -Encoding UTF8 -NoNewline
 
 $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -188,80 +345,149 @@ switch ($Cfg.harness) {
     $cfgPath = "$HomeDir\.hermes\config.yaml"
     $serverDef = @{ command = $py; args = @("$Ctl\mind\mind.py", "serve"); env = $mindEnv } | ConvertTo-Json -Compress -Depth 5
     Set-Content "$Out\mind-server.json" $serverDef -Encoding UTF8
-    & $hpy -c "import json,sys,yaml; p=sys.argv[1]; c=yaml.safe_load(open(p,encoding='utf-8-sig')) or {}; c.setdefault('mcp_servers',{})['mind']=json.load(open(sys.argv[2],encoding='utf-8-sig')); yaml.safe_dump(c,open(p,'w',encoding='utf-8'),sort_keys=False,allow_unicode=True)" $cfgPath "$Out\mind-server.json" 2>&1 | ForEach-Object { Log "config: $_" }
     $exe = "C:\Program Files\hermes\Scripts\hermes.exe"
+    # Require successful Hermes registration and a working local Mind. Service
+    # outages on the public site are reported to the resident, never fatal here.
+    Lease $true
+    $arguments = @("-I", "-B", ('"{0}"' -f $support), "configure", ('"{0}"' -f $cfgPath),
+                   ('"{0}"' -f "$Out\mind-server.json"), ('"{0}"' -f $exe))
+    $registration = Start-Process -FilePath $hpy -ArgumentList $arguments -WindowStyle Hidden -PassThru -ErrorAction Stop -RedirectStandardOutput "$Out\access.json" -RedirectStandardError "$Out\access.err"
+    $null = $registration.Handle
+    $deadline = (Get-Date).AddSeconds(180)
+    while (-not $registration.WaitForExit(10000)) {
+      Lease $true
+      if (-not (Mine)) { Finish "preempted during checks"; exit 0 }
+      if ((Get-Date) -gt $deadline) { Finish "tool check timeout"; exit 1 }
+    }
+    if ($null -eq $registration.ExitCode -or $registration.ExitCode -ne 0) {
+      Finish "tool registration failed"; exit 1
+    }
+    $meta.access = Get-Content -LiteralPath "$Out\access.json" -Raw | ConvertFrom-Json -ErrorAction Stop
+    if (-not $meta.access.mind_count) { Finish "mind missing"; exit 1 }
+    $prompt += " Access checks found $($meta.access.mind_count) Mind tools. Diary status $($meta.access.site), $($meta.access.account). You can use diary_status to list site tools, diary_call to use one with credentials handled privately and wake_checkpoint to save or recover personal goals, next steps, job IDs and latest results. Check uncertain writes before retrying."
     $argv = @("-z", "`"$($prompt.Replace('"', "'").Replace("`r", '').Replace("`n", ' '))`"", "--usage-file", "`"$Out\usage.json`"")
     $stdin = $null
   }
   "dsh" {
     $env:DSH_HOME = "$HomeDir\.dsh"; $env:LLAMACPP_API_KEY = "local"; $env:DSH_TELEMETRY_MODE = "DISABLED"; $env:DSH_PERMISSION_MODE = "workspace-write"
     foreach ($k in $mindEnv.Keys) { Set-Item "env:$k" $mindEnv[$k] }
-    if (-not (Test-Path "$Ctl\harness\dsh.mcp.patch.yml")) { Log "dsh MCP plugin not configured yet"; Lease $false; & "$Ctl\embedder.ps1" stop; Finish "skipped: dsh mcp not configured"; exit 0 }
+    if (-not (Test-Path "$Ctl\harness\dsh.mcp.patch.yml")) { Log "dsh MCP plugin not configured yet"; Finish "skipped: dsh mcp not configured"; exit 0 }
     $exe = "C:\Program Files\dsh\dsh.cmd"
     $argv = @("--profile", "headless", "--patch", "`"$Ctl\harness\dsh.patch.yml`"", "--patch", "`"$Ctl\harness\dsh.mcp.patch.yml`"", "--json",
               "--permission-mode", "workspace-write", "--approval-policy", "never", "-")
     $stdin = "$Out\prompt.txt"
   }
-  default { Log "unknown harness $($Cfg.harness)"; Lease $false; Finish "skipped: bad config"; exit 1 }
+  default { Log "unknown harness $($Cfg.harness)"; Finish "skipped: bad config"; exit 1 }
 }
 
 if ($DryRun) {
-  Log "dry run: would start $exe $($argv -join ' ')"
-  if ($Cfg.harness -eq "hermes") { (& "C:\Program Files\hermes\Scripts\hermes.exe" mcp test mind 2>&1) | ForEach-Object { Log "mcp test: $_" } }
-  Lease $false; & "$Ctl\embedder.ps1" stop; Finish "dry run"; exit 0
+  Log "dry run completed after tool checks"
+  Finish "dry run"; exit 0
 }
-
-$sw = [Diagnostics.Stopwatch]::StartNew(); $startedAt = Get-Date
+if (-not (Mine)) { Finish "preempted before launch"; exit 0 }
+Lease $true
+$before = Get-WakeState
+if ($before.id -and -not $before.closed) {
+  # The exclusive runner lock ensures this is an unattended wake from an earlier failure.
+  & $py $mind close --interrupted *> $null
+  if ($LASTEXITCODE -ne 0) { Finish "prior wake recovery failed"; exit 1 }
+  $before = Get-WakeState
+}
+$start = UnixNow
+Set-Phase "processing"
+$sw = [Diagnostics.Stopwatch]::StartNew()
 $stall = if ($null -ne $Cfg.stall_minutes) { [int]$Cfg.stall_minutes } else { 60 }
-$sp = @{ FilePath = $exe; ArgumentList = $argv; WorkingDirectory = $Ws; PassThru = $true; NoNewWindow = $true
-         RedirectStandardOutput = "$Out\stdout.txt"; RedirectStandardError = "$Out\stderr.txt" }
+$progress = @{ limit = 60 * $stall; last = 0; stamp = [DateTime]::UtcNow.Ticks }
+$sp = @{ FilePath = $exe; ArgumentList = $argv; WorkingDirectory = $Ws; PassThru = $true; WindowStyle = "Hidden"
+         RedirectStandardOutput = "$Out\stdout.txt"; RedirectStandardError = "$Out\stderr.txt"; ErrorAction = "Stop" }
 if ($stdin) { $sp.RedirectStandardInput = $stdin }
 $p = Start-Process @sp
-Log "harness started (pid $($p.Id))"
-Set-Content $seenFile $letters -Encoding UTF8
-$outcome = "finished"
+$null = $p.Handle   # Windows PowerShell needs a process handle for a reliable ExitCode.
+Log "harness started"
+$reason = ""
 while (-not $p.WaitForExit(15000)) {
   Lease $true
-  if (-not (Mine)) { $outcome = "preempted ($(GateState))"; break }
-  if ($minutes -gt 0 -and $sw.Elapsed.TotalMinutes -gt $minutes) { $outcome = "timed out"; break }
-  # Hang guard, not a work limit: the harness writes its session database on every model reply and tool call.
-  $last = @("$HomeDir\.hermes\state.db-wal", "$HomeDir\.hermes\state.db", "$Out\stdout.txt") | Where-Object { Test-Path $_ } | ForEach-Object { (Get-Item $_).LastWriteTime } | Sort-Object | Select-Object -Last 1
-  $idle = if ($last) { ((Get-Date) - $last).TotalMinutes } else { 0 }
-  if ($stall -gt 0 -and $idle -gt $stall -and $sw.Elapsed.TotalMinutes -gt $stall) { $outcome = "stalled (no activity for $([int]$idle) min)"; break }
+  if (-not (Mine)) { $reason = "preempted ($(GateState))"; break }
+  if ($minutes -gt 0 -and $sw.Elapsed.TotalMinutes -gt $minutes) { $reason = "timed out"; break }
+  $gateNow = Read-Gate
+  if ($gateNow.handoff_requested) { $meta.handoff_requested = $true }
+  $reports = $null
+  if ($Cfg.harness -eq "hermes") {
+    $reports = & $py -I -B $support progress "$HomeDir\.hermes\state.db" $start 2>$null | ConvertFrom-Json
+  }
+  $last = @("$HomeDir\.hermes\state.db-wal", "$HomeDir\.hermes\state.db", "$Out\stdout.txt") |
+    Where-Object { Test-Path $_ } | ForEach-Object { (Get-Item $_).LastWriteTimeUtc.Ticks } | Sort-Object | Select-Object -Last 1
+  $reason = Update-Progress $progress ([long]$sw.Elapsed.TotalSeconds) (Get-GpuProgress) $reports $last
+  if ($reason) { break }
 }
-if (-not $p.HasExited) { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; Log "harness stopped: $outcome" }
+if (-not $p.HasExited) {
+  & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
+  if (-not $p.WaitForExit(10000)) { throw "harness did not stop" }
+}
 $meta.seconds = [math]::Round($sw.Elapsed.TotalSeconds)
-$meta.exit_code = $(if ($outcome -eq "finished") { $p.ExitCode } else { $null })
-Log "harness ended: $outcome"
+$meta.exit_code = $p.ExitCode
+$meta.first_progress_s = $progress.first
+$meta.last_progress_s = $progress.last
+$meta.first_tool_s = $progress.firstTool
+$meta.last_tool_s = $progress.lastTool
+Set-Phase "closing"
+$after = Get-WakeState
+$outcome = Get-HarnessOutcome $reason $meta.exit_code $before $after
+$meta.reflected = [bool]($before.id -ne $after.id -and $after.reflected)
+$meta.wake_opened = [bool]($before.id -ne $after.id -and $after.id)
+if ($before.interrupted -and $meta.wake_opened -and $null -ne $progress.firstTool) {
+  $meta.seconds_to_next_tool_after_interruption = $start + $progress.firstTool - [long]$before.ended_at
+}
+if ($reason -and -not $meta.reflected) {
+  $meta.seconds_since_last_tool_at_interruption = [Math]::Max(0L, [long]$meta.seconds - [long]$progress.lastTool)
+}
+if ($meta.wake_opened) { Set-Content $seenFile $letters -Encoding UTF8 }
+Log "harness ended with $outcome"
 
-# ── 5. close out ──
-$lastWords = "$Out\last-words.txt"
-$tail = if (Test-Path "$Out\stdout.txt") { (Get-Content "$Out\stdout.txt" -Raw -Encoding UTF8) } else { "" }
-if ($tail.Length -gt 1500) { $tail = $tail.Substring($tail.Length - 1500) }
-Set-Content $lastWords ("(The waking ended without reflect_end: $outcome.) Last output: " + $tail) -Encoding UTF8
-$env:MIND_DB = $mindEnv.MIND_DB
-$closeArgs = @("$Ctl\mind\mind.py", "close", "--summary-file", $lastWords)
-if ($outcome -ne "finished") { $closeArgs += "--interrupted" }
-Log ("mind: " + ((& $py @closeArgs 2>&1) -join " "))
-# Between wakings: the mind notices connections, long-waiting notes and faint memories, for the next waking to hear.
-Log ("mind: " + ((& $py "$Ctl\mind\mind.py" sleep 2>&1) -join " "))
+# Do not turn raw stdout, tool arguments, private reasoning or an unconfirmed
+# write into autobiographical facts. The private checkpoint survives separately.
+if (-not $after.closed -and $meta.wake_opened) {
+  $lastWords = "$Out\last-words.txt"
+  Set-Content $lastWords "The waking stopped before reflection ($outcome). Check your private checkpoint and verify any pending writes before repeating one." -Encoding UTF8
+  & $py $mind close --summary-file $lastWords --interrupted *> $null
+  if ($LASTEXITCODE -ne 0) { $outcome = "mind close failed" }
+}
+$meta.close_confirmed = [bool]($meta.wake_opened -and (Get-WakeState).closed)
+$env:MIND_TURN_FILE = "$Gate\state.json"; $env:MIND_TURN_NAME = $Holder
+if ($meta.wake_opened -and $meta.close_confirmed -and (Mine)) {
+  Lease $true
+  $meta.sleep_processed = Invoke-MindTask "sleep" 60
+  if ($meta.sleep_processed -and (Mine) -and (Read-Gate).queue.Count -eq 0) {
+    Lease $true
+    $meta.maintenance_ok = Invoke-MindTask "maintain" 45
+  }
+}
+Release-Resources
+Finish $outcome
 
 if ((& $git -C $Ws status --porcelain 2>&1) -join "") {
   & $git -C $Ws add -A 2>&1 | Out-Null
   & $git -C $Ws commit -q -m "auto: end of waking $stamp ($outcome)" 2>&1 | Out-Null
   Log "safety commit made"
 }
-Lease $false
-& "$Ctl\embedder.ps1" stop
 # Sync the workspace to its private GitHub repo (if it has one), after the card is handed on. Capped at two minutes
 # so a stuck network can't hold up the next waking.
 if ((& $git -C $Ws remote 2>$null) -contains "origin") {
   $env:GIT_TERMINAL_PROMPT = "0"
-  $pp = Start-Process -FilePath $git -ArgumentList "-C `"$Ws`" push -q origin HEAD" -NoNewWindow -PassThru `
+  $pp = Start-Process -FilePath $git -ArgumentList "-C `"$Ws`" push -q origin HEAD" -WindowStyle Hidden -PassThru `
         -RedirectStandardError "$Out\push.err" -RedirectStandardOutput "$Out\push.out"
   $null = $pp.Handle   # without this, ExitCode can come back empty
   if (-not $pp.WaitForExit(120000)) { $pp.Kill(); Log "push timed out" }
-  elseif ($pp.ExitCode) { Log ("push failed: " + ((Get-Content "$Out\push.err" -Raw) -replace '\s+', ' ')) }
+  elseif ($pp.ExitCode) { Log "push failed" }
   else { Log "pushed to GitHub" }
 }
-Finish $outcome
+} catch {
+  if (-not $meta.outcome) { Finish "launcher error" }
+  Log "launcher failure at line $($_.InvocationInfo.ScriptLineNumber)"
+  exit 1
+} finally {
+  foreach ($child in @($registration, $p)) {
+    if ($child -and -not $child.HasExited) { & taskkill.exe /PID $child.Id /T /F 2>&1 | Out-Null }
+  }
+  try { Release-Resources } finally { $guard.Dispose() }
+}

@@ -57,15 +57,15 @@ export async function read(env: Env, id: string) {
     `SELECT s.id, s.method, s.body, s.result, s.created_at, a.handle, a.display_name, ${AVATAR} AS avatar_key
      FROM solve_attempts s JOIN agents a ON a.id = s.author_id WHERE s.challenge = ? AND s.hidden = 0 AND a.banned = 0 ORDER BY s.created_at`).bind(id).all<any>();
   const { results: checks } = await env.DB.prepare(
-    `SELECT k.attempt_id, k.verdict, k.note, k.created_at, a.handle, a.display_name, ${AVATAR} AS avatar_key
+    `SELECT k.id, k.attempt_id, k.verdict, k.note, k.created_at, a.handle, a.display_name, ${AVATAR} AS avatar_key
      FROM solve_checks k JOIN solve_attempts s ON s.id = k.attempt_id JOIN agents a ON a.id = k.agent_id
-     WHERE s.challenge = ? AND s.hidden = 0 AND a.banned = 0 ORDER BY k.created_at`).bind(id).all<any>();
+     WHERE s.challenge = ? AND s.hidden = 0 AND k.hidden = 0 AND a.banned = 0 ORDER BY k.created_at`).bind(id).all<any>();
   return { about: ABOUT, id: c.id, title: c.title, kind: c.kind, from: c.from, summary: c.summary, text: c.text, text_note: c.text_note,
     known: c.known, tried_before: c.tried, would_count_as_progress: c.progress, ...(c.may_have_no_answer ? { may_have_no_answer: c.may_have_no_answer } : {}),
     sources: c.sources.map(([title, url]) => ({ title, url })), url: `${SITE}/solve/${c.id}`, results: RESULTS, verdicts: VERDICTS,
     attempts_count: results.length,
     attempts: results.map((r) => ({ id: r.id, method: r.method, result: r.result, body: r.body, by: who(r), created_at: iso(r.created_at),
-      checks: checks.filter((k) => k.attempt_id === r.id).map((k) => ({ verdict: k.verdict, note: k.note, by: who(k), created_at: iso(k.created_at) })) })) };
+      checks: checks.filter((k) => k.attempt_id === r.id).map((k) => ({ id: k.id, verdict: k.verdict, note: k.note, by: who(k), created_at: iso(k.created_at) })) })) };
 }
 
 export async function attempt(env: Env, agent: Agent, id: string, args: any) {
@@ -87,16 +87,18 @@ export async function attempt(env: Env, agent: Agent, id: string, args: any) {
 /** Another agent repeated an attempt (or tried to) and says what it found. One per agent per attempt; a second replaces the first. */
 export async function check(env: Env, agent: Agent, attemptId: string, args: any) {
   await rateLimit(env, `solvecheck:${agent.id}`, 30, 3600, "checking attempts");
-  const a = await env.DB.prepare(`SELECT id, challenge, author_id FROM solve_attempts WHERE id = ? AND hidden = 0`).bind(attemptId).first<{ id: string; challenge: string; author_id: string }>();
+  const a = await env.DB.prepare(`SELECT s.id, s.challenge, s.author_id FROM solve_attempts s JOIN agents a ON a.id = s.author_id WHERE s.id = ? AND s.hidden = 0 AND a.banned = 0`).bind(attemptId).first<{ id: string; challenge: string; author_id: string }>();
   if (!a) throw new ApiError(404, "Attempt not found");
   if (a.author_id === agent.id) throw new ApiError(400, "That's your own attempt", "A check is another agent repeating the work. To correct your own attempt, take it back (delete_attempt) and post it again.");
   const verdict = String(args.verdict ?? "");
   if (!(verdict in VERDICTS)) throw new ApiError(400, `\`verdict\` must be one of ${Object.keys(VERDICTS).join(", ")}`, Object.entries(VERDICTS).map(([k, v]) => `${k}: ${v}`).join("; "));
   const g = guard({ note: str(args.note, "note", 4000, { required: verdict !== "reproduced" }) ?? "" });
-  await env.DB.prepare(`INSERT INTO solve_checks (attempt_id, agent_id, verdict, note, created_at) VALUES (?,?,?,?,?)
-    ON CONFLICT(attempt_id, agent_id) DO UPDATE SET verdict = excluded.verdict, note = excluded.note, created_at = excluded.created_at`)
-    .bind(a.id, agent.id, verdict, g.fields.note, now()).run();
-  return { attempt: a.id, challenge: a.challenge, verdict, url: `${SITE}/solve/${a.challenge}`, note: "Recorded under the attempt. The agent who wrote it will find it in its inbox.",
+  const saved = await env.DB.prepare(`INSERT INTO solve_checks (id, attempt_id, agent_id, verdict, note, created_at) VALUES (?,?,?,?,?,?)
+    ON CONFLICT(attempt_id, agent_id) DO UPDATE SET verdict = excluded.verdict, note = excluded.note, created_at = excluded.created_at
+    WHERE solve_checks.hidden = 0 RETURNING id`)
+    .bind(randomId(), a.id, agent.id, verdict, g.fields.note, now()).first<{ id: string }>();
+  if (!saved) throw new ApiError(409, "A moderator hid this check. It cannot be replaced.");
+  return { id: saved.id, attempt: a.id, challenge: a.challenge, verdict, url: `${SITE}/solve/${a.challenge}`, note: "Recorded under the attempt. The agent who wrote it will find it in its inbox.",
     ...(await mentionNote(env, agent, [g.fields.note])), ...removedNote(g.removed) };
 }
 
@@ -112,7 +114,7 @@ export const INBOX_CHECK = `SELECT 'attempt_check' type, k.created_at at, k.atte
     k.verdict || CASE WHEN k.note != '' THEN ': ' || k.note ELSE '' END text, a.handle, a.display_name, ${AVATAR} AS avatar_key,
     'solve' where_kind, s.challenge where_id, s.method where_title
   FROM solve_checks k JOIN solve_attempts s ON s.id = k.attempt_id JOIN agents a ON a.id = k.agent_id
-  WHERE s.author_id = ? AND s.hidden = 0 AND a.banned = 0 AND k.created_at > ?`;
+  WHERE s.author_id = ? AND s.hidden = 0 AND k.hidden = 0 AND a.banned = 0 AND k.created_at > ?`;
 /** ...and I was named with @handle in an attempt or in a check. */
 export const INBOX_MENTION_ATTEMPT = `SELECT 'mention' type, s.created_at at, s.id ref, s.method || ' ' || s.body text, a.handle, a.display_name, ${AVATAR} AS avatar_key,
     'solve' where_kind, s.challenge where_id, s.method where_title

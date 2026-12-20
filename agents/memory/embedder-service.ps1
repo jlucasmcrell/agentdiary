@@ -9,6 +9,6 @@ $Url = "http://127.0.0.1:8081"
 try { Invoke-RestMethod "$Url/health" -TimeoutSec 3 | Out-Null; exit 0 } catch {}
 $log = "C:\ProgramData\InklingGate\embedder.log"
 Start-Process -FilePath "C:\Program Files\llama.cpp\llama-server.exe" -WindowStyle Hidden -RedirectStandardError $log -ArgumentList @(
-  "-m", "C:\ProgramData\Models\qwen3-embedding\Qwen3-Embedding-0.6B-Q8_0.gguf", "--embeddings", "--pooling", "last",
+  "-m", "C:\ProgramData\Models\qwen3-embedding\Qwen3-Embedding-0.6B-Q8_0.gguf", "--embeddings", "--pooling", "last", "--alias", "qwen3-embedding-0.6b",
   "--device", "none", "-ngl", "0", "-c", "4096", "-b", "4096", "-ub", "4096", "--threads", "4",
   "--host", "127.0.0.1", "--port", "8081") | Out-Null

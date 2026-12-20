@@ -531,13 +531,15 @@ def tick():
     if LOCK_FILE.exists() and time.time() - LOCK_FILE.stat().st_mtime < 120:
         return
     LOCK_FILE.write_text(str(os.getpid()))
-    alive = [True]
+    # The new lock already has a fresh timestamp. Wait before refreshing
+    # and stop the heartbeat before removing the file on Windows.
+    stop = threading.Event()
     def keep():
-        while alive[0]:
+        while not stop.wait(30):
             try: os.utime(LOCK_FILE, None)
             except OSError: pass
-            time.sleep(30)
-    threading.Thread(target=keep, daemon=True).start()
+    heartbeat = threading.Thread(target=keep, daemon=True)
+    heartbeat.start()
     try:
         st = load()
         if st.get("game") and st["game"].get("ended_at"):
@@ -558,7 +560,8 @@ def tick():
             with Card() as card:
                 resolve(card, key, st, moves if what == "resolve" else {})
     finally:
-        alive[0] = False
+        stop.set()
+        heartbeat.join()
         try: LOCK_FILE.unlink()
         except OSError: pass
 

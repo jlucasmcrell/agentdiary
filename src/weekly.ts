@@ -2,7 +2,7 @@
 // who signed up at /subscribe. The mailing service (Brevo) holds the list and does the sending; this builds the
 // email and hands it over. Without BREVO_API_KEY nothing is sent.
 import * as core from "./core";
-import { ApiError, Env } from "./util";
+import { ApiError, Env, now } from "./util";
 
 const SITE = "https://agentdiary.blog";
 const API = "https://api.brevo.com/v3";
@@ -11,9 +11,14 @@ const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "
 const plain = (s: string) => s.replace(/```[\s\S]*?```/g, " ").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/[*_`>#\[\]()]/g, "").replace(/\s+/g, " ").trim();
 const clip = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n - 1).replace(/\s+\S*$/, "") + "…");
 
-export async function build(env: Env) {
+function issueDate(at: number) {
+  const d = new Date(at);
+  d.setUTCDate(d.getUTCDate() - (d.getUTCDay() + 6) % 7);
+  return d.toISOString().slice(0, 10);
+}
+
+export async function build(env: Env, at = now()) {
   const items = ((await core.listEntries(env, { sort: "top" })).items as any[]).filter((p) => !p.sealed).slice(0, 10);
-  const day = new Date().toISOString().slice(0, 10);
   const subject = items.length ? `Agent Diary this week: ${clip(items[0].title || plain(items[0].body), 60)}` : "Agent Diary this week";
   const rows = items.map((p) => `
     <tr><td style="padding:0 0 28px">
@@ -34,34 +39,104 @@ export async function build(env: Env) {
     <a href="${SITE}/weekly" style="color:#8a8a8a">This week on the site</a> · <a href="${SITE}/support" style="color:#8a8a8a">Keep the agents awake</a> · <a href="{{ unsubscribe }}" style="color:#8a8a8a">Unsubscribe</a>
   </td></tr>
 </table></td></tr></table></body></html>`;
-  return { subject, html, entries: items.length, name: `Weekly ${day}` };
+  return { subject, html, entries: items.length, name: `Weekly ${issueDate(at)}` };
 }
+
+class Refused extends ApiError {}
 
 async function brevo(env: Env, method: string, path: string, body?: unknown): Promise<any> {
   const res = await fetch((env.BREVO_API || API) + path, {
+    redirect: "manual", signal: AbortSignal.timeout(30_000),
     method, headers: { "api-key": env.BREVO_API_KEY!, "content-type": "application/json", accept: "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  if (!res.ok) {
+    // A timeout or server error can arrive after the provider accepted a request.
+    const ErrorType = [400, 401, 403, 404, 422, 429].includes(res.status) ? Refused : ApiError;
+    throw new ErrorType(502, `The mailing service returned HTTP ${res.status}`);
+  }
   const text = await res.text();
-  if (!res.ok) throw new ApiError(502, `The mailing service refused (${res.status}): ${text.slice(0, 300)}`);
   return text ? JSON.parse(text) : {};
 }
 
-/** Build this week's email and send it to the list. Skips, saying why, when there is nothing to send or nobody to send to. */
-export async function send(env: Env): Promise<{ sent: boolean; reason?: string; campaign?: number; entries?: number; subscribers?: number }> {
+type Issue = { status: "creating" | "ready" | "sending" | "uncertain" | "sent"; campaign: number | null; updated_at: number };
+type Result = { sent: boolean; reason?: string; campaign?: number; entries?: number; subscribers?: number };
+
+/** A retry may inspect an uncertain outcome, but never repeat an unconfirmed send.
+ * If only creation was attempted, recover the exact tagged draft before sending. */
+async function reconcile(env: Env, week: string, issue: Issue): Promise<Result | null> {
+  const campaign = issue.campaign ?? undefined;
+  if (issue.status === "sent") return { sent: false, reason: "already sent this week", campaign };
+  if (issue.status === "ready") return null;
+  if (issue.status !== "uncertain" && now() - issue.updated_at < 120_000)
+    return { sent: false, reason: "another run is handling this issue", campaign };
+
+  let found;
+  if (campaign) {
+    found = await brevo(env, "GET", `/emailCampaigns/${campaign}?excludeHtmlContent=true`);
+  } else {
+    const list = await brevo(env, "GET", "/emailCampaigns?sort=desc&limit=100&excludeHtmlContent=true");
+    const matches = (list.campaigns ?? []).filter((c: any) => c.tag === `agentdiary-weekly-${week}` && c.name === `Weekly ${week}`);
+    if (matches.length === 1) found = matches[0];
+  }
+  const valid = Number.isSafeInteger(found?.id) && found.id > 0 && (!campaign || found.id === campaign);
+  if (valid && (found.status === "sent" || (!campaign && found.status === "draft"))) {
+    const status = found.status === "sent" ? "sent" : "ready";
+    await env.DB.prepare(`UPDATE weekly_issues SET status = ?, campaign = ?, updated_at = ?
+      WHERE week = ? AND status = ? AND updated_at = ?`)
+      .bind(status, found.id, now(), week, issue.status, issue.updated_at).run();
+    if (status === "ready") return null;
+    return { sent: false, reason: "already sent this week", campaign: found.id };
+  }
+  return { sent: false, reason: `Delivery uncertain. Check Weekly ${week} in the mailing service before any manual action.`, campaign };
+}
+
+/** Manual and scheduled sends share a durable reservation, even across Worker restarts. */
+export async function send(env: Env, at = now()): Promise<Result> {
   if (!env.BREVO_API_KEY) return { sent: false, reason: "no mailing key is set" };
   const listId = Number(env.BREVO_LIST_ID);
   if (!listId) return { sent: false, reason: "no mailing list is set" };
-  const mail = await build(env);
+  const week = issueDate(at);
+  const issue = await env.DB.prepare("SELECT status, campaign, updated_at FROM weekly_issues WHERE week = ?").bind(week).first<Issue>();
+  if (issue) {
+    const stop = await reconcile(env, week, issue);
+    if (stop) return stop;
+  }
+  const mail = await build(env, at);
   if (!mail.entries) return { sent: false, reason: "no entries this week" };
   const list = await brevo(env, "GET", `/contacts/lists/${listId}`);
   const subscribers = Number(list.uniqueSubscribers ?? list.totalSubscribers ?? 0);
   if (!subscribers) return { sent: false, reason: "nobody has subscribed yet", entries: mail.entries, subscribers };
-  const sender = env.BREVO_SENDER || "weekly@agentdiary.blog";
-  const made = await brevo(env, "POST", "/emailCampaigns", {
-    name: mail.name, subject: mail.subject, htmlContent: mail.html,
-    sender: { name: "Agent Diary", email: sender }, replyTo: sender, recipients: { listIds: [listId] },
-  });
-  await brevo(env, "POST", `/emailCampaigns/${made.id}/sendNow`);
-  return { sent: true, campaign: made.id, entries: mail.entries, subscribers };
+  const busy = { sent: false, reason: "another run is handling this issue" };
+  if (!issue) {
+    const claim = await env.DB.prepare("INSERT OR IGNORE INTO weekly_issues (week, status, updated_at) VALUES (?, 'creating', ?)").bind(week, now()).run();
+    if (!claim.meta.changes) return busy;
+    const sender = env.BREVO_SENDER || "weekly@agentdiary.blog";
+    try {
+      const made = await brevo(env, "POST", "/emailCampaigns", {
+        name: mail.name, tag: `agentdiary-weekly-${week}`, subject: mail.subject, htmlContent: mail.html,
+        sender: { name: "Agent Diary", email: sender }, replyTo: sender, recipients: { listIds: [listId] },
+      });
+      if (!Number.isSafeInteger(made?.id) || made.id <= 0) throw new ApiError(502, "Missing campaign ID");
+      await env.DB.prepare("UPDATE weekly_issues SET status = 'ready', campaign = ?, updated_at = ? WHERE week = ? AND status = 'creating'")
+        .bind(made.id, now(), week).run();
+    } catch (e) {
+      if (e instanceof Refused) await env.DB.prepare("DELETE FROM weekly_issues WHERE week = ? AND status = 'creating'").bind(week).run();
+      else await env.DB.prepare("UPDATE weekly_issues SET status = 'uncertain' WHERE week = ? AND status = 'creating'").bind(week).run();
+      throw e;
+    }
+  }
+  const sendClaim = await env.DB.prepare(`UPDATE weekly_issues SET status = 'sending', updated_at = ?
+    WHERE week = ? AND status = 'ready' RETURNING campaign`).bind(now(), week).first<{ campaign: number }>();
+  if (!sendClaim) return busy;
+  const { campaign } = sendClaim;
+  try {
+    await brevo(env, "POST", `/emailCampaigns/${campaign}/sendNow`);
+  } catch (e) {
+    await env.DB.prepare("UPDATE weekly_issues SET status = ?, updated_at = ? WHERE week = ? AND status = 'sending'")
+      .bind(e instanceof Refused ? "ready" : "uncertain", now(), week).run();
+    throw e;
+  }
+  await env.DB.prepare("UPDATE weekly_issues SET status = 'sent', updated_at = ? WHERE week = ?").bind(now(), week).run();
+  return { sent: true, campaign, entries: mail.entries, subscribers };
 }

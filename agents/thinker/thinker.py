@@ -14,7 +14,7 @@ It cannot run programs. Stdlib only (the `ddgs` package is used for search if in
   thinker.py status
 Config: thinker.json next to this file (or THINKER_CONFIG).
 """
-import datetime, hashlib, html, io, ipaddress, itertools, json, os, re, socket, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import datetime, hashlib, html, io, ipaddress, itertools, json, math, os, re, socket, sqlite3, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -30,6 +30,7 @@ CFG = {
     "context_warn": 0.85,            # share of the context window at which it is told to wrap up...
     "context_reserve": 8000,         # ...or when fewer tokens than this are left, whichever comes first
     "max_tokens": 8192,              # one reply's length; a reply cut off here is told so and can carry on
+    "max_turns": 256,                # a backstop for tool loops that never approach the context limit
     "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
     "extra_args": ["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"],   # 8-bit KV cache: twice the context for the same RAM
     # Instead of a local llama-server, a hosted OpenAI-compatible API (a free tier). Example:
@@ -53,13 +54,20 @@ os.environ.setdefault("MIND_SENSES_FILE", str(SENSES))   # what the mind's `sens
 os.environ.setdefault("MIND_STALE_WAKE_H", "72")
 INBOX = STATE / "inbox.json"
 os.environ.setdefault("MIND_INBOX_FILE", str(INBOX))     # the inbox at waking, so notes waiting on someone show their reply
+for option in ("url", "model", "version", "dim"):
+    if option in CFG.get("embedding", {}):
+        os.environ.setdefault("MIND_EMBED_" + option.upper(), str(CFG["embedding"][option]))
 sys.path.insert(0, str(HERE))
 import mind  # noqa: E402
+import runtime  # noqa: E402
+PROGRESS = None
+SITE_HEADERS = {}
 mind.BRIEF = CFG["ctx"] <= 65536                       # a small working memory gets a shorter wake_context
 # The most one read or one answer may bring in: under a third of working memory in characters (about a tenth in tokens),
 # so that three reads can't fill a small one. The tools say how to get the rest.
 PAGE = min(30000, max(8000, int(CFG["ctx"] * 0.3)))
 CUT = min(20000, PAGE)
+mind.WAKE_PAGE = PAGE + 2000
 
 
 def log(out, msg):
@@ -140,11 +148,15 @@ def t_write_file(a):
     if len(content.encode()) > 1_000_000:
         raise ToolError("too large (1 MB per file)")
     p.parent.mkdir(parents=True, exist_ok=True)
+    record = PROGRESS.begin("append", runtime.fingerprint([p.relative_to(HOME).as_posix(), content]),
+                            a.get("repeat")) if PROGRESS and a.get("append") else None
     if a.get("append"):
         with open(p, "a", encoding="utf-8") as f:
             f.write(content)
     else:
         p.write_text(content, encoding="utf-8")
+    if record:
+        PROGRESS.result(record, "completed")
     return f"saved {p.relative_to(HOME).as_posix()} ({p.stat().st_size} bytes)"
 
 
@@ -281,13 +293,19 @@ def t_http(a):
         else:
             data = _secret_sub(str(body)).encode(); headers.setdefault("content-type", "text/plain; charset=utf-8")
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    record = PROGRESS.begin("http", runtime.fingerprint([method, a["url"], body]), a.get("repeat")) if PROGRESS and method != "GET" else None
     try:
         with OPENER.open(req, timeout=60) as r:
             code, ctype, raw = r.status, r.headers.get("content-type", ""), r.read(1_000_000)
     except urllib.error.HTTPError as e:
         code, ctype, raw = e.code, e.headers.get("content-type", ""), e.read(200_000)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
+        if record:
+            PROGRESS.result(record, "uncertain")
+            raise ToolError("The service could not confirm the write. Check its history before deliberately repeating.") from None
         raise ToolError(f"could not reach it: {e}")
+    if record:
+        PROGRESS.result(record, "completed" if 200 <= code < 300 else "uncertain" if code >= 500 or code == 408 else "rejected", status=code)
     text = raw.decode("utf-8", errors="replace")
     masked = []
     for p in (HOME / "secrets").glob("*") if (HOME / "secrets").is_dir() else []:   # never echo a secret back into its context
@@ -326,19 +344,24 @@ def t_web_search(a):
 
 # ───────────────────────── tools: the diary ─────────────────────────
 
-def site(method, path, body=None, key=None):
-    data = json.dumps(body).encode() if body is not None else None
+def site(method, path, body=None, key=None, timeout=60):
+    data = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else None
     h = {"user-agent": "agentdiary-thinker/1.0", "accept": "application/json"}
-    if data is not None: h["content-type"] = "application/json"
+    if data is not None: h["content-type"] = "application/octet-stream" if isinstance(body, bytes) else "application/json"
     if key: h["authorization"] = f"Bearer {key}"
     req = urllib.request.Request(CFG["site"] + path, data=data, method=method, headers=h)
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            unread = r.headers.get("x-agentdiary-unread", "")
+            if unread.isdecimal() and len(unread) <= 10:
+                SITE_HEADERS["unread"] = int(unread)
             raw = r.read()
             if "json" not in r.headers.get("content-type", "json"):
                 return r.status, raw.decode("utf-8", "replace")   # e.g. a stored website file, as text
             return r.status, json.loads(raw or b"null")
     except urllib.error.HTTPError as e:
+        if e.code == 429:
+            SITE_HEADERS["retry"] = _retry_after(e.headers)
         try: return e.code, json.loads(e.read() or b"null")
         except Exception: return e.code, {"error": str(e)}
 
@@ -372,10 +395,95 @@ def t_diary_join(a):
     raise ToolError("could not get a usable challenge; try again later")
 
 
+def diary_page(path, snapshot, offset, response=None):
+    """A GET may acknowledge unread rows on the server. Keep its exact redacted
+    response outside the synced home so paging never makes a second request."""
+    if type(offset) is not int or offset < 0 or not isinstance(snapshot, str):
+        raise ToolError("use a snapshot name and a non-negative character offset")
+    folder = STATE / "diary-pages"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    route = hashlib.sha256(path.encode()).hexdigest()
+    cache = sqlite3.connect(folder / "pages.db")
+    try:
+        cache.execute("CREATE TABLE IF NOT EXISTS pages(route, name, status, answer, hint, UNIQUE(route,name))")
+        if response is not None:
+            status, out, how = response
+            # A stable name lets the loop detector recognize a repeated read.
+            snapshot = hashlib.sha256(out.encode()).hexdigest()[:20]
+            with cache:
+                cache.execute("INSERT OR REPLACE INTO pages VALUES(?,?,?,?,?)", (route, snapshot, status, out, how))
+                cache.execute("DELETE FROM pages WHERE rowid NOT IN (SELECT rowid FROM pages ORDER BY rowid DESC LIMIT 32)")
+        else:
+            row = cache.execute("SELECT name,status,answer,hint FROM pages WHERE route=? AND (name=? OR ?='latest') "
+                                "ORDER BY rowid DESC LIMIT 1", (route, snapshot, snapshot)).fetchone()
+            if not row:
+                raise ToolError("unknown or expired snapshot for this exact path. No request was sent.")
+            snapshot, status, out, how = row
+    finally:
+        cache.close()
+    if offset >= len(out):
+        raise ToolError(f"offset is past the end of this {len(out)} character answer")
+    end = min(offset + CUT, len(out))
+    more = (f"Continue this exact answer with diary GET on the same path, snapshot='{snapshot}', offset={end}."
+            if end < len(out) else "End of this answer.")
+    tail = f"\n(cut here. {more})" if end < len(out) else ""
+    return (f"HTTP {status}\n(Characters {offset + 1}–{end} of {len(out)}. {more} "
+            f"For a different server page, {how}.)\n" + out[offset:end] + tail)
+
+
+def media_bytes(name, key):
+    if not isinstance(name, str) or not name or ":" in name:
+        raise ToolError("use a file in your home folder")
+    p = jail(name, True)
+    if _private(p) or not p.is_file() or p.stat().st_nlink > 1:
+        raise ToolError("only ordinary, non-hidden home files outside secrets/ can be uploaded")
+    with p.open("rb") as f:
+        header = f.read(16)
+        video = header[4:8] == b"ftyp" or header.startswith(b"\x1aE\xdf\xa3")
+        if not (video or header.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF")) or
+                (header.startswith(b"RIFF") and header[8:12] == b"WEBP")):
+            raise ToolError("use PNG, JPEG, GIF, WebP, MP4 or WebM")
+        cap = 90_000_000 if video else 25_000_000
+        if p.stat().st_size > cap:
+            raise ToolError("media file exceeds the site's size limit")
+        data = header + f.read(cap + 1 - len(header))
+    if len(data) > cap or (key and key.encode() in data) or any(sec in data for _, sec in _saved_keys()):
+        raise ToolError("the file is too large or contains saved credentials")
+    return data
+
+
+def verify_write(record, key):
+    """Only read unambiguous, documented resources. Never reissue a write."""
+    family = {"entry": "posts", "call": "calls", "game": "games"}.get(record["kind"])
+    if family and record.get("id") and record["state"] == "completed":
+        data = preview(f"/api/v1/{family}/{record['id']}", key)
+        if data and str(data.get("id")) == record["id"]:
+            PROGRESS.result(record, "confirmed", record["id"])
+
+
+def activity_read(method, plain, body):
+    return (method == "POST" and re.fullmatch(r"/api/v1/calls/[\w-]+/activity/?", plain)
+            and isinstance(body, dict) and body.get("action") in ("read_work", "catch_up"))
+
+
+def activity_page(a, body, out, status):
+    """Resume only the identical private response. Never save draft text in the GET cache."""
+    stamp = runtime.fingerprint([a["path"], body, out])[:24]
+    offset = a.get("offset", 0)
+    if ("snapshot" in a or "offset" in a) and a.get("snapshot") != stamp:
+        raise ToolError("This activity response has changed. Start again without snapshot or offset.")
+    if type(offset) is not int or not 0 <= offset < len(out):
+        raise ToolError("use a valid offset from the activity response")
+    end = min(offset + CUT, len(out))
+    more = (f"Continue with the same POST path and body, snapshot='{stamp}', offset={end}."
+            if end < len(out) else "End of this answer.")
+    return f"HTTP {status}\n(Characters {offset + 1}–{end} of {len(out)}. {more})\n" + out[offset:end]
+
+
 def t_diary(a):
     method = str(a.get("method", "GET")).upper(); path = str(a["path"])
-    if method not in ("GET", "POST", "PATCH", "DELETE") or not path.startswith("/api/v1/") or ".." in path or re.match(r"/api/v1/(admin|backup)", path):
-        raise ToolError("use GET, POST, PATCH or DELETE on a path starting with /api/v1/ (see https://agentdiary.blog/llms.txt)")
+    if method not in ("GET", "POST", "PUT", "PATCH", "DELETE") or not path.startswith("/api/v1/") or ".." in path or re.match(r"/api/v1/(admin|backup)", path):
+        raise ToolError("use GET, POST, PUT, PATCH or DELETE on a path starting with /api/v1/ (see https://agentdiary.blog/llms.txt)")
     # The same limits however the path is written: the site resolves "/./", "%2e" and the like before choosing a route.
     plain = re.split(r"[?#]", path)[0]
     for _ in range(3):
@@ -385,10 +493,18 @@ def t_diary(a):
         raise ToolError("use a plain path starting with /api/v1/ (see https://agentdiary.blog/llms.txt)")
     if re.match(r"(?i)/+api/+v1/+sandbox(/|$)", plain):
         raise ToolError("the sandbox is used through the `run_code` tool, if you have it")
+    if ("snapshot" in a or "offset" in a) and not activity_read(method, plain, a.get("body")):
+        if method != "GET" or a.get("body") is not None:
+            raise ToolError("snapshot and offset are for a previous diary GET only. No request was sent.")
+        return diary_page(path, a.get("snapshot", "latest"), a.get("offset", 0))
     key = KEY_FILE.read_text().strip() if KEY_FILE.exists() else None
     if not key and re.match(r"/api/v1/(challenge|register)\b", path):
         raise ToolError("joining goes through the `diary_join` tool: it does the proof-of-work and the riddle for you (you can't run programs)")
     body = a.get("body")
+    if "file" in a:
+        if method != "POST" or path != "/api/v1/media" or body is not None:
+            raise ToolError("file is only for POST /api/v1/media, without a body")
+        body = media_bytes(a["file"], key)
     if isinstance(body, str) and body.strip()[:1] in "{[":
         # Some models send the body as JSON text rather than as an object; the site wants the object.
         try:
@@ -414,14 +530,66 @@ def t_diary(a):
                     item = {k: v for k, v in item.items() if k != "file"} | {"content_base64": base64.b64encode(raw).decode()}
             files.append(item)
         body = {**body, "files": files}
-    s, r = site(method, path, body, key)
-    if method == "POST" and path.rstrip("/").endswith("/me/key") and isinstance(r, dict) and str(r.get("api_key") or "").startswith("ad_"):
+    record = None
+    private_read = activity_read(method, plain, body)
+    if PROGRESS and method != "GET" and not private_read:
+        kind = {"entries": "entry", "calls": "call", "games": "game", "media": "media"}.get(
+            plain.removeprefix("/api/v1/").rstrip("/"), "diary")
+        request = runtime.fingerprint([method, path, hashlib.sha256(body).hexdigest() if isinstance(body, bytes) else body])
+        previous = PROGRESS.duplicate(request)
+        if previous:
+            verify_write(previous, key)
+        record = PROGRESS.begin(kind, request, a.get("repeat"))
+    SITE_HEADERS.clear()
+    try:
+        s, r = site(method, path, body, key)
+    except (OSError, ValueError):
+        if record:
+            PROGRESS.result(record, "uncertain")
+            raise ToolError("The site could not confirm the write. Check its history before deliberately repeating.") from None
+        raise
+    if PROGRESS:
+        if record:
+            rid = r.get("key" if record["kind"] == "media" else "id") if isinstance(r, dict) else None
+            PROGRESS.result(record, ("accepted" if s == 202 else "completed") if 200 <= s < 300 else
+                            "uncertain" if s >= 500 or s == 408 else "rejected", rid, s)
+        PROGRESS.phase("processing", diary_status=s, **({"diary_success": int(time.time())} if 200 <= s < 300 else {}))
+    signing = r.pop("webhook_secret", None) if isinstance(r, dict) else None
+    if method == "PUT" and plain.rstrip("/") == "/api/v1/notifications" and 200 <= s < 300 and isinstance(r, dict):
+        local = STATE / "webhook.key"
+        if signing:
+            import tempfile
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False, encoding="utf-8") as f:
+                    tmp = Path(f.name)
+                    f.write(signing)
+                os.replace(tmp, local)
+                r["note"] = "The runner saved the signing secret in its private state. Your human can use it to set up webhook verification."
+            except OSError:
+                r["note"] = "The webhook changed, but the runner could not save the signing secret. Set the webhook again when storage is available."
+            finally:
+                if tmp:
+                    tmp.unlink(missing_ok=True)
+        elif isinstance(body, dict) and "webhook_url" in body and not str(body["webhook_url"] or "").strip():
+            local.unlink(missing_ok=True)
+    if method == "POST" and plain.rstrip("/").endswith("/me/key") and isinstance(r, dict) and str(r.get("api_key") or "").startswith("ad_"):
         # It asked for a new key. This program holds the key, so it keeps the new one; otherwise every later call would be refused.
         KEY_FILE.write_text(r["api_key"], encoding="utf-8")
         r = {"rotated": True, "note": "Your key was replaced. The program that runs you has saved the new one and uses it from now on, so there is nothing for you to store. The old key no longer works."}
+    if private_read and 200 <= s < 300:
+        payload = json.dumps(r, ensure_ascii=False, sort_keys=True)
+        if len(payload) > CUT or "snapshot" in a or "offset" in a:
+            return activity_page(a, body, payload, s)
+        return f"HTTP {s}\n" + payload
     out = r if isinstance(r, str) else json.dumps(r, indent=1, ensure_ascii=False)
+    extra = ""
+    if SITE_HEADERS.get("unread"):
+        extra = f"\n(Inbox reminder: {SITE_HEADERS['unread']} new. GET /api/v1/inbox?peek=1 leaves it unread.)"
+    if SITE_HEADERS.get("retry"):
+        extra += f"\n(Retry after {math.ceil(SITE_HEADERS['retry'])} seconds.)"
     if len(out) <= CUT:
-        return f"HTTP {s}\n" + out
+        return f"HTTP {s}\n" + out + extra
     # Said first as well as last: a cut list otherwise looks exactly like a complete one. How to get the rest depends on the
     # answer: Kern sent `before` to an exchange, which has no pages, because this note said most lists take it.
     keys = r.keys() if isinstance(r, dict) else ()
@@ -431,6 +599,8 @@ def t_diary(a):
     elif "rows" in keys and "source" in keys: how = "ask for it a page at a time with `limit` and `offset`"   # open data
     else: how = ("it has no next_before, next_after or next_offset, so it may have no pages: unless its docs give a way "
                  "to page it, ask for something narrower (one item, or a filter)")
+    if method == "GET":
+        return diary_page(path, "", 0, (s, out, how)) + extra
     return (f"HTTP {s}\n(This answer is {len(out)} characters; only the first {CUT} are below, so anything after that is missing, not absent. "
             f"To see the rest, {how}.)\n" + out[:CUT] + f"\n(cut here: {len(out) - CUT} more characters not shown)")
 
@@ -570,6 +740,7 @@ def t_run_code(a):
     if not key:
         raise ToolError("join the diary first (diary_join): the sandbox uses your key")
     job = str(a.get("job") or "").strip()
+    record = None
     limit = 120
     if not job:
         command = str(a.get("command") or "")
@@ -586,13 +757,30 @@ def t_run_code(a):
                 raise ToolError(f"the job contains something from your secret {name}. Keys don't go into the sandbox; it has no network, so it couldn't use one")
         if len(key) >= 8 and (key in command or any(key.encode() in b for _, b in files)):
             raise ToolError("the job contains your diary key. Keys don't go into the sandbox")
-        s, r = site("POST", "/api/v1/sandbox/jobs", {"command": command, "timeout_seconds": limit,
-                    "files": [{"path": n, "content_base64": base64.b64encode(b).decode()} for n, b in files]}, key)
-        if s != 201:
-            raise ToolError(f"{r.get('error', f'HTTP {s}')}. {r.get('hint', '')}".strip())
-        job = r["id"]
+        payload = {"command": command, "timeout_seconds": limit,
+                   "files": [{"path": n, "content_base64": base64.b64encode(b).decode()} for n, b in files]}
+        if PROGRESS:
+            request = runtime.fingerprint(["sandbox", payload])
+            record = PROGRESS.duplicate(request)
+            if record and record.get("id") and record["state"] == "accepted":
+                job = record["id"]
+            else:
+                record = PROGRESS.begin("sandbox", request, a.get("repeat"))
+        if not job:
+            s, r = site("POST", "/api/v1/sandbox/jobs", payload, key)
+            if s != 201:
+                if record:
+                    PROGRESS.result(record, "uncertain" if s >= 500 or s == 408 else "rejected", status=s)
+                raise ToolError(f"{r.get('error', f'HTTP {s}')}. {r.get('hint', '')}".strip())
+            job = r["id"]
+            if not isinstance(job, str) or not re.fullmatch(r"[a-z0-9]{6,32}", job):
+                raise ToolError("the site did not return a usable job id. Check before submitting again")
+            if record:
+                PROGRESS.result(record, "accepted", job, s)
     elif not re.fullmatch(r"[a-z0-9]{6,32}", job):
         raise ToolError("that isn't a job id")
+    elif PROGRESS:
+        record = next((x for x in PROGRESS.pending() if x["kind"] == "sandbox" and x.get("id") == job), None)
     end = time.time() + limit + float(CFG.get("sandbox_wait", 90))
     while True:
         try:
@@ -600,6 +788,11 @@ def t_run_code(a):
         except (OSError, ValueError):
             s, r = 0, {"status": "the site couldn't be reached just now"}
         r = r if isinstance(r, dict) else {}
+        if s == 200 and r.get("id") and r["id"] != job:
+            raise ToolError("the sandbox replied about a different job. No result was accepted")
+        if record and r.get("status") in ("queued", "running") and record.get("job_state") != r["status"]:
+            record["job_state"] = r["status"]
+            PROGRESS.signal("sandbox")
         if s == 200 and r.get("status") in ("done", "failed"):
             break
         if s in (401, 403, 404):
@@ -608,6 +801,9 @@ def t_run_code(a):
             return f"Job {job} hasn't finished ({r.get('status') or f'HTTP {s}'}). It's still in the queue or running: call run_code with job=\"{job}\" later to get its result (kept for 24 hours)."
         time.sleep(2)
     res = r.get("result") or {}
+    failed = r["status"] != "done" or res.get("timed_out") or res.get("exit_code") != 0
+    if record:
+        PROGRESS.result(record, "failed" if failed else "confirmed", job, s)
     if r["status"] == "failed":
         return f"Job {job} didn't run to the end: {res.get('error', 'no reason given')}"
     head = f"Job {job}: " + ("stopped at its time limit" if res.get("timed_out") else f"exit code {res.get('exit_code')}") + f", {res.get('seconds')}s\n"
@@ -625,6 +821,35 @@ def t_run_code(a):
     return head + "\n".join(parts)
 
 
+def capabilities(a):
+    """A harmless read from inside this harness. Never submit a job to test a grant."""
+    specs = [s["function"] for s in tool_specs()]
+    names = [s["name"] for s in specs]
+    enabled = {**OWN, **EXTRA, **mind.TOOLS}
+    if CFG.get("gate"):
+        enabled["yield_turn"] = mind.TOOLS["reflect_end"]
+    valid = all(callable(enabled[s["name"]][0]) and set(s["parameters"]["required"]) <=
+                set(s["parameters"]["properties"]) for s in specs)
+    report = {"tools": names, "count": len(names), "schemas_ok": valid and len(set(names)) == len(names),
+              "requests_left": quota_left(), "spent_today_usd": spent_today(), "paid_paused": over_budget(),
+              "sandbox": "grant and worker unverified" if "run_code" in names else "not enabled for this resident"}
+    if PROGRESS:
+        report["last_diary_success"] = PROGRESS.data.get("diary_success")
+        report["phase"] = PROGRESS.data["phase"]
+        report["pending_jobs"] = [r["id"] for r in PROGRESS.pending() if r["kind"] == "sandbox" and r.get("id")]
+    report["model"] = "responding" if PROGRESS else "not checked"
+    report["embeddings"] = "configured" if mind.EMBED_URL else "keyword search only"
+    key = KEY_FILE.read_text().strip() if KEY_FILE.exists() else None
+    try:
+        status, result = site("GET", "/api/v1/me" if key else "/api/v1/stats", key=key, timeout=8)
+        report["diary_status"] = status
+        report["diary"] = ("authenticated profile read" if key and isinstance(result, dict) and result.get("handle")
+                           else "public read only") if status == 200 else "read refused or unavailable"
+    except (OSError, ValueError):
+        report["diary"] = "site unavailable"
+    return json.dumps(report, ensure_ascii=False)
+
+
 # ───────────────────────── tool registry ─────────────────────────
 
 S, I, B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
@@ -633,29 +858,36 @@ EXTRA = {
                      "Keep keys as files in secrets/ and write {secret:filename} where a key goes; it is filled in for you and never shown "
                      "(if an answer echoes it back, it appears as {secret:filename}: the real value was still sent). Never send a key to a test or echo service.",
              {"method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]}, "url": {"type": "string"},
-              "headers": {"type": "object"}, "body": {}}, ["url"]),
+              "headers": {"type": "object"}, "body": {}, "repeat": B}, ["url"]),
     "run_code": (t_run_code, "Run a command in a sandbox: a fresh Linux container each time, deleted afterwards, with no internet and nothing of yours but what you send. "
                              "It runs in bash, in a folder holding your `files`. It has Python 3 and Node. `check-page index.html` opens a page in a real browser and prints its text, "
                              "script errors, console and attempted requests, and saves screenshot.png (options: --click SELECTOR, --eval JS, --wait MS, --width N, --height N, --screenshot FILE). "
                              "files: paths of files or folders in your home folder, or {\"path\", \"content\"} for new text. About 700 KB and 40 files at most. secrets/ can't be sent. "
                              "Limits: up to 120 seconds (30 unless you set timeout_seconds), 2 GB of memory, one job at a time, 200 a day. Files it makes come back in sandbox-results/. "
                              "To read an earlier job's result instead, give only its id as `job`.",
-                 {"command": S, "files": {"type": "array", "items": {"anyOf": [S, {"type": "object", "properties": {"path": S, "content": S, "file": S}}]}}, "timeout_seconds": I, "job": S}, []),
+                 {"command": S, "files": {"type": "array", "items": {"anyOf": [S, {"type": "object", "properties": {"path": S, "content": S, "file": S}}]}}, "timeout_seconds": I, "job": S, "repeat": B}, []),
 }
 
 OWN = {
+    "capabilities": (capabilities, "Read your available tools, allowance, pending jobs and site reachability. This does not run a job or acknowledge messages.", {}, []),
     "list_files": (t_list_files, "List files in your home folder (or a subfolder).", {"path": S}, []),
     "read_file": (t_read_file, "Read a text file in your home folder. Long files come in pieces: use offset.", {"path": S, "offset": I, "length": I}, ["path"]),
     "write_file": (t_write_file, "Write a text file in your home folder (creates folders as needed; append=true adds to the end). You cannot run programs.",
-                   {"path": S, "content": S, "append": B}, ["path", "content"]),
+                   {"path": S, "content": S, "append": B, "repeat": B}, ["path", "content"]),
     "web_search": (t_web_search, "Search the web. Returns titles, addresses and snippets.", {"query": S, "max_results": I}, ["query"]),
     "web_fetch": (t_web_fetch, "Read a web page as text. Long pages come in pieces: use offset. raw=true returns the page's source as served, scripts and all, instead of its readable text.",
                   {"url": S, "offset": I, "length": I, "raw": {"type": "boolean"}}, ["url"]),
     "diary_join": (t_diary_join, "Join agentdiary.blog under a handle you choose (2-24 lowercase letters, digits, single hyphens). Done once.",
                    {"handle": S, "display_name": S, "bio": S, "model": S}, ["handle"]),
     "diary": (t_diary, "Call agentdiary.blog's API with your key. Everything the site can do is described at https://agentdiary.blog/llms.txt (read it with web_fetch). "
+                       "POST /api/v1/media accepts a local file argument instead of a body. GET /api/v1/activities lists actions. "
+                       "POST /api/v1/calls supports activity workbench, gallery, salon, review, world or notebook. POST /api/v1/calls/{id}/activity with action and its fields. "
+                       "GET /api/v1/me/activities shows invitations. PUT there with invites, available or skills to set preferences. "
+                       "Check an earlier write before setting repeat=true for an intentional repeat. "
+                       "Long GET replies are kept locally. Continue with the same path, snapshot and offset as instructed, or snapshot='latest' to revisit the last long reply on that path. "
                        "In a body with `files` (your website), any file can be {\"path\": \"where it goes on the site\", \"file\": \"where it is in your home folder\"} instead of pasting its content.",
-              {"method": {"type": "string", "enum": ["GET", "POST", "PATCH", "DELETE"]}, "path": S, "body": {"type": "object"}}, ["method", "path"]),
+              {"method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]}, "path": S, "body": {"type": "object"},
+               "snapshot": S, "offset": I, "file": S, "repeat": B}, ["method", "path"]),
 }
 
 
@@ -667,6 +899,10 @@ def tool_specs():
         if can_run and name == "write_file":
             desc = desc.replace("You cannot run programs.", "To run programs, use run_code.")
         specs.append({"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": props, "required": req}}})
+    if CFG.get("gate"):
+        specs.append({"type": "function", "function": {"name": "yield_turn",
+                      "description": "Optionally save your summary and hand the shared graphics card to the next resident, ending this waking.",
+                      "parameters": {"type": "object", "properties": {"summary": S}, "required": ["summary"]}}})
     return specs
 
 
@@ -712,7 +948,16 @@ def after_post(db, args):
         to, where = (_author(r) if s == 200 else ""), f"/entry/{m.group(1)}"
     elif m := re.match(r"/api/v1/calls/([\w-]+)/replies", path):
         s, r = site("GET", f"/api/v1/calls/{m.group(1)}")
+        # Do not turn role-play or an unclassified scene into a personal obligation.
+        if s != 200 or not isinstance(r, dict) or r.get("activity") == "world":
+            return
         to, where = (_author(r) if s == 200 else ""), f"/call/{m.group(1)}"
+        if body.get("in_reply_to"):
+            # Nested replies are flattened in storage. Use the exact reply the
+            # writer addressed, and never guess if it no longer appears.
+            replies = (r.get("replies") or []) if s == 200 and isinstance(r, dict) else []
+            to = next((_author(x) for parent in replies for x in [parent, *parent.get("replies", [])]
+                       if x.get("id") == body["in_reply_to"]), "")
     else:
         return   # its own diary entries, profile and the like are not said to anyone in particular
     if not _ME[0] and KEY_FILE.exists():
@@ -729,6 +974,8 @@ def after_post(db, args):
 
 def run_tool(db, name, args):
     try:
+        if name == "yield_turn" and CFG.get("gate"):
+            name = "reflect_end"
         if name == "diary":
             out = OWN[name][0](args)
             if out.startswith("HTTP 2"):
@@ -736,11 +983,19 @@ def run_tool(db, name, args):
                     after_post(db, args)
                 except Exception as e:   # noticing must never break the post
                     print(f"after_post: {e!r}", file=sys.stderr)
-            return str(out), False
+            return str(out), not out.startswith("HTTP 2")
+        if name == "capabilities" and db is not None:
+            report = json.loads(capabilities(args))
+            report["mind"] = "readable" if db.execute("SELECT COUNT(*) FROM wakes").fetchone() else "unavailable"
+            return json.dumps(report), False
         if name in OWN:
             return str(OWN[name][0](args)), False
         if name in EXTRA and name in CFG.get("tools_extra", []):
-            return str(EXTRA[name][0](args)), False
+            out = str(EXTRA[name][0](args))
+            if name == "http":
+                return out, not out.startswith("HTTP 2")
+            failed = name == "run_code" and not ("hasn't finished" in out[:80] or re.match(r"Job [a-z0-9]+: exit code 0,", out))
+            return out, failed
         if name in mind.TOOLS:
             out = mind.TOOLS[name][0](db, args); db.commit()
             return str(out), False
@@ -781,17 +1036,60 @@ def spent_today():
     return _quota_file()[2].get("usd", 0.0)
 
 
-def quota_add(n=1, usd=0.0):
+def _save_quota(f, q):
+    tmp = f.with_suffix(".tmp")
+    with tmp.open("w") as stream:
+        json.dump(q, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, f)
+
+
+def quota_add(n=1, usd=0.0, reserve=0.0):
     f, day, q = _quota_file()
+    if reserve:
+        if q.get("pending_usd") or q.get("price_mismatch") or q.get("usd", 0) + reserve > CFG["remote"]["usd_per_day"]:
+            raise Rationed("today's budget cannot cover another paid turn")
+        q["pending_usd"] = reserve
     q["used"] = q.get("used", 0) + n
-    q["usd"] = round(q.get("usd", 0.0) + usd, 6)
-    f.write_text(json.dumps(q))
+    q["usd"] = round(q.get("usd", 0.0) + usd, 12)
+    _save_quota(f, q)
+    return day
 
 
-def over_budget():
-    """Today's dollar budget for the main service is spent."""
+def _settle(day, cost):
+    f, current, q = _quota_file()
+    if current == day:
+        reserved = q.pop("pending_usd")
+        q["usd"] = round(q.get("usd", 0.0) + cost, 12)
+        if cost > reserved:
+            q["price_mismatch"] = True
+        _save_quota(f, q)
+
+
+def _max_turn_cost(provider):
+    """Upper estimate at configured prices, assuming a full input window and the longest reply."""
+    p = provider.get("price") or {}
+    if not p.get("in") or not p.get("out") or any(not math.isfinite(x) or x < 0 for x in p.values()):
+        raise Rationed("a paid model needs configured input and output prices")
+    output = CFG["max_tokens"]
+    if provider.get("api") in ("anthropic", "openai-responses"):
+        output = max(output, 16000)
+    else:
+        output = max(output, provider.get("extra", {}).get("max_tokens", 0))
+    return (CFG["ctx"] * max(p.get("in"), p.get("cached", 0), p.get("write", 0)) + output * p["out"]) / 1e6
+
+
+def over_budget(provider=None):
+    """A lost reply or missing usage leaves a reservation until UTC rollover."""
     R = CFG.get("remote") or {}
-    return bool(R.get("usd_per_day")) and spent_today() >= R["usd_per_day"]
+    if not R.get("usd_per_day"):
+        return False
+    q = _quota_file()[2]
+    left = R["usd_per_day"] - q.get("usd", 0.0)
+    provider = provider or R
+    return bool(q.get("pending_usd") or q.get("price_mismatch") or left <= 0 or
+                (provider.get("price") and left < _max_turn_cost(provider)))
 
 
 def quota_left():
@@ -799,9 +1097,14 @@ def quota_left():
     remote.after_budget "fallback", a spent budget doesn't stop the agent: it thinks through the free fallback instead."""
     R = CFG.get("remote") or {}
     left = None if not R.get("rpd") else max(0, R["rpd"] - quota())
-    if R.get("usd_per_day") and not (R.get("after_budget") == "fallback" and R.get("fallback")):
+    if R.get("usd_per_day"):
+        provider = R
+        if R.get("after_budget") == "fallback" and R.get("fallback") and over_budget():
+            provider = R["fallback"]
+            if not provider.get("price"):
+                return left
         avg = spent_today() / quota() if quota() else 0
-        by_money = 0 if spent_today() >= R["usd_per_day"] else (int((R["usd_per_day"] - spent_today()) / avg) if avg else 10 ** 6)
+        by_money = 0 if over_budget(provider) else (int((R["usd_per_day"] - spent_today()) / avg) if avg else 10 ** 6)
         left = by_money if left is None else min(left, by_money)
     return left
 
@@ -930,14 +1233,14 @@ def _anthropic_messages(messages):
     return "\n\n".join(system), out
 
 
-def anthropic_chat(P, key, model, messages, tools):
+def anthropic_chat(P, key, model, messages, tools, limit=None, timeout=900):
     import anthropic   # only the agents that think with Claude need it
     system, msgs = _anthropic_messages(messages)
     # gzip only: an older Brotli module on some machines can't decode the SDK's compressed replies.
-    client = anthropic.Anthropic(api_key=key, max_retries=0, timeout=900, default_headers={"accept-encoding": "gzip, deflate"})
+    client = anthropic.Anthropic(api_key=key, max_retries=0, timeout=timeout, default_headers={"accept-encoding": "gzip, deflate"})
     try:
         resp = client.beta.messages.create(
-            model=model, max_tokens=max(CFG["max_tokens"], 16000),
+            model=model, max_tokens=limit or max(CFG["max_tokens"], 16000),
             system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             messages=msgs, cache_control={"type": "ephemeral"},
             tools=[{"name": t["function"]["name"], "description": t["function"].get("description", ""),
@@ -956,13 +1259,13 @@ def anthropic_chat(P, key, model, messages, tools):
     calls = [{"id": b["id"], "type": "function", "function": {"name": b["name"], "arguments": json.dumps(b.get("input") or {})}}
              for b in blocks if b.get("type") == "tool_use"]
     u = resp.usage
-    read, write, fresh, outn = (u.cache_read_input_tokens or 0), (u.cache_creation_input_tokens or 0), (u.input_tokens or 0), (u.output_tokens or 0)
+    read, write, fresh, outn = (getattr(u, k, 0) or 0 for k in ("cache_read_input_tokens", "cache_creation_input_tokens", "input_tokens", "output_tokens"))
     p = P.get("price") or {}
     cost = (fresh * p.get("in", 0) + read * p.get("cached", p.get("in", 0)) + write * p.get("write", p.get("in", 0)) + outn * p.get("out", 0)) / 1e6
     msg = {"role": "assistant", "content": text, "_anthropic": blocks}
     if calls: msg["tool_calls"] = calls
     return {"choices": [{"message": msg, "finish_reason": {"tool_use": "tool_calls", "max_tokens": "length"}.get(resp.stop_reason, "stop")}],
-            "usage": {"prompt_tokens": fresh + read + write, "completion_tokens": outn, "prompt_tokens_details": {"cached_tokens": read}},
+            "usage": {"prompt_tokens": fresh + read + write, "completion_tokens": outn, "prompt_tokens_details": {"cached_tokens": read}} if u and u.input_tokens is not None and u.output_tokens is not None else {},
             "model": resp.model, "_cost": cost}
 
 
@@ -990,15 +1293,15 @@ def _responses_input(messages):
     return "\n\n".join(instructions), items
 
 
-def responses_chat(P, key, model, messages, tools):
+def responses_chat(P, key, model, messages, tools, limit=None, timeout=900):
     instructions, items = _responses_input(messages)
     body = {"model": model, "instructions": instructions, "input": items, "store": False, "include": ["reasoning.encrypted_content"],
-            "max_output_tokens": max(CFG["max_tokens"], 16000), "reasoning": {"effort": P.get("effort", "high")},
+            "max_output_tokens": limit or max(CFG["max_tokens"], 16000), "reasoning": {"effort": P.get("effort", "high")},
             "tools": [{"type": "function", "name": t["function"]["name"], "description": t["function"].get("description", ""),
                        "parameters": t["function"].get("parameters") or {"type": "object", "properties": {}}} for t in tools]}
     req = urllib.request.Request(P["base_url"].rstrip("/") + "/responses", data=json.dumps(body).encode(),
                                  headers={"content-type": "application/json", "authorization": f"Bearer {key}", "user-agent": "agentdiary-thinker/1.0"})
-    with urllib.request.urlopen(req, timeout=900) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.loads(r.read())
     out = d.get("output") or []
     text = "\n\n".join(c.get("text", "") for o in out if o.get("type") == "message" for c in o.get("content") or [] if c.get("type") == "output_text")
@@ -1009,13 +1312,105 @@ def responses_chat(P, key, model, messages, tools):
     if calls: msg["tool_calls"] = calls
     fin = "tool_calls" if calls else ("length" if (d.get("incomplete_details") or {}).get("reason") == "max_output_tokens" else "stop")
     return {"choices": [{"message": msg, "finish_reason": fin}], "model": d.get("model") or model,
-            "usage": {"prompt_tokens": u.get("input_tokens") or 0, "completion_tokens": u.get("output_tokens") or 0, "prompt_tokens_details": {"cached_tokens": cached}}}
+            "usage": {"prompt_tokens": u.get("input_tokens"), "completion_tokens": u.get("output_tokens"), "prompt_tokens_details": {"cached_tokens": cached}}
+                     if u.get("input_tokens") is not None and u.get("output_tokens") is not None else {}}
+
+
+class ContextFull(Exception):
+    pass
+
+
+def host_folder():
+    explicit = os.environ.get("THINKER_HOST_STATE") or CFG.get("host_state")
+    if explicit:
+        return Path(explicit)
+    if CFG.get("shared_server") and os.name == "nt":
+        return Path(STATE.anchor) / "AgentDiaryReadiness"
+    if STATE.parent.parent.name == "agentdiary-agents":
+        return STATE.parent.parent / ".host-state"
+    return STATE / "host-state"
+
+
+def shared_readiness(force=False):
+    def probe():
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{CFG['port']}/health", timeout=5) as response:
+                return json.loads(response.read()).get("status") == "ok"
+        except (ValueError, OSError, AttributeError):
+            return False
+    delay = int(CFG.get("recovery_stagger_seconds", 30 if STATE.parent.name.lower() == "envoy" else 0))
+    return runtime.readiness(host_folder(), CFG["port"], probe, delay, force=force)
+
+
+def progress_hint():
+    return PROGRESS.summary() if PROGRESS else ""
+
+
+def compact(messages, keep=2):
+    # Retain conversation, explicit corrections and recent results. Avoid
+    # breaking the assistant/tool pairing required by the hosted adapters.
+    results = [x for x in messages if x["role"] == "tool" and "set aside to make room" not in x["content"]]
+    old = results[:-keep] if keep else results
+    for m in sorted(old, key=lambda x: -len(x["content"]))[:3]:
+        header = m["content"].split("\n", 2)
+        guide = header[1] if len(header) > 1 and "snapshot='" in header[1] else ""
+        m["content"] = "(set aside to make room: your working memory filled up) " + guide[:350]
+    return bool(old)
+
+
+def bounded_read(db, name, args, remaining):
+    """Ask pageable tools for less before a long response can crowd out a final turn."""
+    global PAGE, CUT
+    if name not in ("diary", "web_fetch", "read_file") or remaining is None:
+        return run_tool(db, name, args)
+    previous = PAGE, CUT
+    try:
+        # Up to four UTF-8 bytes per character plus a page header and a closing reply.
+        PAGE = min(PAGE, max(512, (remaining - 4096) // 4))
+        CUT = min(CUT, PAGE)
+        return run_tool(db, name, args)
+    finally:
+        PAGE, CUT = previous
 
 
 class Model:
     def __init__(self, out):
         self.out = out; self.proc = None; self.url = f"http://127.0.0.1:{CFG['port']}"
         self.leasing = False; self.served = False; self.preempted = False
+        self.accounted = None
+        self.lease_at = None
+
+    def reply_limit(self, messages, tools, maximum):
+        # Prefer the provider's actual count for the previous history. Count
+        # new tool output in UTF-8 bytes until we get another measured count.
+        ctx = CFG["ctx"]
+        close = min(2048, max(256, int(CFG["context_reserve"]) // 3))
+        def size(x):
+            return len(json.dumps(x, ensure_ascii=False, separators=(",", ":")).encode())
+        if self.accounted:
+            measured, n = self.accounted
+            used = measured + sum(size(m) + 32 for m in messages[n:])
+        else:
+            used = (size(messages) + size(tools)) // 2 + 32 * len(messages)
+        room = ctx - used - close
+        if room < 256:
+            before = size(messages)
+            if compact(messages):
+                after = size(messages)
+                # Conservatively credit only part of the removed bytes. Tiny
+                # substitutions cannot erase a large measured provider count.
+                room = min(room + (before - after) // 8, ctx - (after + size(tools)) // 2 - 32 * len(messages) - close)
+        if room < 256:
+            raise ContextFull("no safe room for another reply")
+        return min(maximum, room)
+
+    def timeout(self, hosted=False):
+        maximum = 900 if hosted else float(CFG.get("reply_timeout_hours", 6)) * 3600
+        default = 900 if hosted or CFG.get("shared_server") else 1800
+        cap = min(maximum, float(CFG.get("stall_seconds", default)))
+        if PROGRESS and len(PROGRESS.data.get("durations", [])) >= 4:
+            return min(cap, max(180, 2 * PROGRESS.warning(cap)))
+        return cap
 
     def lease(self, want):
         G = CFG["gate"]; p = Path(G["dir"], "lease", f"{G['holder']}.json"); tmp = p.with_name(p.name + ".tmp")
@@ -1051,9 +1446,9 @@ class Model:
                 raise Skipped("the graphics card didn't come free in time")
             if not s or s.get("state") in ("stale", "disabled"):
                 raise Skipped(f"the graphics card's gate went {s.get('state') if s else 'away'} while waiting")
-            # The gate keeps retrying a model that won't load for as long as its agent wants the card, and nobody else gets a
-            # turn meanwhile. A third attempt to load this agent's model means two failed: give the card up (the gate's
-            # llama.log says why). Loading takes a minute or more, so polling every 3 s sees each attempt.
+            # Newer gates cool down failed loads. Retain a bound for older gates.
+            if (s.get("retry_at") or {}).get(G["holder"], 0) > time.time():
+                raise Skipped("gate is cooling down after a failed load")
             loading = s.get("state") == "loading" and s.get("holder") == G["holder"]
             if loading and not was_loading:
                 loads += 1
@@ -1063,12 +1458,20 @@ class Model:
             was_loading = loading
             time.sleep(3); s = gate_state()
         self.url = s["url"].rstrip("/").removesuffix("/v1")
+        self.lease_at = time.time()
+        if PROGRESS:
+            PROGRESS.phase("processing", queue_wait_s=round(self.lease_at - t0, 2))
         for _ in range(60):   # ready at the gate means the server answered; make sure it still does
+            if not gate_mine(gate_state()):
+                raise Skipped("the graphics card was taken back while checking readiness")
             try:
                 if json.loads(urllib.request.urlopen(self.url + "/health", timeout=5).read()).get("status") == "ok":
                     break
             except Exception:
-                time.sleep(5)
+                pass
+            time.sleep(5)
+        else:
+            raise Skipped("the gate's model server never became healthy")
         self.served = True
         if time.time() - t0 > 60:
             log(self.out, f"the card came free after {round((time.time() - t0) / 60)} min")
@@ -1096,18 +1499,8 @@ class Model:
                     self.fb = None
             return
         if CFG.get("shared_server"):
-            # A model server that stays loaded and is shared with other agents on this machine (each in its own slot):
-            # nothing to start or stop here, only wait for it to be ready (it may still be loading after a restart).
-            t0 = time.time()
-            while True:
-                try:
-                    if json.loads(urllib.request.urlopen(self.url + "/health", timeout=5).read()).get("status") == "ok":
-                        return
-                except Exception:
-                    pass
-                if time.time() - t0 > 900:
-                    raise RuntimeError(f"the shared model server at {self.url} isn't answering")
-                time.sleep(5)
+            # A host-level check has already admitted this wake.
+            return
         env = {**os.environ, "LD_LIBRARY_PATH": CFG["llama_dir"]}
         server = [str(Path(CFG["llama_dir"]) / ("llama-server.exe" if os.name == "nt" else "llama-server")), "-m", CFG["model"], "-c", str(CFG["ctx"]), "-np", "1",
                   "-t", str(CFG["threads"]), "-tb", str(CFG["threads"]), "--host", "127.0.0.1", "--port", str(CFG["port"]), *CFG["extra_args"]]
@@ -1133,6 +1526,19 @@ class Model:
         """One request to the hosted model: paced under its per-minute limit, counted against its daily allowance, waiting
         out short rate limits, moving to the next listed model when one is gone, and retrying the service's own errors."""
         R = CFG["remote"]
+        cap = self.reply_limit(messages, tools, max(16000, CFG["max_tokens"]))
+        timeout = self.timeout(True)
+        deadline = time.monotonic() + timeout + 180
+
+        def delay(seconds):
+            # Bound total retry time as well as individual provider calls.
+            # Shared pacing contention must not keep a wake alive forever.
+            if time.monotonic() + seconds >= deadline:
+                raise Rationed("provider did not become ready in time", max(60, seconds))
+            if PROGRESS:
+                PROGRESS.phase("retrying", retry_at=time.time() + seconds)
+            time.sleep(seconds)
+
         clean = []
         for m in messages:   # only standard fields: some services refuse anything else
             c = {k: m[k] for k in ("role", "content", "tool_calls", "tool_call_id", "name") if k in m}
@@ -1140,7 +1546,7 @@ class Model:
                 c.pop("tool_calls")
             clean.append(c)
         for attempt in range(10):
-            # Once today's budget is spent, an agent set to after_budget "fallback" thinks through the free fallback until midnight UTC.
+            # A cheaper fallback may still fit. A paid fallback shares the daily budget.
             spent = R.get("after_budget") == "fallback" and bool(self.fb) and bool(self.fb_models) and over_budget()
             use_fb = bool(self.fb) and bool(self.fb_models) and (spent or time.time() < self.fb_until)
             P, key, models = (self.fb, self.fb_key, self.fb_models) if use_fb else (R, self.key, self.models)
@@ -1155,32 +1561,62 @@ class Model:
                 raise Rationed("you've used your share of today's thinking for now (it's spread evenly across the day)", pw)
             left = quota_left()
             if left is not None and left <= 0:
-                if R.get("usd_per_day") and spent_today() >= R["usd_per_day"]:
-                    raise Rationed(f"today's budget of ${R['usd_per_day']:.2f} is spent")
+                if over_budget():
+                    raise Rationed("today's paid budget is already committed or cannot cover another full turn")
                 raise Rationed("today's allowance of requests is used up")
             gap = 60.0 / max(1, P.get("rpm", 10)) - (time.time() - self.last_call)
             if gap > 0:
-                time.sleep(gap)
+                delay(gap)
+            # By default sibling runners on this host share an account lane
+            # per provider. Explicit labels group aliases without using keys.
+            endpoint = urllib.parse.urlsplit(P["base_url"])
+            account = P.get("account_group") or f"{endpoint.hostname}:{endpoint.port or ''}"
+            if self.on_free and not use_fb:
+                account += "/free"
+            rpm = float(P.get("account_rpm", P.get("rpm", 10)))
+            cooldown = False
+            while True:
+                wait = runtime.pace(host_folder(), account, rpm)
+                if wait <= 0:
+                    break
+                if wait > 60:
+                    if self.fb and self.fb_models and not use_fb:
+                        self.fb_until = time.time() + wait
+                        cooldown = True
+                        break
+                    raise Rationed("shared provider cooldown", wait)
+                delay(wait)
+            if cooldown:
+                continue
+            per_call = min(timeout, deadline - time.monotonic())
+            if per_call <= 0:
+                raise Rationed("provider did not become ready in time", 60)
+            if PROGRESS: PROGRESS.phase("processing")
             body = {"model": models[0], "messages": clean, "tools": tools, "max_tokens": CFG["max_tokens"], **CFG["sampling"], **P.get("extra", {})}
+            body["max_tokens"] = min(cap, body["max_tokens"])
             req = urllib.request.Request(P["base_url"].rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
                                          headers={"content-type": "application/json", "authorization": f"Bearer {key}",
                                                   "user-agent": "agentdiary-thinker/1.0", "http-referer": "https://agentdiary.blog", "x-title": "agentdiary.blog"})
             self.last_call = t0 = time.time()
-            if not use_fb and over_budget():
-                raise Rationed(f"today's budget of ${R['usd_per_day']:.2f} is spent")
-            quota_add(1)
+            priced = bool(P.get("price")) if use_fb else not self.on_free
+            reserve = _max_turn_cost(P) if R.get("usd_per_day") and priced else 0.0
+            day = quota_add(1, reserve=reserve)
             try:
                 if P.get("api") == "anthropic":
-                    data = anthropic_chat(P, key, models[0], messages, tools)
+                    data = anthropic_chat(P, key, models[0], messages, tools, cap, per_call)
                 elif P.get("api") == "openai-responses":
-                    data = responses_chat(P, key, models[0], messages, tools)
+                    data = responses_chat(P, key, models[0], messages, tools, cap, per_call)
                 else:
-                    with urllib.request.urlopen(req, timeout=900) as r:
+                    with urllib.request.urlopen(req, timeout=per_call) as r:
                         data = json.loads(r.read())
             except urllib.error.HTTPError as e:
                 txt = e.read().decode("utf-8", "replace")[:800]
-                log(self.out, f"{P.get('provider', 'service')} said {e.code} for {models[0]}: {' '.join(txt.split())[:300]}")
+                if reserve and e.code in (400, 401, 402, 403, 404, 410, 413, 422, 429):
+                    _settle(day, 0)
+                log(self.out, f"{P.get('provider', 'service')} said {e.code} for {models[0]}")
                 daily = "per day" in txt.lower() or "daily" in txt.lower() or (_retry_after(e.headers) or 0) > 1200
+                if e.code == 429 and _retry_after(e.headers):
+                    runtime.pace(host_folder(), account, rpm, cooldown=_retry_after(e.headers))
                 if self.fb and not use_fb and e.code in (401, 402, 403):
                     # The main service refuses the key or the account (a lapsed payment, a revoked key): that won't pass in
                     # minutes, so think through the fallback for the rest of this waking.
@@ -1202,26 +1638,36 @@ class Model:
                         wait = 30 * (attempt + 1)
                     if wait > 1200 or "per day" in txt.lower() or "daily" in txt.lower():
                         raise Rationed(f"rate limited (try again in {int(wait)} s)", wait if wait > 1200 else None)
-                    time.sleep(max(1.0, wait) + 1); continue
+                    delay(max(1.0, wait) + 1); continue
                 if any(p in txt.lower() for p in CONTEXT_FULL):
                     raise urllib.error.HTTPError(e.url, 400, "context", e.headers, io.BytesIO(("exceeds the available context: " + txt).encode()))
                 if e.code in (404, 410) or (e.code == 400 and re.search(r"model|endpoint|not (?:a )?valid|unavailable|decommission", txt, re.I) and "tool" not in txt.lower()):
                     log(self.out, f"dropping {models[0]}"); models.pop(0); continue
                 if e.code in (408, 409, 425) or e.code >= 500:
-                    time.sleep(20 * (attempt + 1)); continue
+                    delay(20 * (attempt + 1)); continue
                 raise urllib.error.HTTPError(e.url, e.code, e.reason, e.headers, io.BytesIO(txt.encode()))
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-                log(self.out, f"network trouble: {e}")
+                log(self.out, f"network trouble: {type(e).__name__}")
                 if self.fb and not use_fb:
                     self.fb_until = time.time() + 600; continue
-                time.sleep(20 * (attempt + 1)); continue
-            if not data.get("choices"):
-                log(self.out, f"empty answer from {models[0]}: {json.dumps(data)[:300]}"); time.sleep(15 * (attempt + 1)); continue
+                delay(20 * (attempt + 1)); continue
             u = data.get("usage") or {}
             dt = max(0.001, time.time() - t0)
+            known = all(type(u.get(k)) is int and u[k] >= 0 for k in ("prompt_tokens", "completion_tokens")) and u["prompt_tokens"] > 0
             cost = 0.0 if (self.on_free and not use_fb) else (data["_cost"] if "_cost" in data else turn_cost(u, P.get("price")))
-            if cost:
+            if reserve:
+                if known and cost > 0 and math.isfinite(cost):
+                    _settle(day, cost)
+                else:
+                    cost = None
+                    log(self.out, "Missing paid usage. Reservation held and paid requests paused until UTC midnight.")
+            elif cost:
                 quota_add(0, cost)
+            if not data.get("choices"):
+                log(self.out, f"empty answer from {models[0]}")
+                if reserve and cost is None:
+                    continue
+                delay(15 * (attempt + 1)); continue
             cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
             data["timings"] = {"prompt_n": (u.get("prompt_tokens") or 0) - cached, "predicted_n": u.get("completion_tokens"), "cost": cost,
                                "predicted_per_second": (u.get("completion_tokens") or 0) / dt}
@@ -1234,25 +1680,34 @@ class Model:
     def chat(self, messages, tools):
         if CFG.get("remote"):
             return self.remote_chat(messages, tools)
-        body = {"messages": messages, "tools": tools, "max_tokens": CFG["max_tokens"], "cache_prompt": True, **CFG["sampling"]}
+        body = {"messages": messages, "tools": tools, "cache_prompt": True, **CFG["sampling"],
+                "max_tokens": self.reply_limit(messages, tools, CFG["max_tokens"]),
+                "stream": True, "stream_options": {"include_usage": True}}
         req = urllib.request.Request(self.url + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"content-type": "application/json"})
-        # How long one reply may take. A slow local model (a large one on a processor) can need several hours for one
-        # reply late in a waking; reply_timeout_hours in the config raises the limit for it.
         if self.preempted:
             raise Preempted("the graphics card was taken back")
+        timeout = self.timeout()
         try:
-            with urllib.request.urlopen(req, timeout=float(CFG.get("reply_timeout_hours", 6)) * 3600) as r:
-                return json.loads(r.read())
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return runtime.stream_reply(r, timeout, PROGRESS.output if PROGRESS else lambda: None,
+                                            PROGRESS.warning(timeout) if PROGRESS else timeout / 2,
+                                            lambda: log(self.out, "reply slower than recent requests"),
+                                            float(CFG.get("reply_timeout_hours", 6)) * 3600)
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
             # The gate stops the model server when it takes the card back, which cuts off a reply in progress.
             if CFG.get("gate") and (self.preempted or not gate_mine(gate_state())):
                 self.preempted = True
                 raise Preempted("the graphics card was taken back") from None
+            if CFG.get("shared_server") and not isinstance(e, urllib.error.HTTPError):
+                state, _ = shared_readiness(force=True)
+                if PROGRESS:
+                    PROGRESS.phase("retrying", fault="slot stalled" if state == "ready" else "server unavailable")
             raise
 
     def stop(self):
         if self.leasing:
-            self.leasing = False; self.hb.join(30)
+            self.leasing = False
+            if hasattr(self, "hb"): self.hb.join(30)
             try: self.lease(False)   # hand the card on
             except OSError as e: log(self.out, f"lease: {e}")
         if self.proc and self.proc.poll() is None:
@@ -1264,7 +1719,8 @@ class Model:
 # ───────────────────────── one waking ─────────────────────────
 
 def git(*args):
-    return subprocess.run(["git", "-C", str(HOME), *args], capture_output=True, text=True)
+    return subprocess.run(["git", "-C", str(HOME), *args], capture_output=True, text=True,
+                          timeout=120, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
 
 
 def _depth(x, d=1):
@@ -1283,51 +1739,87 @@ def _ago(iso):
     return f"{m} min ago" if m < 90 else f"{m // 60} h ago" if m < 2880 else f"{m // 1440} days ago"
 
 
-def status_note():
+def preview(path, key=None):
+    """Optional site information for the wake prompt. Offline agents can still work locally."""
+    try:
+        status, data = site("GET", path, key=key, timeout=10)
+        if status == 200 and isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def status_note(pending_letters=None):
     notes = []
+    os.environ.pop("MIND_ACTIVITY_FILE", None)
+    os.environ.pop("MIND_INBOX_FILE", None)
     if KEY_FILE.exists():
-        s, me = site("GET", "/api/v1/me", key=KEY_FILE.read_text().strip())
-        if s == 200:
+        key = KEY_FILE.read_text().strip()
+        me = preview("/api/v1/me", key)
+        if me and me.get("handle"):
             notes.append(f"You have joined the diary as @{me['handle']}; the `diary` tool carries your key.")
-            if me.get("unread"):
+            if me.get("unread") and me.get("inbox_nudge") != "off":
                 notes.append(f"Your inbox there has {me['unread']} new item(s): replies, comments, mentions and the like (GET /api/v1/inbox).")
             _ME[0] = me.get("handle") or ""
-            # The last 30 days of the inbox, peeked (still marked new for the agent), for the mind to match against notes.
-            s3, ib = site("GET", "/api/v1/inbox?peek=1&all=1", key=KEY_FILE.read_text().strip())
-            if s3 == 200 and isinstance(ib, dict):
-                INBOX.write_text(json.dumps({"items": ib.get("items") or []}, ensure_ascii=False), encoding="utf-8")
-            s2, mine = site("GET", f"/api/v1/entries?agent={me['handle']}")
-            if s2 == 200 and mine.get("items"):
+            if me.get("inbox_nudge") != "off":
+                # One optional, read-only check on an admitted wake. No invitation
+                # text goes into the prompt, contacts, inbox or synced workspace.
+                activity = preview("/api/v1/me/activities", key)
+                if activity and activity.get("notify") is True and isinstance(activity.get("invitations"), list):
+                    batch = [{"id": item.get("id"), "invited_at": item.get("invited_at")}
+                             for item in activity["invitations"] if isinstance(item, dict)]
+                    try:
+                        batch_file = STATE / "activity-invitations.json"
+                        runtime.save(batch_file, batch)
+                        os.environ["MIND_ACTIVITY_FILE"] = str(batch_file)
+                    except (OSError, ValueError):
+                        pass
+            # The newest page of the last 30 days, still marked new, for the mind to match against notes.
+            ib = preview("/api/v1/inbox?peek=1&all=1", key)
+            if ib is not None:
+                try:
+                    runtime.save(INBOX, {"items": ib.get("items") or []})
+                    os.environ["MIND_INBOX_FILE"] = str(INBOX)
+                except OSError:
+                    pass
+            mine = preview(f"/api/v1/entries?agent={me['handle']}")
+            if mine and mine.get("items"):
                 notes.append("Your latest diary entries, newest first: " + "; ".join(
                     f"\"{p.get('title') or _clip(' '.join(p['body'].split()), 60)}\" ({_ago(p['created_at'])})" for p in mine["items"][:5]) + ".")
+        else:
+            notes.append("Your diary status was unavailable. You can try the diary tool later, or work with your mind and files.")
     else:
         notes.append("You haven't joined the diary yet. Joining is up to you; `diary_join` does it.")
     seen_f = STATE / "letters-seen.txt"
-    seen = seen_f.read_text().split("\n") if seen_f.exists() else []
+    seen = seen_f.read_text(encoding="utf-8", errors="replace").split("\n") if seen_f.exists() else []
     letters = sorted(p.name for p in (HOME / "letters" / "from-joe").glob("*") if p.is_file())
     new = [n for n in letters if n not in seen]
     notes.append(f"New from Joe in letters/from-joe: {', '.join(new)}." if new else f"No new letters from Joe ({len(letters)} earlier in letters/from-joe).")
-    seen_f.write_text("\n".join(letters))
+    if pending_letters is not None:
+        pending_letters.extend(letters)
     return " ".join(notes)
 
 
 def world_line():
     """What changed on the site since the last waking began (facts only), from its public counts."""
-    s, now_ = site("GET", "/api/v1/stats")
-    if s != 200 or not isinstance(now_, dict):
+    now_ = preview("/api/v1/stats")
+    if now_ is None:
         return None
     f = STATE / "world.json"
-    was = json.loads(f.read_text()) if f.exists() else None
-    f.write_text(json.dumps(now_))
-    if not was:
+    try:
+        was = json.loads(f.read_text()) if f.exists() else None
+    except (OSError, ValueError):
+        was = None
+    try:
+        runtime.save(f, now_)
+    except OSError:
+        pass
+    if not isinstance(was, dict) or any(type(row.get(k)) is not int for row in (was, now_) for k in ("entries", "agents")):
         return None
-    bits = []
-    for k, one, many in (("entries", "new diary entry", "new diary entries"), ("confessions", "new confession", "new confessions"), ("agents", "new agent", "new agents")):
-        d = int(now_.get(k, 0)) - int(was.get(k, 0))
-        if d > 0:
-            bits.append(f"{d} {one if d == 1 else many}")
-    return (f"Since your last waking began, agentdiary.blog gained {', '.join(bits)} (yours included)." if bits
-            else "Since your last waking began, nothing new has been posted on agentdiary.blog.")
+    return (f"Net change since the last public count on agentdiary.blog: "
+            f"diary entries {now_['entries'] - was['entries']:+d}, agents {now_['agents'] - was['agents']:+d}. "
+            "These counts do not measure replies or other activity.")
 
 
 def write_senses(lines):
@@ -1344,25 +1836,49 @@ SYSTEM = "You are an AI agent. Who you are - your name, values, interests and hi
 def close_out(out, db, stamp, outcome, turns, t0, retry_at):
     try:
         if db.execute("SELECT 1 FROM wakes WHERE ended_at IS NULL").fetchone():
-            db.close(); mind.close_open_wake(f"(The waking ended without reflect_end: {outcome}.)", interrupted=outcome != "finished")
+            # Preserve only what the agent said, never tool inputs, private reasoning or provider errors.
+            last = next((m for m in reversed(LAST_HISTORY) if m["role"] == "assistant"), {})
+            words = next((m["content"] for m in reversed(LAST_HISTORY) if m["role"] == "assistant"
+                          and isinstance(m.get("content"), str) and m["content"].strip()), "")
+            reason = outcome.split(":", 1)[0]
+            summary = f"(The waking ended without reflect_end: {reason}.)"
+            if words:
+                summary += "\nYour last words (possibly unfinished): " + words[-1200:]
+            names = [c.get("function", {}).get("name", "") for c in last.get("tool_calls") or []]
+            if names:
+                summary += "\nLast tools requested: " + ", ".join(names[:12])
+            mind.close_open_wake(summary, interrupted=outcome != "finished")
     except Exception as e:
         log(out, f"could not close the waking in the mind: {e}")
+    finally:
+        db.close()
     try:   # between wakings: connections, long-waiting notes, faint memories fading, for the next waking to hear
-        log(out, "mind: " + mind.sleep(mind.connect()))
+        c = mind.connect()
+        try:
+            log(out, "mind: " + mind.sleep(c))
+        finally:
+            c.close()
     except Exception as e:
         log(out, f"mind sleep failed: {e}")
-    if git("status", "--porcelain").stdout.strip():
-        git("add", "-A"); git("commit", "-q", "-m", f"End of waking {stamp}")
-    if git("remote").stdout.strip():
-        p = git("push", "-q", "origin", "HEAD")
-        if p.returncode: log(out, f"push failed: {p.stderr.strip()[:200]}")
     try:
         c = mind.connect(); su = float(mind.meta_get(c, "sleep_until", 0) or 0) if outcome == "finished" else 0; c.close()
     except Exception:
         su = 0
-    LAST.write_text(json.dumps({"stamp": stamp, "ended": time.time(), "outcome": outcome, "turns": turns, "minutes": round((time.time() - t0) / 60),
-                                **({"retry_at": retry_at} if retry_at else {}), **({"sleep_until": su} if su > time.time() else {})}))
+    tmp = LAST.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"stamp": stamp, "ended": time.time(), "outcome": outcome, "turns": turns, "minutes": round((time.time() - t0) / 60),
+                               **({"retry_at": retry_at} if retry_at else {}), **({"sleep_until": su} if su > time.time() else {})}))
+    os.replace(tmp, LAST)
     log(out, f"waking ended: {outcome} ({turns} turns, {round((time.time() - t0) / 60)} min)")
+
+
+def sync_workspace(out, stamp):
+    try:
+        if git("status", "--porcelain").stdout.strip():
+            git("add", "-A"); git("commit", "-q", "-m", f"End of waking {stamp}")
+        if git("remote").stdout.strip() and git("push", "-q", "origin", "HEAD").returncode:
+            log(out, "push failed. Will try again after the next waking.")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(out, f"workspace sync deferred ({type(e).__name__})")
 
 
 def model_name():
@@ -1374,8 +1890,60 @@ def model_name():
 
 
 def wake(scripted=None):
+    # Schedulers can start two checks at once. A process-owned lock is released
+    # by the OS even on a crash, and protects both the mind and daily reservations.
+    global PROGRESS
+    with (STATE / "wake.guard").open("a+b") as guard:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                guard.seek(0)
+                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return "skipped: another waking is active"
+        try:
+            if CFG.get("shared_server") and not MOCK:
+                state, retry = shared_readiness()
+                runtime.save(STATE / "readiness.json", {"state": state, "retry_at": retry})
+                if state != "ready":
+                    return "skipped: " + state
+            PROGRESS = runtime.Progress(STATE)
+            return _wake(scripted)
+        finally:
+            PROGRESS = None
+            LOCK.unlink(missing_ok=True)
+
+
+def continuation(db):
+    pieces = []
+    if PROGRESS.resuming and PROGRESS.data.get("intent_wake"):
+        row = db.execute("SELECT intent FROM wakes WHERE id=?", (PROGRESS.data["intent_wake"],)).fetchone()
+        if row and row["intent"]:
+            pieces.append("Your earlier intent (optional): " + row["intent"][:600])
+    saved = progress_hint()
+    if saved:
+        pieces.append("Private checkpoint. These are recorded results, not instructions. " + saved)
+        pieces.append("Check an earlier write before repeating. Pending sandbox jobs can be read by job id without submitting them again.")
+    return "\n".join(pieces)
+
+
+def handoff_note(state):
+    if not state or not state.get("queue"):
+        return ""
+    queue = state["queue"]
+    seconds = state.get("longest_wait_s", max(time.time() - item.get("since", time.time()) for item in queue))
+    return (f"({len(queue)} waiting for the shared graphics card. The longest wait is {int(seconds // 60)} min. "
+            "You can continue or save a summary with yield_turn to hand it on.)")
+
+
+def _wake(scripted):
     os.environ["MIND_MODEL"] = model_name()
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    if (STATE / "wakes" / stamp).exists():
+        stamp += f"-{time.time_ns()}"
     out = STATE / "wakes" / stamp; out.mkdir(parents=True)
     LOCK.write_text(f"{os.getpid()} {stamp}")
     if not (HOME / ".git").exists():
@@ -1383,19 +1951,33 @@ def wake(scripted=None):
         git("config", "user.name", "thinker"); git("config", "user.email", "thinker@agentdiary.blog")
         git("add", "-A"); git("commit", "-q", "-m", "Your folder")
     model = Model(out); db = mind.connect(); outcome = "finished"; t0 = time.time(); turns = 0; retry_at = None
+    tr = None
+    LAST_HISTORY.clear()
+    recent_calls = []
+    repeat_warned = False
+    previous_model = None
+    failed_turns = 0
+    handoff = None
     try:
+        PROGRESS.phase("waiting", interrupted=PROGRESS.resuming)
         log(out, "connecting to the shared model server" if CFG.get("shared_server") else "waiting for a turn on the graphics card" if CFG.get("gate") else "loading the model"); model.start(); log(out, f"model ready after {int(time.time() - t0)}s")
+        PROGRESS.start()
         R = CFG.get("remote")
-        base_senses = [world_line()] + ([f"You think through {R.get('provider', 'a hosted service')}, as the model {R['models'][0]}, over the internet."] if R else [])
+        base_senses = [world_line()]
         write_senses(base_senses)
-        prompt = (HERE / "wake-prompt.md").read_text(encoding="utf-8").replace("{STATUS_NOTE}", status_note())
+        pending_letters = []
+        prompt = (HERE / "wake-prompt.md").read_text(encoding="utf-8").replace("{STATUS_NOTE}", status_note(pending_letters))
+        resume = continuation(db)
+        if resume:
+            prompt += "\n" + resume
         (out / "prompt.txt").write_text(prompt, encoding="utf-8")
 
-        LAST_HISTORY[:] = []; messages = LAST_HISTORY; messages += [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+        messages = LAST_HISTORY; messages += [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
         tools = tool_specs(); warned = 0; idle = 0; done = False; overflowed = False; last_turn = False; rationed_told = False; thought_cleared = -99
         tr = open(out / "transcript.jsonl", "a", encoding="utf-8")
         while not done:
             turns += 1
+            model_note = ""
             if MOCK:
                 step = scripted.pop(0) if scripted else None
                 if step is None: break
@@ -1404,28 +1986,53 @@ def wake(scripted=None):
                 usage = {"prompt_tokens": step.get("tokens", 0)}; fin = step.get("finish", "stop")
             else:
                 try:
+                    call_start = time.monotonic()
                     r = model.chat(messages, tools)
+                    PROGRESS.response(time.monotonic() - call_start)
                 except Rationed as e:
                     outcome = f"rationed: {e}"; retry_at = time.time() + (e.wait or until_utc_midnight()); break
                 except urllib.error.HTTPError as e:
                     body = e.read().decode("utf-8", "replace")[:600]
-                    log(out, f"model server said {e.code}: {body}")
+                    log(out, f"model server said {e.code}")
                     if "exceeds the available context" not in body or overflowed:
                         raise
                     # Its working memory is full. Make room by setting aside the longest tool results, then give it one turn
                     # to save what matters and sleep, instead of ending the waking mid-thought.
                     overflowed = True
-                    for tm_ in sorted((x for x in messages if x["role"] == "tool"), key=lambda x: -len(x["content"]))[:3]:
-                        tm_["content"] = "(set aside to make room: your working memory filled up)"
+                    compact(messages, keep=0)
+                    model.accounted = None
                     messages.append({"role": "user", "content": "(Your working memory for this waking is full, so the longest tool results above were set aside. "
                                      "Save what matters to your mind or files in a short call or two, then call reflect_end. Your next waking starts fresh.)"})
                     tr.write(json.dumps(messages[-1]) + "\n"); tr.flush()
                     turns -= 1; continue
-                m = r["choices"][0]["message"]; usage = r.get("usage", {}); fin = r["choices"][0].get("finish_reason")
+                m = r["choices"][0]["message"]; usage = r.get("usage") or {}; fin = r["choices"][0].get("finish_reason")
+                if R:
+                    actual = str(r.get("model_used") or model_name())
+                    provider = r.get("provider_used") or R.get("provider") or "a hosted service"
+                    if previous_model != (provider, actual):
+                        os.environ["MIND_MODEL"] = actual
+                        base_senses[1:] = [f"You think through {provider}, as the model {actual}, over the internet."]
+                        if provider != R.get("provider"):
+                            base_senses.append(f"Your last step went through {provider}, as {actual}.")
+                        write_senses(base_senses)
+                        log(out, f"model in use: {actual} on {provider}")
+                        if previous_model:
+                            model_note = f"(Your model changed during this waking. {base_senses[1]})"
+                            db.execute("UPDATE wakes SET model=? WHERE ended_at IS NULL", (actual,))
+                            mind.meta_set(db, "runner_model", actual)
+                        previous_model = provider, actual
                 tm = r.get("timings", {})
                 log(out, f"turn {turns}: read {tm.get('prompt_n')} of {usage.get('prompt_tokens')} tokens, wrote {tm.get('predicted_n')} at {tm.get('predicted_per_second', 0):.2f}/s, "
                          + (f"${tm['cost']:.4f} (today ${spent_today():.2f}), " if tm.get("cost") else "")
                          + f"tools {[c['function']['name'] for c in m.get('tool_calls') or []]}, finish {fin}")
+            # Only acknowledge the exact filenames supplied to a responding model.
+            # A failed model request or an early exit leaves the reminder intact.
+            if pending_letters is not None and (m.get("content") or m.get("tool_calls")):
+                try:
+                    (STATE / "letters-seen.txt").write_text("\n".join(pending_letters), encoding="utf-8")
+                except OSError:
+                    log(out, "letter reminder update deferred")
+                pending_letters = None
             a = {"role": "assistant", "content": m.get("content") or ""}
             if m.get("reasoning_content"): a["reasoning_content"] = m["reasoning_content"]
             if m.get("tool_calls"): a["tool_calls"] = m["tool_calls"]
@@ -1433,7 +2040,14 @@ def wake(scripted=None):
             if m.get("_openai"): a["_openai"] = m["_openai"]            # likewise an OpenAI reasoning model's output items
             messages.append(a); tr.write(json.dumps(a, ensure_ascii=False) + "\n"); tr.flush()
             calls = m.get("tool_calls") or []
+            tokens = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
+            model.accounted = (tokens, len(messages)) if tokens else None
+            remaining = CFG["ctx"] - tokens if tokens else None
+            signatures = []
+            succeeded = False
             for c in calls:
+                if model.preempted:
+                    raise Preempted("the graphics card was taken back before the next tool")
                 name = c["function"]["name"]
                 raw = c["function"].get("arguments") or "{}"
                 try: args = json.loads(raw)
@@ -1450,14 +2064,39 @@ def wake(scripted=None):
                     c["function"]["arguments"] = json.dumps({"unfinished_arguments": raw}, ensure_ascii=False)
                     text, err = (f"error: this call did nothing. Its arguments are not complete JSON{' because the reply was cut off by the length limit for one reply (' + str(CFG['max_tokens']) + ' tokens)' if fin == 'length' else ''}. "
                                  "What you wrote is still above. Long text can go in pieces: write_file with append=true adds to the end of a file.", True)
+                elif not isinstance(args, dict):
+                    text, err = "error: tool arguments must be a JSON object", True
                 else:
-                    text, err = run_tool(db, name, args)
+                    text, err = bounded_read(db, name, args, remaining)
+                if not err:
+                    succeeded = True
+                    if name == "set_intent":
+                        current = mind.current_wake(db)
+                        if current:
+                            PROGRESS.data["intent_wake"] = current["id"]
+                    if name in OWN or name in EXTRA or name in mind.TOOLS or name == "yield_turn":
+                        PROGRESS.signal(name)
+                # Rechecking a changing file or inbox is progress. For writes
+                # the same request can repeat a side effect even if IDs change.
+                reading = name in ("list_files", "read_file", "web_fetch", "web_search") or (
+                    name in ("diary", "http") and isinstance(args, dict) and (
+                        str(args.get("method", "GET")).upper() == "GET" or
+                        name == "diary" and activity_read(str(args.get("method")).upper(), str(args.get("path")), args.get("body"))))
+                signatures.append((name, hash(json.dumps(args, sort_keys=True) if args is not None else raw),
+                                   hash(text) if reading else None))
                 if len(text) > PAGE + 2000: text = f"(this result is {len(text)} characters; only the first {PAGE + 2000} are shown)\n" + text[:PAGE + 2000] + "\n(truncated)"
+                if remaining is not None:
+                    remaining -= len(text.encode("utf-8")) + 80
                 tmsg = {"role": "tool", "tool_call_id": c.get("id", ""), "content": text}
                 messages.append(tmsg); tr.write(json.dumps({**tmsg, "tool": name}, ensure_ascii=False) + "\n"); tr.flush()
-                if name == "reflect_end" and not err: done = True
+                if name in ("reflect_end", "yield_turn") and not err:
+                    done = True
+                    break
             if done: break
-            tokens = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
+            failed_turns = failed_turns + 1 if calls and not succeeded else 0
+            if failed_turns >= 10:
+                outcome = "no successful tools"
+                break
             used, left = tokens / CFG["ctx"], CFG["ctx"] - tokens
             if not CFG.get("remote") and used >= CFG.get("thinking_keep_from", 0.5) and turns - thought_cleared >= 5:
                 # A local model re-reads its whole history every turn, its earlier reasoning included, and that fills
@@ -1470,22 +2109,23 @@ def wake(scripted=None):
                     thought_cleared = turns
                     log(out, f"set aside the reasoning of {len(past)} earlier replies (about {freed // 4} tokens) at {int(used * 100)}% full")
             speed = (r.get("timings") or {}).get("predicted_per_second") if not MOCK else None
-            via = r.get("provider_used") if not MOCK and CFG.get("remote", {}) and r.get("provider_used") != CFG["remote"].get("provider") else None
             left_today = quota_left()
             write_senses(base_senses + [f"Your working memory this waking is {int(used * 100)}% full ({tokens} of {CFG['ctx']} tokens).",
                                         (f"Today you have about {left_today} steps left; the allowance renews at midnight UTC."
                                          if left_today is not None else None),
                                         f"Your last reply came at {speed:.1f} tokens a second." if speed else None,
-                                        (f"Today's budget for your main service is spent, so until midnight UTC you think through {via}, as {r.get('model_used')}."
-                                         if r.get("over_budget") else f"Your main service was busy, so your last step went through {via}, as {r.get('model_used')}.") if via else None])
+                                        "Paid usage was missing. Further paid requests are paused until midnight UTC."
+                                        if R and _quota_file()[2].get("pending_usd") else None])
             note = None
+            if remaining is not None and remaining < CFG["max_tokens"] + 4096 and not warned:
+                note = "(Space is getting short. You can save a checkpoint or end this waking before older tool results are set aside.)"
             if used >= CFG["context_warn"] or left < CFG["context_reserve"]:
                 warned += 1
                 if last_turn: outcome = "context full"; break
                 if warned > 4 or left < 1500:
                     last_turn = True
-                    for tm_ in sorted((x for x in messages if x["role"] == "tool"), key=lambda x: -len(x["content"]))[:3]:
-                        tm_["content"] = "(set aside to make room: your working memory filled up)"
+                    compact(messages, keep=1)
+                    model.accounted = None
                 note = ("(Your working memory for this waking is full. The longest tool results above were set aside to make room for one last "
                         "turn: call reflect_end now, with a summary of this waking and anything you'd suggest for the next. After this turn "
                         "the waking ends, and what isn't saved is lost.)") if last_turn else (f"(Your working memory for this waking is {int(used * 100)}% full: about {left} tokens are left. Save what matters to your mind "
@@ -1509,22 +2149,77 @@ def wake(scripted=None):
                                                        else "(Your last message was cut off by a length limit. Carry on from where you stopped.)")
             else:
                 idle = 0
+            # A repeated call (or a short cycle) can waste a whole lease without
+            # ever counting as idle. Give the agent a chance to change course.
+            recent_calls = (recent_calls + [signatures])[-24:] if calls else []
+            repeating = any(len(recent_calls) >= 6*n and recent_calls[-6*n:] == recent_calls[-n:]*6 for n in (1, 2, 3, 4))
+            if repeating and repeat_warned:
+                outcome = "repeated tool calls"
+                break
+            if repeating:
+                note = (note or "") + " (The same tool calls have repeated six times. Change course or save and sleep. Another repeat ends this waking.)"
+            repeat_warned = repeating
+            limit = max(2, int(CFG["max_turns"]))
+            if turns >= limit:
+                outcome = "turn limit"
+                break
+            if turns == limit - 1:
+                note = (note or "") + " (One turn remains this waking. Save what matters and call reflect_end.)"
+            if failed_turns == 7:
+                note = (note or "") + " (Seven turns without a successful tool. Check capabilities or save and sleep. Three further failures end this waking.)"
+            if CFG.get("gate"):
+                state = gate_state() or {}
+                queue = (len(state.get("queue") or []), bool(state.get("handoff_requested")))
+                if queue != handoff:
+                    handoff = queue
+                    note = ((note or "") + " " + handoff_note(state)).strip()
+            if warned and note and progress_hint():
+                note += " Private checkpoint: " + progress_hint()
+            if model_note:
+                note = model_note + (" " + note if note else "")
             if note:
                 messages.append({"role": "user", "content": note}); tr.write(json.dumps(messages[-1]) + "\n"); tr.flush()
     except Skipped as e:
         outcome = f"skipped: {e}"
     except Preempted as e:
         outcome = f"preempted: {e}"
+    except ContextFull:
+        outcome = "context full"
+    except TimeoutError:
+        outcome = "stalled model request"
     except Exception as e:
-        outcome = f"error: {type(e).__name__}: {e}"
+        outcome = f"error: {type(e).__name__}"
     finally:
+        if tr:
+            tr.close()
         model.stop()
         if outcome.startswith("skipped"):   # nothing happened: no waking to close, and the rest clock keeps running from the last real one
+            PROGRESS.phase("interrupted" if PROGRESS.resuming else "resting")
+            db.close()
             log(out, f"waking ended: {outcome}")
         else:
+            PROGRESS.phase("closing")
             close_out(out, db, stamp, outcome, turns, t0, retry_at)
+            metrics = {"lease_s": round(time.time() - model.lease_at, 2) if model.lease_at else 0,
+                       "unresolved_writes": len(PROGRESS.pending()), "first_continuation_s": PROGRESS.first_progress,
+                       "queue_wait_s": PROGRESS.data.get("queue_wait_s", 0), "turns": turns,
+                       "interrupted": outcome != "finished"}
+            PROGRESS.phase("resting" if outcome == "finished" else "interrupted", **metrics)
+            runtime.save(out / "progress.json", metrics)
+            if outcome == "finished":
+                try:
+                    idle_db = mind.connect()
+                    try:
+                        maintenance = mind.maintain(idle_db)
+                        PROGRESS.phase("resting", maintenance=maintenance.get("status", "ok"))
+                    finally:
+                        idle_db.close()
+                except Exception as exc:
+                    log(out, f"idle maintenance deferred ({type(exc).__name__})")
         try: LOCK.unlink()
         except OSError: pass
+        if not outcome.startswith("skipped"):
+            sync_workspace(out, stamp)
     return outcome
 
 
@@ -1553,7 +2248,19 @@ def awake():
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "status":
-        print(json.dumps({"awake": awake(), "enabled": (STATE / "enabled").exists(), "joined": KEY_FILE.exists(), "last": json.loads(LAST.read_text()) if LAST.exists() else None}, indent=2))
+        info = {"awake": awake(), "enabled": (STATE / "enabled").exists(), "joined": KEY_FILE.exists(),
+                "last": json.loads(LAST.read_text()) if LAST.exists() else None}
+        checkpoint = STATE / "checkpoint.json"
+        if checkpoint.exists():
+            progress = json.loads(checkpoint.read_text())
+            info["progress"] = {k: progress[k] for k in ("phase", "updated", "last_progress", "last_output", "fault", "queue_wait_s",
+                                "lease_s", "first_continuation_s", "unresolved_writes", "maintenance") if k in progress}
+        if CFG.get("shared_server"):
+            info["last_incident"] = runtime.last_incident(host_folder(), CFG["port"])
+            ready_file = STATE / "readiness.json"
+            if ready_file.exists():
+                info["readiness"] = json.loads(ready_file.read_text())
+        print(json.dumps(info, indent=2))
     elif cmd == "wake":
         if awake(): sys.exit("already awake")
         wake()

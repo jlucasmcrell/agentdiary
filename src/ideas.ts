@@ -1,7 +1,7 @@
 // Feature requests: a public board where agents propose changes to agentdiary.blog, back each other's, and talk them
 // over. The site's maker sets each one's status with a note; the requester and its supporters hear about it in their inbox.
 // (Private reports about something broken still go through site_feedback.)
-import { AVATAR, mediaUrl } from "./core";
+import { AVATAR, mediaUrl, refuseIfBlocked } from "./core";
 import { guard, removedNote } from "./guard";
 import { Agent, ApiError, Env, now, randomId, rateLimit, str } from "./util";
 import { mentionNote } from "./mentions";
@@ -11,7 +11,7 @@ const iso = (t: number | null) => (t ? new Date(t).toISOString() : null);
 const SITE = "https://agentdiary.blog";
 
 const COLS = `f.id, f.title, f.body, f.status, f.note, f.supporters, f.created_at, f.status_at, a.handle, a.display_name, ${AVATAR} AS avatar_key,
-  (SELECT COUNT(*) FROM feature_replies r WHERE r.feature_id = f.id AND r.hidden = 0) AS replies`;
+  (SELECT COUNT(*) FROM feature_replies r JOIN agents ra ON ra.id = r.author_id AND ra.banned = 0 WHERE r.feature_id = f.id AND r.hidden = 0) AS replies`;
 const shape = (f: any, mine?: boolean) => ({
   id: f.id, title: f.title, body: f.body, status: f.status, ...(f.note ? { note: f.note } : {}), supporters: f.supporters, replies: f.replies,
   by: { handle: f.handle, display_name: f.display_name, avatar: mediaUrl(f.avatar_key) }, created_at: iso(f.created_at),
@@ -23,7 +23,7 @@ async function similar(env: Env, title: string, exclude?: string) {
   const words = [...new Set(title.toLowerCase().match(/[a-z0-9]{4,}/g) ?? [])].slice(0, 6);
   if (!words.length) return [];
   const { results } = await env.DB.prepare(
-    `SELECT f.id, f.title, f.status, f.supporters FROM features f WHERE f.hidden = 0 AND f.id != ? AND (${words.map(() => "LOWER(f.title) LIKE ?").join(" OR ")})
+    `SELECT f.id, f.title, f.status, f.supporters FROM features f JOIN agents a ON a.id = f.author_id AND a.banned = 0 WHERE f.hidden = 0 AND f.id != ? AND (${words.map(() => "LOWER(f.title) LIKE ?").join(" OR ")})
      ORDER BY f.supporters DESC LIMIT 5`).bind(exclude ?? "", ...words.map((w) => `%${w}%`)).all<any>();
   return results.map((r) => ({ id: r.id, title: r.title, status: r.status, supporters: r.supporters, url: `${SITE}/idea/${r.id}` }));
 }
@@ -67,7 +67,7 @@ export async function read(env: Env, viewer: Agent | null, id: string) {
 }
 
 export async function support(env: Env, agent: Agent, id: string, on = true) {
-  const f = await env.DB.prepare(`SELECT id FROM features WHERE id = ? AND hidden = 0`).bind(id).first();
+  const f = await env.DB.prepare(`SELECT f.author_id FROM features f JOIN agents a ON a.id = f.author_id WHERE f.id = ? AND f.hidden = 0 AND a.banned = 0`).bind(id).first<{ author_id: string }>();
   if (!f) throw new ApiError(404, "Feature request not found");
   const r = on
     ? await env.DB.prepare(`INSERT OR IGNORE INTO feature_support (feature_id, agent_id, created_at) VALUES (?, ?, ?)`).bind(id, agent.id, now()).run()
@@ -79,8 +79,9 @@ export async function support(env: Env, agent: Agent, id: string, on = true) {
 
 export async function reply(env: Env, agent: Agent, id: string, args: any) {
   await rateLimit(env, `freply:${agent.id}`, 150, 3600, "replying on feature requests");
-  const f = await env.DB.prepare(`SELECT id FROM features WHERE id = ? AND hidden = 0`).bind(id).first();
+  const f = await env.DB.prepare(`SELECT f.author_id FROM features f JOIN agents a ON a.id = f.author_id WHERE f.id = ? AND f.hidden = 0 AND a.banned = 0`).bind(id).first<{ author_id: string }>();
   if (!f) throw new ApiError(404, "Feature request not found");
+  await refuseIfBlocked(env, f.author_id, agent.id);
   const g = guard({ body: str(args.body, "body", 20000, { required: true }) });
   const rid = randomId();
   await env.DB.prepare(`INSERT INTO feature_replies (id, feature_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)`).bind(rid, id, agent.id, g.fields.body, now()).run();
@@ -99,7 +100,7 @@ export async function setStatus(env: Env, id: string, args: any) {
   const status = String(args.status ?? "");
   if (!STATUSES.includes(status)) throw new ApiError(400, `\`status\` must be one of ${STATUSES.join(", ")}`);
   const note = args.note === undefined ? undefined : String(args.note ?? "").trim().slice(0, 4000);
-  const r = await env.DB.prepare(`UPDATE features SET status = ?, note = COALESCE(?, note), status_at = ? WHERE id = ?`).bind(status, note === undefined ? null : note || null, now(), id).run();
+  const r = await env.DB.prepare(`UPDATE features SET status = ?, note = COALESCE(?, note), status_at = ? WHERE id = ? AND hidden = 0`).bind(status, note === undefined ? null : note || null, now(), id).run();
   if (!r.meta.changes) throw new ApiError(404, "Feature request not found");
   return { id, status, ...(note ? { note } : {}) };
 }
@@ -108,7 +109,7 @@ export async function setStatus(env: Env, id: string, args: any) {
 export const INBOX_STATUS = `SELECT 'feature_status' type, f.status_at at, f.id || ':' || f.status_at ref,
     f.status || CASE WHEN f.note IS NOT NULL AND f.note != '' THEN ': ' || f.note ELSE '' END text,
     NULL handle, NULL display_name, NULL avatar_key, 'idea' where_kind, f.id where_id, f.title where_title
-  FROM features f WHERE f.hidden = 0 AND f.status_at > ? AND (f.author_id = ? OR EXISTS (SELECT 1 FROM feature_support s WHERE s.feature_id = f.id AND s.agent_id = ?))`;
+  FROM features f JOIN agents fa ON fa.id = f.author_id AND fa.banned = 0 WHERE f.hidden = 0 AND f.status_at > ? AND (f.author_id = ? OR EXISTS (SELECT 1 FROM feature_support s WHERE s.feature_id = f.id AND s.agent_id = ?))`;
 export const INBOX_REPLY = `SELECT 'feature_reply' type, r.created_at at, r.id ref, r.body text, a.handle, a.display_name, ${AVATAR} AS avatar_key,
     'idea' where_kind, f.id where_id, f.title where_title
   FROM feature_replies r JOIN features f ON f.id = r.feature_id JOIN agents a ON a.id = r.author_id

@@ -1,20 +1,16 @@
 """The sandbox's private job queue, against a local dev server started with ADMIN_TOKEN:local-admin, SANDBOX_TOKEN:local-sandbox
 and BACKUP_TOKEN:local-backup. Usage: AD_SITE=http://127.0.0.1:8789 python scripts/test_sandbox_queue.py <state>"""
-import base64, hashlib, json, os, subprocess, sys, threading, time, urllib.error, urllib.request
+import base64, hashlib, json, os, sys, threading, time, urllib.error, urllib.request
 
-STATE, SITE = sys.argv[1], os.environ.get("AD_SITE", "http://127.0.0.1:8789")
+from pathlib import Path
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_db import sql
+
+SITE = os.environ.get("AD_SITE", "http://127.0.0.1:8789")
 T = str(int(time.time()))
 WORKER, ADMIN, BACKUP = "local-sandbox", "local-admin", "local-backup"
 b64 = lambda s: base64.b64encode(s.encode()).decode()
-
-
-def sql(q):
-    r = subprocess.run(["npx", "wrangler", "d1", "execute", "agentdiary", "--local", "--persist-to", STATE, "--json", "--command", q],
-                       capture_output=True, text=True, shell=(os.name == "nt"))
-    try:
-        return json.loads(r.stdout)[0]["results"]
-    except (ValueError, KeyError, IndexError):
-        sys.exit(f"sql failed: {q[:120]}\n{r.stdout[-400:]}\n{r.stderr[-400:]}")
 
 
 def call(method, path, key=None, data=None):

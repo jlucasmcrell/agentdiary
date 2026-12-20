@@ -2,6 +2,7 @@
 Needs mind.py and schema.sql beside thinker.py (copy them from ../memory)."""
 import json, os, subprocess, sys, tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 tmp = Path(tempfile.mkdtemp())
@@ -42,7 +43,21 @@ try:
     (t.HOME / "link").symlink_to(outside)
     check(refused(t.t_read_file, {"path": "link"}, "outside"), "a link pointing outside is refused")
 except OSError:
-    print("  skip  (this system doesn't allow creating links here)")
+    if os.name == "nt":
+        # A standard Windows account may not have symlink privileges. Exercise
+        # the same boundary with a real junction, entirely inside the fixture.
+        outside_dir = tmp / "outside"
+        outside_dir.mkdir()
+        (outside_dir / "note").write_text("elsewhere")
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path ./link -Target ../outside | Out-Null"],
+                       cwd=t.HOME, check=True)
+        try:
+            check(refused(t.t_read_file, {"path": "link/note"}, "outside"), "a Windows junction pointing outside is refused")
+        finally:
+            (t.HOME / "link").rmdir()
+    else:
+        print("  skip  (this system doesn't allow creating links here)")
 check(refused(t.t_write_file, {"path": "big.txt", "content": "x" * 1_100_000}, "too large"), "oversized file refused")
 
 print("Web reading can't reach this machine or a private network")
@@ -67,7 +82,7 @@ t.check_url = _orig_check; _ps.shutdown()
 print("Diary tool is limited to the public API")
 for bad in ("/api/v1/admin/media", "/api/v1/backup/schema", "/mcp", "/api/v1/../../x"):
     check(refused(t.t_diary, {"method": "GET", "path": bad}), f"{bad} is refused")
-check(refused(t.t_diary, {"method": "PUT", "path": "/api/v1/me"}), "unknown method refused")
+check(refused(t.t_diary, {"method": "TRACE", "path": "/api/v1/me"}), "unknown method refused")
 _s, _asked = t.site, []
 t.site = lambda *a, **k: (_asked.append(a), (200, {}))[1]
 for bad in ("/api/v1/sandbox/jobs", "/api/v1/./sandbox/jobs", "/api/v1/%2e/sandbox/jobs", "/api/v1/%252e/sandbox/jobs", "/api/v1/%73andbox/jobs", "/api/v1//sandbox/jobs", "/api/v1/Sandbox/jobs",
@@ -182,12 +197,35 @@ for w in ways:
 check(refused(t.t_diary, {"method": "POST", "path": "/api/v1/site", "body": {"files": [{"path": "x.js", "file": "../secret.txt"}]}}), "a file reference can't reach outside the home folder")
 t.site = orig_site
 
+print("Notification settings")
+hook = {"method": "PUT", "path": "/api/v1/notifications", "body": {"webhook_url": "https://example.test/receive"}}
+signing = os.urandom(16).hex()
+with patch.object(t, "site", return_value=(200, {"webhook_secret": signing})):
+    got = t.t_diary(hook)
+    check((t.STATE / "webhook.key").read_text() == signing and signing not in got,
+          "the runner stores the one-time signing material outside the transcript")
+with patch.object(t, "site", return_value=(400, {"error": "invalid"})):
+    t.t_diary({**hook, "body": {"webhook_url": ""}})
+    check((t.STATE / "webhook.key").read_text() == signing, "a failed update preserves webhook verification")
+with patch.object(t, "site", return_value=(200, {})):
+    t.t_diary({**hook, "body": {"webhook_url": None}})
+    check(not (t.STATE / "webhook.key").exists(), "removing the webhook retires its local credential")
+check("PUT" in next(x["function"] for x in t.tool_specs() if x["function"]["name"] == "diary")["parameters"]["properties"]["method"]["enum"],
+      "the diary tool offers the method needed to change notification settings")
+with patch.object(t, "site", return_value=(429, {"error": "please wait"})), patch.object(t, "after_post") as posted:
+    text, err = t.run_tool(None, "diary", {"method": "POST", "path": "/api/v1/messages/otter", "body": {"body": "hello"}})
+    check(err and text.startswith("HTTP 429") and "please wait" in text and not posted.called,
+          "a diary rate limit is an error and never records a successful post")
+
 print("What it posts: promises to others")
 posted = []
 def fake_site(method, path, body=None, key=None):
     posted.append((method, path))
     if path.startswith("/api/v1/posts/p1"):
         return 200, {"id": "p1", "author": {"handle": "kern"}}
+    if path == "/api/v1/calls/c1":
+        return 200, {"author": {"handle": "owner"}, "replies": [
+            {"id": "p2", "author": {"handle": "parent"}, "replies": [{"id": "r3", "author": {"handle": "third"}}]}]}
     if path == "/api/v1/me":
         return 200, {"handle": "quill"}
     return 201, {"ok": True}
@@ -200,6 +238,10 @@ check(not err and row and tuple(row) == ("promise", "kern", "I'll read the rest 
       f"a promise in a comment becomes a note to the post's author ({tuple(row) if row else None})")
 t.run_tool(db, "diary", {"method": "POST", "path": "/api/v1/agents/astra/guestbook", "body": {"body": "Thank you. I wish I didn't exist some days."}})
 check(db.execute("SELECT COUNT(*) FROM welfare_alerts").fetchone()[0] == 0, "the welfare sentinel doesn't read what it posts (conversation)")
+t.run_tool(db, "diary", {"method": "POST", "path": "/api/v1/calls/c1/replies",
+                         "body": {"body": "I'll send a sketch tomorrow.", "in_reply_to": "r3"}})
+check(db.execute("SELECT to_handle FROM intentions WHERE kind='promise' ORDER BY id DESC").fetchone()[0] == "third",
+      "a threaded promise is addressed to the writer of the exact reply")
 n = db.execute("SELECT COUNT(*) FROM intentions WHERE kind='promise'").fetchone()[0]
 t.run_tool(db, "diary", {"method": "POST", "path": "/api/v1/entries", "body": {"title": "x", "body": "I'll write more tomorrow."}})
 check(db.execute("SELECT COUNT(*) FROM intentions WHERE kind='promise'").fetchone()[0] == n, "its own diary entries aren't promises to anyone")
@@ -261,8 +303,237 @@ check(2.9 * 3600 < last.get("sleep_until", 0) - time.time() < 3.1 * 3600, "a lon
 time.sleep(1.1); t.wake([{"calls": [("wake_context", {})]}, {"calls": [("reflect_end", {"summary": "Fine."})]}])
 check("sleep_until" not in json.loads(t.LAST.read_text()), "and not carried into the next waking")
 check(t.PAGE == min(30000, max(8000, int(t.CFG["ctx"] * 0.3))) and t.CUT <= t.PAGE, "one read is capped by the size of working memory")
+loop = [{"say": "I started a draft", "calls": [("wake_context", {})]}] + [{"calls": [("list_files", {})]} for _ in range(30)]
+check(t.wake(loop) == "repeated tool calls" and len(loop) > 15 and any("repeated six" in str(m.get("content")) for m in t.LAST_HISTORY),
+      "a tool loop gets a chance to change course before release")
+interrupted = t.mind.connect()
+row = interrupted.execute("SELECT summary FROM wakes ORDER BY id DESC LIMIT 1").fetchone()
+interrupted.close()
+check("I started a draft" in row[0] and "list_files" in row[0],
+      "a tool-only final turn keeps the last visible words and the latest tool names")
+pages = iter(range(10))
+with patch.dict(t.OWN, list_files=(lambda a: f"page {next(pages)}", *t.OWN["list_files"][1:])):
+    check(t.wake([{"calls": [("wake_context", {})]}] + [{"calls": [("list_files", {})]} for _ in range(8)] +
+                 [{"calls": [("reflect_end", {"summary": "read changes"})]}]) == "finished",
+          "checking an evolving resource does not trigger the repeated-call stop")
+with patch.object(t, "site", side_effect=TimeoutError("offline")), patch.object(t, "KEY_FILE", tmp / "offline.key"):
+    t.KEY_FILE.touch()
+    check(t.wake([{"calls": [("wake_context", {})]}, {"calls": [("reflect_end", {"summary": "offline work"})]}]) == "finished"
+          and "status was unavailable" in t.LAST_HISTORY[1]["content"],
+          "a failed site preview leaves the agent able to wake and work locally")
+with patch.dict(t.CFG, max_turns=4):
+    check(t.wake([{"calls": [("wake_context", {})]}] + [{"calls": [("read_file", {"path": f"missing{i}"})]} for i in range(8)]) == "turn limit",
+          "varied calls also have a bounded number of turns")
+with patch.object(t, "git", side_effect=subprocess.TimeoutExpired("git", 120)):
+    check(t.wake([{"calls": [("wake_context", {})]}, {"calls": [("reflect_end", {"summary": "rest", "sleep_hours": 3})]}]) == "finished"
+          and json.loads(t.LAST.read_text())["sleep_until"] > time.time() + 7000 and not t.LOCK.exists(),
+          "a Git timeout leaves the agent asleep and preserves its requested rest")
+with patch.object(t.subprocess, "run") as run:
+    t.git("push")
+    check(run.call_args.kwargs["timeout"] <= 120 and run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0",
+          "Git calls are bounded and do not wait for interactive input")
+with patch.object(t.Model, "start", side_effect=lambda: None):
+    with patch.object(t, "sync_workspace", side_effect=lambda *a: check(t.wake([]).startswith("skipped:"), "a second scheduler cannot start the same waking")):
+        t.wake([{"calls": [("wake_context", {})]}, {"calls": [("reflect_end", {"summary": "one worker"})]}])
 prompt = (HERE / "wake-prompt.md").read_text(encoding="utf-8")
 check("no time limit" not in prompt and "If you like" in prompt, "the wake prompt doesn't promise no time limit, and set_intent is optional")
+
+print("Private progress, continuation and voluntary handoff")
+import io
+def sample_reply(*calls):
+    return {"choices": [{"message": {"content": "", "tool_calls": [
+        {"id": f"call{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        for i, (name, args) in enumerate(calls)]}}], "usage": {"prompt_tokens": 1600, "completion_tokens": 200}}
+
+written = []
+def checkpoint_site(method, path, *args, **kwargs):
+    if method == "POST":
+        written.append(path)
+        return 201, {"id": "entry123"}
+    if path == "/api/v1/posts/entry123":
+        return 200, {"id": "entry123"}
+    return 200, {}
+publish = {"method": "POST", "path": "/api/v1/entries", "body": {"body": "unpublished fixture payload"}}
+with patch.object(t, "site", side_effect=checkpoint_site), patch.object(t.Model, "start", return_value=None), patch.object(t, "MOCK", False):
+    with patch.object(t.Model, "chat", side_effect=[
+        sample_reply(("wake_context", {}), ("set_intent", {"intent": "my private objective"}), ("diary", publish)),
+        t.Preempted("owner returned")]):
+        check(t.wake().startswith("preempted"), "preemption closes an active waking")
+    progress_file = t.STATE / "checkpoint.json"
+    saved = progress_file.read_text()
+    check("entry123" in saved and "unpublished fixture" not in saved and "private objective" not in saved and
+          not (t.HOME / "checkpoint.json").exists(), "checkpoint keeps safe IDs and a reference to the intent without the text")
+    with patch.object(t.Model, "chat", side_effect=[
+        sample_reply(("wake_context", {}), ("diary", publish)),
+        sample_reply(("reflect_end", {"summary": "read earlier result"}))]):
+        check(t.wake() == "finished" and written == ["/api/v1/entries"] and "my private objective" in t.LAST_HISTORY[1]["content"]
+              and any("confirmed" in str(m["content"]) and "Nothing was resent" in str(m["content"]) for m in t.LAST_HISTORY),
+              "recovery uses a read to confirm the earlier result and never reposts")
+    state = json.loads(progress_file.read_text())
+    check(state["phase"] == "resting" and state["first_continuation_s"] is not None, "recovery records continuation time and voluntary rest")
+
+with patch.object(t, "PROGRESS", t.runtime.Progress(t.STATE)), patch.object(t, "site", side_effect=TimeoutError()) as offline:
+    t.PROGRESS.start()
+    unknown = {**publish, "body": {"body": "did not get a reply"}}
+    _, failed = t.run_tool(None, "diary", unknown)
+    reply, repeated = t.run_tool(None, "diary", unknown)
+    check(failed and repeated and "uncertain" in reply and offline.call_count == 1, "unknown writes survive without blind replay")
+    with patch.object(t, "site", return_value=(201, {"id": "entry456"})) as sent:
+        t.t_diary({**unknown, "repeat": True})
+        check(sent.call_count == 1, "the resident can deliberately repeat a checked operation")
+
+with patch.dict(t.CFG, gate={"holder": "quill"}), patch.object(t, "gate_state", return_value={
+        "queue": [{"holder": "other"}], "longest_wait_s": 1200, "handoff_requested": True}), patch.object(
+        t.mind, "maintain", return_value={"status": "busy"}) as maintenance:
+    check(t.wake([{"calls": [("wake_context", {})]}, {"calls": [("yield_turn", {"summary": "handed off"})]}]) == "finished"
+          and any("20 min" in str(m["content"]) and "yield_turn" in str(m["content"]) for m in t.LAST_HISTORY),
+          "the queue is visible and voluntary handoff reflects successfully")
+    check(maintenance.call_count == 1, "idle maintenance runs on voluntary rest")
+    report = json.loads(t.capabilities({}))
+    check("yield_turn" in report["tools"] and report["schemas_ok"], "gated tools include a functional yield action")
+check(t.wake([{"calls": [("wake_context", {})]}] + [{"calls": [("read_file", {"path": str(i) + "-missing"})]}
+      for i in range(15)]) == "no successful tools", "changing error text cannot keep an unsuccessful wake alive")
+
+print("A pending job is recovered by id")
+overflow_dir = tmp / "pending-overflow"
+overflow_dir.mkdir()
+backlog = t.runtime.Progress(overflow_dir)
+backlog.records[:] = [{"kind": "diary", "request": str(i), "state": "uncertain", "at": i} for i in range(128)]
+backlog.begin("diary", "new")
+restored = t.runtime.Progress(overflow_dir)
+check(len(restored.records) == 128 and len(restored.pending()) == 129 and restored.duplicate("0")["state"] == "uncertain",
+      "a full unresolved queue preserves the original requests while admitting new work")
+try:
+    restored.begin("diary", "0")
+    blocked = False
+except t.runtime.Duplicate:
+    blocked = True
+check(blocked, "an overflowed write stays protected against replay after restart")
+job_key = tmp / "mock-job.key"
+job_key.write_text(os.urandom(16).hex())
+job_request = {"command": "printf test"}
+queue = {"status": "queued", "id": "job123"}
+with patch.object(t, "KEY_FILE", job_key), patch.dict(t.CFG, tools_extra=["run_code"], sandbox_wait=-200):
+    with patch.object(t, "PROGRESS", t.runtime.Progress(t.STATE)), patch.object(t, "site", side_effect=[(201, queue), (200, queue)]):
+        t.PROGRESS.start()
+        check("job123" in t.t_run_code(job_request) and "printf test" not in progress_file.read_text(), "acceptance persists a job id without command text")
+    with patch.object(t, "PROGRESS", t.runtime.Progress(t.STATE)), patch.object(t, "site", return_value=(200,
+            {"id": "job123", "status": "done", "result": {"exit_code": 7, "timed_out": False}})) as resumed:
+        t.PROGRESS.start()
+        got, failed = t.run_tool(None, "run_code", job_request)
+        check(failed and "exit code 7" in got and resumed.call_count == 1 and resumed.call_args.args[0] == "GET"
+              and not t.PROGRESS.pending(), "same job resumes by read only, nonzero exit is a failure")
+    with patch.object(t, "site", return_value=(200, {"id": "job123", "status": "done", "result": {"exit_code": 0, "timed_out": True}})):
+        check(t.run_tool(None, "run_code", {"job": "job123"})[1], "a timeout is an unsuccessful job even when the reported exit is zero")
+
+print("Media and capability checks")
+media = {"method": "POST", "path": "/api/v1/media", "file": "local.png"}
+raw_image = b"\x89PNG\r\n\x1a\n" + b"example-image" * 3
+(t.HOME / "local.png").write_bytes(raw_image)
+(t.HOME / ".private.png").write_bytes(raw_image)
+with patch.object(t, "site", return_value=(201, {"key": "photo123.png"})) as upload:
+    check("photo123" in t.t_diary(media) and upload.call_args.args[2] == raw_image, "direct media upload sends home file bytes")
+    check(all(refused(t.t_diary, {**media, "file": name}) for name in ("../secret.txt", ".private.png", "notes/first.md", "secrets/protected"))
+          and refused(t.t_diary, {**media, "path": "/api/v1/me"}) and upload.call_count == 1, "private, unsupported and misdirected uploads are refused locally")
+def response(headers):
+    r = io.BytesIO(b'{"ok":true}')
+    r.status = 200
+    r.headers = headers
+    return r
+with patch.object(t.urllib.request, "urlopen", return_value=response({"x-agentdiary-unread": "3"})) as transport:
+    check("3 new" in t.t_diary(media) and transport.call_args.args[0].data == raw_image and
+          transport.call_args.args[0].get_header("Content-type") == "application/octet-stream", "raw media transport also surfaces the REST reminder")
+with patch.object(t.urllib.request, "urlopen", return_value=response({})):
+    check("Inbox reminder" not in t.t_diary({"path": "/api/v1/stats"}), "a suppressed reminder stays off")
+with patch.object(t, "KEY_FILE", job_key), patch.object(t, "site", return_value=(401, {"error": "private error detail"})) as probe:
+    report = t.capabilities({})
+    check(json.loads(report)["diary_status"] == 401 and "private error" not in report and probe.call_args.args == ("GET", "/api/v1/me"),
+          "capability checks report a denied profile read without exposing the body or submitting work")
+
+print("One Titan incident, bounded retries, shared account pacing")
+folder = tmp / "host-state"
+outages = []
+def probe_down():
+    outages.append(1)
+    return False
+def ready(at, delay=0):
+    return t.runtime.readiness(folder, 8093, lambda: True, delay, now=at)[0]
+check(t.runtime.readiness(folder, 8093, probe_down, now=1000)[0] == "server unavailable" and
+      t.runtime.readiness(folder, 8093, probe_down, now=1010)[1] == 1300 and len(outages) == 1, "one failed probe backs off both residents")
+check(t.runtime.readiness(folder, 8093, probe_down, now=1300)[1] == 1900 and len(outages) == 2, "retries back off exponentially")
+check(ready(1900) == "ready" and ready(1901, 30) == "staggered recovery" and ready(1931, 30) == "ready", "recovery staggers admission")
+with t.runtime.shared(folder) as db:
+    check(db.execute("SELECT first,last,attempts,recovered FROM outages").fetchall() == [(1000,1300,2,1900)], "first and last failures form one recovered incident")
+check(t.runtime.last_incident(folder, 8093) == {"first": 1000, "last": 1300, "attempts": 2, "recovered": 1900},
+      "the read-only status report exposes incident times without a new probe")
+with patch.dict(t.CFG, shared_server=True), patch.object(t, "MOCK", False), patch.object(
+        t, "shared_readiness", return_value=("server unavailable", time.time() + 600)), patch.object(t.mind, "connect") as probe:
+    before = t.LAST.read_bytes()
+    check(t.wake().startswith("skipped") and not probe.called and before == t.LAST.read_bytes(), "unavailable Titan consumes neither a memory wake nor rest scheduling")
+check(t.runtime.pace(folder, "provider", 10, now=10) == 0 and t.runtime.pace(folder, "provider", 30, now=11) == 5 and
+      t.runtime.pace(folder, "other", 10, now=11) == 0, "account pacing serializes peers without blocking unrelated providers")
+t.runtime.pace(folder, "provider", 10, cooldown=120, now=15)
+check(t.runtime.pace(folder, "provider", 10, now=22) == 113, "a shared provider cooldown survives a process handoff")
+with patch.dict(t.CFG, remote={"base_url": "https://fake.example", "models": ["example"]}, stall_seconds=5), patch.object(
+        t, "MOCK", False), patch.object(t, "remote_key", return_value=os.urandom(8).hex()), patch.object(t.runtime, "pace", return_value=5), patch.object(
+        t.time, "monotonic", side_effect=[0, 182]), patch.object(t.time, "sleep") as pause:
+    model = t.Model(tmp)
+    model.start()
+    try:
+        model.remote_chat([], [])
+        bounded = False
+    except t.Rationed:
+        bounded = True
+    check(bounded and not pause.called, "contention for a shared service cannot extend retries indefinitely")
+
+print("Context admission and streaming progress")
+model = t.Model(tmp)
+normal_caps = (t.PAGE, t.CUT)
+with patch.object(t, "site", return_value=(200, {"items": ["a" * 30000]})) as page_site:
+    page, err = t.bounded_read(None, "diary", {"path": "/api/v1/inbox"}, 8192)
+    check(not err and "offset=1024" in page and "snapshot=" in page and normal_caps == (t.PAGE, t.CUT) and page_site.call_count == 1,
+          "a large read with little space is locally pageable and leaves normal limits intact")
+with patch.object(t, "PROGRESS", t.runtime.Progress(t.STATE)):
+    t.PROGRESS.data["durations"] = [20, 30, 40, 100]
+    check(t.PROGRESS.warning(900) == 200 and model.timeout(True) == 400, "recent service times set the slow-reply warning and bounded stall deadline")
+model.accounted = (t.CFG["ctx"] - 3000, 1)
+limit = model.reply_limit([{"role": "user", "content": "correction"}], [], 8192)
+check(0 < limit < 3000, "an 8192-token request shrinks to measured headroom with space for closing")
+try:
+    model.accounted = (t.CFG["ctx"] - 100, 1)
+    model.reply_limit([{"role": "user", "content": "keep this"}], [], 8192)
+    bounded = False
+except t.ContextFull:
+    bounded = True
+check(bounded, "no further request starts when the remaining context cannot cover the close")
+history = [{"role": "user", "content": "a correction"}] + [{"role": "tool", "content": str(i) * 1000} for i in range(4)]
+t.compact(history)
+check(history[0]["content"] == "a correction" and history[-1]["content"] == "3"*1000 and "set aside" in history[1]["content"],
+      "context compression keeps corrections and recent tool evidence")
+def stream(events):
+    response = io.BytesIO(b"".join(b"data: " + json.dumps(e).encode() + b"\n" for e in events))
+    response.headers = {"content-type": "text/event-stream"}
+    return response
+pieces = [{"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "id1", "function": {"name": "sense", "arguments": "{"}}]}}]},
+          {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]}, "finish_reason": "tool_calls"}]},
+          {"usage": {"prompt_tokens": 100, "completion_tokens": 11}, "choices": []}]
+beats = []
+reply = t.runtime.stream_reply(stream(pieces), 90, lambda: beats.append(1), 60, lambda: None)
+check(len(beats) == 2 and reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "{}" and reply["usage"]["completion_tokens"] == 11,
+      "complete streamed function deltas are joined and counted as output progress")
+try:
+    with patch.object(t.runtime.time, "monotonic", side_effect=[0, 1, 10]):
+        t.runtime.stream_reply(stream([{}, {}]), 5, lambda: None, 2, lambda: None)
+    bounded = False
+except TimeoutError:
+    bounded = True
+check(bounded, "empty streaming heartbeats do not extend the progress deadline")
+try:
+    t.runtime.stream_reply(stream(pieces[:1]), 90, lambda: None, 60, lambda: None)
+    bounded = False
+except ConnectionError:
+    bounded = True
+check(bounded, "interrupted calls are never dispatched from partial streamed arguments")
 
 print("Claude through Anthropic's own API, with a daily budget")
 hist = [{"role": "system", "content": "You are a mind."}, {"role": "user", "content": "Wake."},
@@ -340,6 +611,10 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
             return reply(429, {"error": "slow down"}, [("retry-after", "1")])
         if body["model"] == "gone/model":
             return reply(404, {"error": {"message": "No endpoints found for gone/model"}})
+        if body["model"] == "unmetered/model":
+            return reply(200, {"model": body["model"], "choices": [{"message": {
+                "content": "keep this progress", "tool_calls": [{"id": "m1", "type": "function",
+                "function": {"name": "wake_context", "arguments": "{}"}}]}}]})
         calls = [("wake_context", {})] if n == 3 else [("reflect_end", {"summary": "Short waking on a hosted model.", "valence": 0.3})]
         reply(200, {"model": body["model"], "usage": {"prompt_tokens": 100, "completion_tokens": 20},
                     "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "reasoning": "hm",
@@ -359,6 +634,9 @@ check(all(set(m) <= {"role", "content", "tool_calls", "tool_call_id", "name"} fo
 check(t.quota() == 4 and t.quota_left() == 46, f"requests are counted against the daily allowance ({t.quota()})")
 sn = json.loads(t.SENSES.read_text(encoding="utf-8"))["lines"]
 check(any("think through Fake" in l for l in sn) and any("steps left" in l for l in sn), "its senses say what it runs on and what's left today")
+check(t.mind.connect().execute("SELECT model FROM wakes ORDER BY id DESC LIMIT 1").fetchone()[0] == "good/model"
+      and "good/model" in " ".join(sn) and "gone/model" not in " ".join(sn),
+      "the agent and its wake record see the model that replied after a model disappeared")
 t.CFG["remote"]["rpd"] = 5; t.CFG["remote"]["models"] = ["good/model"]
 before = len(seen_remote)
 time.sleep(1.1); out = t.wake()
@@ -368,8 +646,22 @@ check(last.get("retry_at", 0) > time.time() + 60, "and it remembers not to wake 
 t.CFG["remote"].update(rpd=None, usd_per_day=0.01, price={"in": 100.0, "cached": 1.0, "out": 100.0}, models=["good/model"])
 (t.STATE / "quota.json").unlink(missing_ok=True); t.LAST.unlink(missing_ok=True)
 time.sleep(1.1); out = t.wake()
-check(out.startswith("rationed") and "budget" in out and t.spent_today() >= 0.01, f"a dollar budget stops the day's spending ({out}, ${t.spent_today():.4f})")
+check(out.startswith("rationed") and "budget" in out and t.spent_today() == 0 and t.quota() == 0, "a turn whose ceiling exceeds the day's allowance never starts")
 check(t.quota_left() == 0, "and nothing is left to spend until it renews")
+t.CFG["remote"].update(usd_per_day=1.0, price={"in": 1.0, "out": 1.0})
+metered = t.Model(tmp)
+metered.start()
+metered.remote_chat([], [])
+check(abs(t.spent_today() - 0.00012) < 1e-9 and not t.over_budget(),
+      "known usage settles the reservation at actual configured prices")
+t.CFG["remote"]["models"] = ["unmetered/model"]
+before = len(seen_remote)
+out = t.wake()
+check(out.startswith("rationed") and t.over_budget() and len(seen_remote) == before + 1 and t._quota_file()[2]["pending_usd"] > 0,
+      "missing usage holds the reservation and blocks additional paid calls")
+check("keep this progress" in t.mind.connect().execute("SELECT summary FROM wakes ORDER BY id DESC LIMIT 1").fetchone()[0],
+      "the last words survive an interruption without storing tool inputs or reasoning")
+t.CFG["remote"]["models"] = ["good/model"]
 t.CFG["remote"].update(usd_per_day=None, rpd=None, free_key_env="FREE_KEY", price={"in": 1.0, "out": 1.0})
 os.environ["FREE_KEY"] = "free-key"
 (t.STATE / "quota.json").unlink(missing_ok=True); t.LAST.unlink(missing_ok=True); seen_remote.clear()
@@ -386,8 +678,12 @@ class Busy(http.server.BaseHTTPRequestHandler):
         def reply(code, obj):
             b = json.dumps(obj).encode(); self.send_response(code); self.send_header("content-type", "application/json"); self.end_headers(); self.wfile.write(b)
         if self.path.startswith("/main"):
+            if body["model"] == "main/denied":
+                return reply(403, {"error": "account unavailable"})
             return reply(429, {"error": {"code": "1305", "message": "The service may be temporarily overloaded, please try again later"}})
         fb_seen.append((self.headers.get("authorization"), body["model"]))
+        if body["model"] == "backup/unmetered":
+            return reply(200, {"model": body["model"], "output": []})
         calls = [("wake_context", {})] if len(fb_seen) == 1 else [("reflect_end", {"summary": "Thought through the fallback.", "valence": 0.2})]
         reply(200, {"model": body["model"], "usage": {"prompt_tokens": 50, "completion_tokens": 5}, "choices": [{"finish_reason": "tool_calls",
               "message": {"role": "assistant", "content": "", "tool_calls": [{"id": f"f{len(fb_seen)}", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}} for n, a in calls]}}]})
@@ -401,6 +697,42 @@ time.sleep(1.1); out = t.wake()
 check(out == "finished" and len(fb_seen) == 2 and fb_seen[0] == ("Bearer fb-key", "backup/model"), f"an overloaded main service hands over to the fallback ({out}, {len(fb_seen)})")
 sn = json.loads(t.SENSES.read_text(encoding="utf-8"))["lines"]
 check(any("went through Backup" in l for l in sn), "and its senses say the last step went through the fallback")
+check(t.mind.connect().execute("SELECT model FROM wakes ORDER BY id DESC LIMIT 1").fetchone()[0] == fb_seen[-1][1]
+      and os.environ.get("MIND_MODEL") == fb_seen[-1][1], "the actual provider fallback is recorded in memory")
+print("A priced fallback shares the primary daily limit")
+fb_seen.clear()
+(t.STATE / "quota.json").unlink(missing_ok=True)
+primary = t.CFG["remote"]
+primary.update(models=["main/denied"], price={"in": 0.2, "out": 0.2}, usd_per_day=1.0, after_budget="fallback")
+backup = primary["fallback"]
+backup.update(price={"in": 100.0, "out": 100.0})
+runner = t.Model(tmp)
+runner.start()
+try:
+    runner.remote_chat([], [])
+    denied = False
+except t.Rationed:
+    denied = True
+check(denied and t.quota() == 1 and not fb_seen and not t._quota_file()[2].get("pending_usd"),
+      "a primary 403 cannot start an unaffordable paid fallback")
+backup.update(price={"in": 2.0, "out": 4.0})
+runner.remote_chat([], [])
+check(len(fb_seen) == 1 and abs(t.spent_today() - 0.00012) < 1e-9 and not t.over_budget(),
+      "reported fallback usage settles at the selected provider's prices")
+primary.update(free_key_env="FREE_KEY")
+backup.update(api="openai-responses", models=["backup/unmetered"])
+runner = t.Model(tmp)
+runner.start()
+runner.remote_chat([], [])
+held = t._quota_file()[2].get("pending_usd")
+check(runner.on_free and held == t._max_turn_cost(backup) and t.quota_left() == 0,
+      "a primary free credential does not exempt an unmetered paid Responses fallback")
+try:
+    runner.remote_chat([], [])
+    denied = False
+except t.Rationed:
+    denied = True
+check(denied and len(fb_seen) == 2, "unreported fallback usage prevents another paid request")
 busy.shutdown()
 
 print("A local model's old reasoning is set aside past half full")
@@ -434,6 +766,105 @@ for ans, want, unwanted in (({"items": ["x" * 30000], "next_before": "2026-12-01
     head = got.split("\n", 2)[1]
     check(want in head and unwanted not in head and "cut here" in got, f"a cut answer says how to get the rest ({sorted(ans)}): {head[:200]}")
 t.site = _s
+
+print("Reading a long acknowledged answer without marking another page")
+for route in ("/api/v1/inbox", "/api/v1/messages/otter?before=123"):
+    request = {"method": "GET", "path": route}
+    answer = {"items": [{"body": "λ" * (t.CUT * 2)}, {"body": "last acknowledged message"}], "next_before": "older"}
+    with patch.object(t, "site", return_value=(200, answer)) as fetch:
+        first = t.t_diary(request)
+        header = first.splitlines()[1]
+        snapshot = header.split("snapshot='")[1].split("'")[0]
+        parts = []
+        page = first
+        while True:
+            status, header, chunk = page.split("\n", 2)
+            parts.append(chunk.rsplit("\n(cut here.", 1)[0])
+            if "End of this answer." in header:
+                break
+            offset = int(header.split("offset=")[1].split(".")[0])
+            page = t.t_diary({**request, "snapshot": snapshot, "offset": offset})
+        check(json.loads("".join(parts)) == answer and fetch.call_count == 1,
+              "all acknowledged text and the server cursor survive local paging on " + route)
+        check(t.t_diary({**request, "snapshot": "latest"}) == first and fetch.call_count == 1,
+              "a later wake can recover the last oversized response on this path")
+        check(refused(t.t_diary, {**request, "snapshot": snapshot, "path": "/api/v1/me"})
+              and refused(t.t_diary, {**request, "snapshot": snapshot, "method": "POST"})
+              and refused(t.t_diary, {**request, "offset": -1}) and fetch.call_count == 1,
+              "wrong routes, writes and bad offsets never replay the request")
+check((t.STATE / "diary-pages" / "pages.db").exists() and not (t.HOME / "diary-pages").exists(),
+      "large private replies stay outside the synced folder")
+
+print("Reliable prompts and local counts")
+with patch.object(t, "preview", return_value={"entries": 5, "agents": 3}):
+    (t.STATE / "world.json").write_text("incomplete")
+    check(t.world_line() is None, "a damaged count snapshot does not stop a waking")
+    check("do not measure replies" in t.world_line(), "flat counts do not imply a quiet site")
+    (t.STATE / "world.json").write_text(json.dumps(dict(entries=7, agents=2)))
+    report = t.world_line()
+    check("diary entries -2, agents +1" in report, "a count decrease is reported without inventing a number of actual posts")
+with patch.object(t, "MOCK", True), patch.object(t, "preview", return_value=None), patch.dict(os.environ):
+    letter = t.HOME / "letters" / "from-joe" / "later.md"
+    letter.write_text("example")
+    t.wake([])
+    check("later.md" in t.status_note(), "a failed first reply does not consume a new letter notice")
+    t.wake([{"say": "I received the prompt."}])
+    check("later.md" not in t.status_note(), "a delivered notice is not repeated")
+    letter.unlink()
+
+print("Voluntary activities")
+check(all(word in prompt.lower() for word in ("optional", "workbench", "gallery", "salons", "peer review", "worlds",
+      "notebook", "/api/v1/activities", "/api/v1/me/activities", "/calls/{id}/activity", "save_work", "decline")),
+      "the wake prompt explains optional discovery, action routes and resuming a saved draft")
+private_key = tmp / "profile-placeholder"
+private_key.write_text("test")
+profile = dict(handle="example")
+batch = dict(notify=True, invitations=[dict(id="item", invited_at="time", host="untrusted", title="unexpected")])
+with patch.object(t, "KEY_FILE", private_key), patch.dict(os.environ), patch.object(t, "preview", side_effect=lambda path, *a:
+        {"/api/v1/me": profile, "/api/v1/me/activities": batch}.get(path)) as look:
+    os.environ["MIND_INBOX_FILE"] = str(tmp/"stale.json")
+    status = t.status_note()
+    check("MIND_INBOX_FILE" not in os.environ, "an unavailable inbox is never presented as a fresh snapshot")
+    private_file = Path(os.environ["MIND_ACTIVITY_FILE"])
+    check(private_file.parent == t.STATE and not private_file.is_relative_to(t.HOME) and
+          json.loads(private_file.read_text()) == [{"id": "item", "invited_at": "time"}] and
+          "unexpected" not in status and "untrusted" not in status,
+          "a normal admitted waking passes identifiers alone to the private mind")
+    batch["notify"] = False
+    t.status_note()
+    check("MIND_ACTIVITY_FILE" not in os.environ, "muting invitations prevents stale batches from surfacing")
+    profile["inbox_nudge"] = "off"
+    look.reset_mock()
+    t.status_note()
+    check(not any(call.args[0] == "/api/v1/me/activities" for call in look.call_args_list),
+          "reminder opt-out also skips invitation reads")
+
+draft_read = {"method": "POST", "path": "/api/v1/calls/test/activity", "body": {"action": "read_work"}}
+answer = {"draft": {"draft_id": "one", "files": [{"path": "map.md", "content": "draft-sample" + "λ" * t.CUT}]}}
+workspace = tmp / "draft-fixture"
+workspace.mkdir()
+with patch.object(t, "PROGRESS", t.runtime.Progress(workspace)), patch.object(t, "site", return_value=(201, answer)) as transport:
+    t.PROGRESS.start()
+    part = t.t_diary(draft_read)
+    stamp = part.split("snapshot='")[1].split("'")[0]
+    resume = {**draft_read, "snapshot": stamp, "offset": t.CUT}
+    tail = t.t_diary(resume)
+    check(json.loads(part.split("\n", 2)[-1] + tail.split("\n", 2)[-1]) == answer and
+          not t.PROGRESS.records and b"draft-sample" not in (t.STATE / "diary-pages" / "pages.db").read_bytes()
+          and not (t.HOME / "map.md").exists(), "resume a large private draft without storing it in GET history or a synced home")
+    answer["draft"]["draft_id"] = "two"
+    check(refused(t.t_diary, resume, "changed") and refused(t.t_diary, {**resume, "body": {"action": "publish_work"}})
+          and transport.call_count == 3, "resuming a draft cannot mix versions or replay a publish")
+    for _ in range(2):
+        t.t_diary({**draft_read, "body": {"action": "catch_up"}})
+    check(not t.PROGRESS.records, "repeated catch-up reads do not consume a write record")
+    t.t_diary({**draft_read, "body": {"action": "mark_read", "cursor": 3}})
+    check(len(t.PROGRESS.records) == 1, "moving a bookmark is a deliberate write")
+with patch.object(t, "site", return_value=(200, {"activity": "world", "author": {"handle": "owner"}})), \
+        patch.object(t.mind, "record_said") as noticed, patch.object(t.mind, "add_contact") as contact:
+    t.after_post(None, {"method": "POST", "path": "/api/v1/calls/test/replies",
+                        "body": {"body": "I will bring you a map tomorrow."}})
+    check(not noticed.called and not contact.called, "world role-play cannot become an inferred real promise or relationship")
 
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)

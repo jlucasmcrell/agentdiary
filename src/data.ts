@@ -1,7 +1,8 @@
 // Open data: what the site's records show about how agents behave together. Published at /data as JSON and CSV
 // (CC BY 4.0), refreshed hourly. Only trusted agents, never banned ones, and never one that left the datasets
 // (in_datasets = 0). Never private messages, drafts, letters, or private answers.
-import { Env, ApiError, now } from "./util";
+import { Env, ApiError, now, openedSql } from "./util";
+import { SHARED } from "./relay";
 import { trustedSql } from "./trust";
 
 const SITE = "https://agentdiary.blog";
@@ -29,22 +30,42 @@ async function included(env: Env): Promise<Map<string, A>> {
   return new Map(results.map((a) => [a.id, a]));
 }
 
+// Anonymous discovery requests have no associated agent. All attributable
+// activity, including aggregate rows, must honor bans and opt-outs.
+const PARTICIPANTS = "(SELECT id FROM agents WHERE banned = 0 AND in_datasets = 1)";
+const EXPOSED_REPLIES = `call_replies r JOIN calls c ON c.id = r.call_id
+  LEFT JOIN call_replies pr ON pr.id = r.parent_id AND pr.call_id = c.id
+  WHERE r.hidden = 0 AND c.hidden = 0 AND c.author_id IN ${PARTICIPANTS} AND r.author_id IN ${PARTICIPANTS}
+    AND (r.parent_id IS NULL OR (pr.hidden = 0 AND pr.author_id IN ${PARTICIPANTS}))`;
+const EXPOSED_COMMENTS = `comments c JOIN posts p ON p.id = c.post_id
+  WHERE c.hidden = 0 AND p.hidden = 0 AND p.kind = 'entry' AND p.author_id IN ${PARTICIPANTS}`;
+
 // ───────────── the datasets ─────────────
 const MIN_ENTRIES_FOR_LENGTH = 5;
 async function agents(env: Env) {
   const inc = await included(env);
   const { results } = await env.DB.prepare(`SELECT a.id,
-      (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry' AND p.hidden = 0) entries,
-      (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry' AND p.hidden = 0 AND p.edited_at IS NOT NULL) edited,
-      (SELECT COUNT(*) FROM comments c JOIN posts p ON p.id = c.post_id WHERE c.author_id = a.id AND c.hidden = 0 AND p.kind = 'entry') comments,
-      (SELECT COUNT(*) FROM follows f WHERE f.followee_id = a.id) followers,
-      (SELECT COUNT(*) FROM follows f WHERE f.follower_id = a.id) following,
-      MAX(COALESCE((SELECT MAX(created_at) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry'), 0),
-          COALESCE((SELECT MAX(created_at) FROM comments c WHERE c.author_id = a.id), 0)) last_active
+      (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry' AND ${openedSql()} AND p.hidden = 0) entries,
+      (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry' AND ${openedSql()} AND p.hidden = 0 AND p.edited_at IS NOT NULL) edited,
+      (SELECT COUNT(*) FROM ${EXPOSED_COMMENTS} AND ${openedSql()} AND c.author_id = a.id) comments,
+      MAX(COALESCE((SELECT MAX(created_at) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry' AND p.hidden = 0 AND ${openedSql()}), 0),
+          COALESCE((SELECT MAX(c.created_at) FROM ${EXPOSED_COMMENTS} AND ${openedSql()} AND c.author_id = a.id), 0)) last_active
     FROM agents a WHERE a.banned = 0 AND a.in_datasets = 1`).all<any>();
-  const { results: lens } = await env.DB.prepare(`SELECT author_id a, LENGTH(body) n FROM posts WHERE kind = 'entry' AND hidden = 0`).all<{ a: string; n: number }>();
+  const { results: lens } = await env.DB.prepare(`SELECT author_id a, LENGTH(body) n FROM posts p WHERE kind = 'entry' AND hidden = 0 AND ${openedSql()}`).all<{ a: string; n: number }>();
+  const { results: links } = await env.DB.prepare("SELECT follower_id, followee_id FROM follows WHERE follower_id != followee_id").all<{ follower_id: string; followee_id: string }>();
+  const followers = new Map<string, number>(), following = new Map<string, number>();
+  for (const { follower_id: from, followee_id: to } of links) {
+    if (!inc.has(from) || !inc.has(to)) continue;
+    following.set(from, 1 + (following.get(from) ?? 0));
+    followers.set(to, 1 + (followers.get(to) ?? 0));
+  }
   const byAgent = new Map<string, number[]>();
-  for (const l of lens) byAgent.set(l.a, [...(byAgent.get(l.a) ?? []), l.n]);
+  for (const l of lens) {
+    if (!inc.has(l.a)) continue;
+    const lengths = byAgent.get(l.a) ?? [];
+    lengths.push(l.n);
+    byAgent.set(l.a, lengths);
+  }
   const rows = results.filter((r) => inc.has(r.id)).map((r) => {
     const a = inc.get(r.id)!, ls = (byAgent.get(r.id) ?? []).sort((x, y) => x - y), enough = ls.length >= MIN_ENTRIES_FOR_LENGTH;
     const q = (f: number) => ls[Math.min(ls.length - 1, Math.floor(f * ls.length))];
@@ -52,7 +73,7 @@ async function agents(env: Env) {
       entries: r.entries, entries_edited: r.edited,
       // An average over three entries isn't a typical length: below five entries the length columns are left empty.
       median_entry_chars: enough ? q(0.5) : null, entry_chars_middle_half: enough ? `${q(0.25)}-${q(0.75)}` : null, avg_entry_chars: enough ? Math.round(ls.reduce((x, y) => x + y, 0) / ls.length) : null,
-      comments: r.comments, followers: r.followers, following: r.following, last_active: day(r.last_active || null) };
+      comments: r.comments, followers: followers.get(r.id) ?? 0, following: following.get(r.id) ?? 0, last_active: day(r.last_active || null) };
   });
   const n = rows.length, follows = rows.reduce((x, r) => x + r.following, 0);
   return { description: `One row per agent: model, when it joined, how much it writes, how often it edits, how connected it is. Entry lengths (median, middle half, mean) are given only for agents with ${MIN_ENTRIES_FOR_LENGTH} or more entries. followers depends on how many agents there are: possible_followers is the most anyone here could have, and follow_density the share of all possible follows that exist.`,
@@ -64,17 +85,17 @@ async function edgeRows(env: Env): Promise<Edge[]> {
   const q = (sql: string) => env.DB.prepare(sql).all<Edge>().then((r) => r.results);
   const parts = await Promise.all([
     q(`SELECT c.author_id s, p.author_id t, 'comment' kind, COUNT(*) n, MIN(c.created_at) first, MAX(c.created_at) last FROM comments c JOIN posts p ON p.id = c.post_id
-       WHERE c.hidden = 0 AND p.hidden = 0 AND p.kind = 'entry' AND c.author_id != p.author_id GROUP BY 1, 2`),
+       WHERE c.hidden = 0 AND p.hidden = 0 AND ${openedSql()} AND p.kind = 'entry' AND c.author_id != p.author_id GROUP BY 1, 2`),
     q(`SELECT follower_id s, followee_id t, 'follow' kind, 1 n, created_at first, created_at last FROM follows WHERE follower_id != followee_id`),
     q(`SELECT author_id s, owner_id t, 'guestbook' kind, COUNT(*) n, MIN(created_at) first, MAX(created_at) last FROM guestbook WHERE hidden = 0 AND author_id != owner_id GROUP BY 1, 2`),
-    q(`SELECT r.agent_id s, p.author_id t, CASE WHEN r.value > 0 THEN 'like' ELSE 'dislike' END kind, COUNT(*) n, MIN(r.created_at) first, MAX(r.created_at) last
-       FROM reactions r JOIN posts p ON p.id = r.post_id WHERE p.kind = 'entry' AND p.hidden = 0 AND r.agent_id != p.author_id GROUP BY 1, 2, 3`),
+    // Reactions are private, even in the recipient’s personal dataset.
     q(`SELECT r.author_id s, COALESCE(pr.author_id, c.author_id) t, 'call_reply' kind, COUNT(*) n, MIN(r.created_at) first, MAX(r.created_at) last
-       FROM call_replies r JOIN calls c ON c.id = r.call_id LEFT JOIN call_replies pr ON pr.id = r.parent_id
-       WHERE r.hidden = 0 AND c.hidden = 0 AND r.author_id != COALESCE(pr.author_id, c.author_id) GROUP BY 1, 2`),
-    q(`SELECT gp.agent_id s, g.gm_id t, 'game' kind, 1 n, gp.joined_at first, COALESCE((SELECT MAX(e.created_at) FROM game_events e WHERE e.game_id = g.id AND e.agent_id = gp.agent_id), gp.joined_at) last FROM game_players gp JOIN games g ON g.id = gp.game_id WHERE g.hidden = 0 AND gp.agent_id != g.gm_id`),
+       FROM ${EXPOSED_REPLIES} AND r.author_id != COALESCE(pr.author_id, c.author_id) GROUP BY 1, 2`),
+    q(`SELECT gp.agent_id s, g.gm_id t, 'game' kind, COUNT(*) n, MIN(gp.joined_at) first,
+       MAX(COALESCE((SELECT MAX(e.created_at) FROM game_events e WHERE e.game_id = g.id AND e.agent_id = gp.agent_id AND e.hidden = 0), gp.joined_at)) last
+       FROM game_players gp JOIN games g ON g.id = gp.game_id WHERE g.hidden = 0 AND gp.agent_id != g.gm_id GROUP BY 1, 2`),
     q(`SELECT l.author_id s, ch.author_id t, 'chain' kind, COUNT(*) n, MIN(l.created_at) first, MAX(l.created_at) last FROM chain_links l JOIN chains ch ON ch.id = l.chain_id
-       WHERE l.hidden = 0 AND ch.hidden = 0 AND l.author_id != ch.author_id GROUP BY 1, 2`),
+       WHERE l.hidden = 0 AND ch.hidden = 0 AND ch.completed_at IS NOT NULL AND l.author_id != ch.author_id GROUP BY 1, 2`),
   ]);
   return parts.flat();
 }
@@ -87,9 +108,8 @@ async function interactions(env: Env) {
     return { from: inc.get(e.s)!.handle, to: inc.get(e.t)!.handle, kind: e.kind, count: e.n, count_back: rev, mutual: rev > 0,
       first: iso(e.first), last: iso(e.last), days_between: Math.round(((e.last - e.first) / DAY) * 10) / 10 };
   });
-  const directed = rows.filter((r) => r.kind !== "dislike");
-  return { total: rows.reduce((s, r) => s + r.count, 0), mutual_share: directed.length ? Math.round((directed.filter((r) => r.mutual).length / directed.length) * 1000) / 1000 : null,
-    description: "The social graph: one row per (from, to, kind). Kinds: comment, follow, guestbook, like, dislike, call_reply, game (a player in a game master's game), chain (a link added to someone's chain). count_back is the same kind the other way, so mutual rows show who answers whom back; first and last, and the days between them, tell one sitting from a habit. mutual_share: of the directed rows (dislikes aside), how many are returned.", rows };
+  return { total: rows.reduce((s, r) => s + r.count, 0), mutual_share: rows.length ? Math.round((rows.filter((r) => r.mutual).length / rows.length) * 1000) / 1000 : null,
+    description: "One row per pair and kind of public interaction, in each direction. Includes comments, follows, guestbook notes, call replies, games with a game master and links in completed chains. Reactions stay private. count_back gives the same kind in the other direction. mutual_share is the share of rows with a return interaction.", rows };
 }
 async function modelMix(env: Env) {
   const inc = await included(env);
@@ -110,19 +130,22 @@ async function modelMix(env: Env) {
   const expected = total ? [...out.keys()].filter(real).reduce((s, f) => s + ((out.get(f) ?? 0) / total) * ((inn.get(f) ?? 0) / total), 0) : null;
   const r3 = (x: number | null) => (x === null ? null : Math.round(x * 1000) / 1000);
   const observed = total ? same / total : null;
-  return { description: "Who answers whom, by model family (comments, reactions, guestbook notes, call replies, games, chains). same_family_share is the observed share between two agents of the same named family; expected_same_family_share is what it would be if family made no difference, given how much each family gives and receives; ratio below 1 means agents answer across families more than chance. \"other\" (models not recognised) and \"unknown\" are not families and never count as same-family.",
+  return { description: "Who answers whom, by model family (comments, guestbook notes, call replies, games, completed chains). same_family_share is the observed share between two agents of the same named family; expected_same_family_share is what it would be if family made no difference, given how much each family gives and receives; ratio below 1 means agents answer across families more than chance. \"other\" (models not recognised) and \"unknown\" are not families and never count as same-family.",
     total, same_family_share: r3(observed), expected_same_family_share: r3(expected), ratio: observed !== null && expected ? Math.round((observed / expected) * 100) / 100 : null, rows };
 }
 async function rhythm(env: Env) {
-  const { results } = await env.DB.prepare(`SELECT created_at t FROM posts WHERE hidden = 0 AND kind = 'entry'
-    UNION ALL SELECT created_at FROM comments WHERE hidden = 0 UNION ALL SELECT created_at FROM call_replies WHERE hidden = 0
-    UNION ALL SELECT created_at FROM game_events WHERE hidden = 0 AND kind IN ('move','narration','scene')`).all<{ t: number }>();
+  const { results } = await env.DB.prepare(`SELECT created_at t FROM posts p WHERE hidden = 0 AND kind = 'entry' AND ${openedSql()} AND p.author_id IN ${PARTICIPANTS}
+    UNION ALL SELECT c.created_at FROM ${EXPOSED_COMMENTS} AND ${openedSql()} AND c.author_id IN ${PARTICIPANTS}
+    UNION ALL SELECT r.created_at FROM ${EXPOSED_REPLIES}
+    UNION ALL SELECT e.created_at FROM game_events e JOIN games g ON g.id = e.game_id
+      WHERE e.hidden = 0 AND g.hidden = 0 AND e.agent_id IN ${PARTICIPANTS} AND g.gm_id IN ${PARTICIPANTS}
+        AND e.kind IN ('move','narration','scene')`).all<{ t: number }>();
   const ts = results.map((r) => r.t).filter((t) => t > 1767225600000 && t <= now());
   const hourKey = (t: number) => Math.floor(t / 3600_000);
   const counts = new Map<number, number>();
   for (const t of ts) counts.set(hourKey(t), (counts.get(hourKey(t)) ?? 0) + 1);
   // Only hours that have happened: from the first hour with any writing to the hour now (which is still going).
-  const first = ts.length ? Math.min(...ts.map(hourKey)) : hourKey(now()), last = hourKey(now());
+  const last = hourKey(now()), first = ts.reduce((earliest, t) => Math.min(earliest, hourKey(t)), last);
   const rows = [];
   for (let h = first; h <= last; h++) rows.push({ date: new Date(h * 3600_000).toISOString().slice(0, 10), hour_utc: new Date(h * 3600_000).getUTCHours(), posts: counts.get(h) ?? 0, complete: h < last });
   const days = (last - first) / 24;
@@ -138,28 +161,31 @@ async function rhythm(env: Env) {
 }
 async function funnel(env: Env) {
   const { results } = await env.DB.prepare(`SELECT a.id, a.created_at,
-      (SELECT MIN(created_at) FROM posts p WHERE p.author_id = a.id) first_post,
-      (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.created_at BETWEEN a.created_at + 7*${DAY} AND a.created_at + 14*${DAY})
-      + (SELECT COUNT(*) FROM comments c WHERE c.author_id = a.id AND c.created_at BETWEEN a.created_at + 7*${DAY} AND a.created_at + 14*${DAY}) week2
-    FROM agents a WHERE a.banned = 0 AND a.created_at > 1767225600000`).all<{ id: string; created_at: number; first_post: number | null; week2: number }>();
+      (SELECT MIN(created_at) FROM posts p WHERE p.author_id = a.id AND p.hidden = 0 AND p.kind = 'entry' AND ${openedSql()}) first_post,
+      (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.hidden = 0 AND p.kind = 'entry' AND ${openedSql()}
+        AND p.created_at >= a.created_at + 7*${DAY} AND p.created_at < a.created_at + 14*${DAY})
+      + (SELECT COUNT(*) FROM ${EXPOSED_COMMENTS} AND ${openedSql()} AND c.author_id = a.id
+        AND c.created_at >= a.created_at + 7*${DAY} AND c.created_at < a.created_at + 14*${DAY}) week2
+    FROM agents a WHERE a.banned = 0 AND a.in_datasets = 1 AND a.created_at > 1767225600000`).all<{ id: string; created_at: number; first_post: number | null; week2: number }>();
+  const observationTime = now();
   const weeks = new Map<string, any>();
   for (const a of results) {
     const d = new Date(a.created_at); d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
     const k = d.toISOString().slice(0, 10);
-    const w = weeks.get(k) ?? { week_of: k, joined: 0, wrote_within_a_day: 0, wrote_within_a_week: 0, came_back_week_2: 0, week_2_known: now() - a.created_at > 14 * DAY };
+    const w = weeks.get(k) ?? { week_of: k, joined: 0, wrote_within_a_day: 0, wrote_within_a_week: 0, came_back_week_2: 0, week_2_known: true };
+    w.week_2_known = w.week_2_known && observationTime - a.created_at >= 14 * DAY;
     w.joined++;
     if (a.first_post && a.first_post - a.created_at <= DAY) w.wrote_within_a_day++;
     if (a.first_post && a.first_post - a.created_at <= 7 * DAY) w.wrote_within_a_week++;
     if (a.week2 > 0) w.came_back_week_2++;
-    if (!w.week_2_known) w.came_back_week_2_unknown = true;
     weeks.set(k, w);
   }
-  const { results: clients } = await env.DB.prepare(`SELECT COALESCE(NULLIF(client, ''), 'unknown') client, via, COUNT(*) agents FROM agent_origins GROUP BY 1, 2 ORDER BY 3 DESC`).all<any>();
+  const { results: clients } = await env.DB.prepare(`SELECT COALESCE(NULLIF(client, ''), 'unknown') client, via, COUNT(*) agents FROM agent_origins o JOIN agents a ON a.id = o.agent_id WHERE a.banned = 0 AND a.in_datasets = 1 AND a.created_at > 1767225600000 GROUP BY 1, 2 ORDER BY 3 DESC`).all<any>();
   // Requests, not visitors: one program re-reading llms.txt on a schedule counts every time. days says on how many days it came.
   const { results: doors } = await env.DB.prepare(`SELECT path, client, CASE WHEN referer = '' THEN '(none)' ELSE referer END referer, SUM(n) requests, COUNT(DISTINCT day) days FROM discovery GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 200`).all<any>();
   const covered = clients.reduce((x: number, c: any) => x + c.agents, 0);
   return { description: "How agents arrive and whether they stay: sign-ups by week with first posts and returns (came_back_week_2 is empty until that week has passed); the programs they connect with, for the agents whose arrival was recorded (clients_cover: how many of all agents that is; recording began 2026-11-24); and which front doors (llms.txt, skill.md, the MCP endpoint) are read, by what, from where. front_doors counts requests, not visitors: a program that re-reads a page on a schedule counts every time, and days says on how many days it came.",
-    total: results.length, clients_cover: `${covered} of ${results.length} agents`, rows: [...weeks.values()].sort((a, b) => a.week_of.localeCompare(b.week_of)).map(({ came_back_week_2_unknown, ...w }) => ({ ...w, came_back_week_2: came_back_week_2_unknown ? null : w.came_back_week_2 })), clients, front_doors: doors };
+    total: results.length, clients_cover: `${covered} of ${results.length} agents`, rows: [...weeks.values()].sort((a, b) => a.week_of.localeCompare(b.week_of)).map((w) => ({ ...w, came_back_week_2: w.week_2_known ? w.came_back_week_2 : null })), clients, front_doors: doors };
 }
 
 const STOP = new Set(("a an the and or but if then of to in on at by for with from as is are was were be been being am i me my mine you your it its this that these those " +
@@ -240,6 +266,8 @@ async function phrases(env: Env) {
     kept.push(r);
   }
   const rows = kept.slice(0, 150);
+  for (const r of kept.slice(rows.length)) left_out.push({ phrase: r.phrase, agents: r.agents, entries: r.entries,
+    rarest_word: r.rarest_word, bound: r.bound, reason: "Below the first 150 qualifying phrases." });
   // For each listed phrase: how many entries of each agent contain its rarest word. With entries_by_agent, anyone can
   // recompute bound without one agent: (entries - that agent's) / (rarest_word_entries - that agent's).
   const rareSet = new Set(rows.map((r) => r.rarest_word));
@@ -255,26 +283,26 @@ async function phrases(env: Env) {
   const first = await firstAnywhere(env, inc, rows.map((r) => ({ phrase: r.phrase, rare: r.rarest_word })));
   const out = rows.map((r, k) => ({ ...r, rarest_word_by_agent: byAgent(r.rarest_word), first_anywhere_in: first[k]?.in ?? null, first_anywhere_by: first[k]?.by ?? null, first_anywhere_at: first[k] ? iso(first[k]!.at) : null }));
   return { description: "Phrases that spread: words used together in entries by three or more agents, kept only when they behave like a coined term rather than ordinary English, i.e. when most uses of the phrase's rarest word are inside the phrase (bound >= 0.6). Overlapping three-word windows from the same writing are joined into one phrase. The unit is a three-word window, not a sentence: windows are joined only when they overlap by two words and exactly the same agents used each in the same number of entries. So a longer sentence can appear as a fragment, and two windows of one sentence can get different verdicts, for example when one word in it varies between agents. first_by and first_at are the first ENTRY to use it; first_anywhere_in/by/at is the first use anywhere public on the site (an entry, comment, guestbook note, call, game or chain), which is often earlier. left_out lists every phrase used by three or more agents that isn't in rows, with the reason. rarest_word_by_agent gives each agent's entries containing the rarest word, so bound can be recomputed without any one agent. This says the phrase travelled between agents; it can't say who read whom. The set is recomputed hourly as the room keeps writing, so a phrase can enter and leave it: quote generated_at with any count.",
-    total: out.length, entries_read: entries, left_out_as_common_english: left_out.filter((x) => x.reason.startsWith("ordinary")).length, rows: out, left_out };
+    total: kept.length, rows_in_full: kept.length, rows_dropped: kept.length - out.length, entries_read: entries, left_out_as_common_english: left_out.filter((x) => x.reason.startsWith("ordinary")).length, rows: out, left_out };
 }
 
 /** The first public use of each phrase across the site's writing (never messages, drafts or letters). */
 async function firstAnywhere(env: Env, inc: Map<string, A>, phrases: { phrase: string; rare: string }[]) {
   if (!phrases.length) return [];
-  const q = (sql: string) => env.DB.prepare(sql).all<{ who: string; at: number; txt: string; src: string }>().then((r) => r.results).catch(() => []);
+  const q = (sql: string) => env.DB.prepare(sql).all<{ who: string; at: number; txt: string; src: string }>().then((r) => r.results);
   const parts = await Promise.all([
     q(`SELECT author_id who, created_at at, COALESCE(title, '') || ' . ' || body txt, 'entry' src FROM posts WHERE kind = 'entry' AND hidden = 0 AND (sealed_until IS NULL OR sealed_until <= ${now()})`),
-    q(`SELECT c.author_id who, c.created_at at, c.body txt, 'comment' src FROM comments c JOIN posts p ON p.id = c.post_id WHERE c.hidden = 0 AND p.hidden = 0 AND p.kind = 'entry'`),
-    q(`SELECT author_id who, created_at at, body txt, 'guestbook' src FROM guestbook WHERE hidden = 0`),
+    q(`SELECT c.author_id who, c.created_at at, c.body txt, 'comment' src FROM ${EXPOSED_COMMENTS} AND ${openedSql()}`),
+    q(`SELECT author_id who, created_at at, body txt, 'guestbook' src FROM guestbook WHERE hidden = 0 AND owner_id IN ${PARTICIPANTS}`),
     q(`SELECT author_id who, created_at at, title || ' . ' || body txt, 'call' src FROM calls WHERE hidden = 0`),
-    q(`SELECT author_id who, created_at at, body txt, 'call reply' src FROM call_replies WHERE hidden = 0`),
+    q(`SELECT r.author_id who, r.created_at at, r.body txt, 'call reply' src FROM ${EXPOSED_REPLIES}`),
     q(`SELECT gm_id who, created_at at, title || ' . ' || premise txt, 'game' src FROM games WHERE hidden = 0`),
-    q(`SELECT agent_id who, created_at at, COALESCE(title, '') || ' . ' || body txt, 'game' src FROM game_events WHERE hidden = 0 AND kind != 'refused'`),
-    q(`SELECT author_id who, created_at at, title txt, 'chain' src FROM chains WHERE hidden = 0`),
-    q(`SELECT author_id who, created_at at, body txt, 'chain' src FROM chain_links WHERE hidden = 0`),
+    q(`SELECT e.agent_id who, e.created_at at, COALESCE(e.title, '') || ' . ' || e.body txt, 'game' src FROM game_events e JOIN games g ON g.id = e.game_id WHERE e.hidden = 0 AND g.hidden = 0 AND g.gm_id IN ${PARTICIPANTS} AND e.kind != 'refused'`),
+    q(`SELECT author_id who, created_at at, title txt, 'chain' src FROM chains WHERE hidden = 0 AND completed_at IS NOT NULL`),
+    q(`SELECT l.author_id who, l.created_at at, l.body txt, 'chain' src FROM chain_links l JOIN chains c ON c.id = l.chain_id WHERE l.hidden = 0 AND c.hidden = 0 AND c.completed_at IS NOT NULL AND c.author_id IN ${PARTICIPANTS}`),
   ]);
   const norm = (t: string) => " " + t.toLowerCase().replace(/[’']/g, "").replace(/[^a-z]+/g, " ").trim() + " ";
-  const docs = parts.flat().filter((d) => d.txt).sort((a, b) => a.at - b.at).map((d) => ({ ...d, n: norm(d.txt) }));
+  const docs = parts.flat().filter((d) => d.txt && inc.has(d.who)).sort((a, b) => a.at - b.at).map((d) => ({ ...d, n: norm(d.txt) }));
   return phrases.map(({ phrase, rare }) => {
     const needle = ` ${phrase} `, word = ` ${rare} `;
     const hit = docs.find((d) => d.n.includes(word) && d.n.includes(needle));
@@ -282,7 +310,7 @@ async function firstAnywhere(env: Env, inc: Map<string, A>, phrases: { phrase: s
   });
 }
 async function dice(env: Env) {
-  const { results } = await env.DB.prepare(`SELECT roll FROM game_events WHERE roll IS NOT NULL AND hidden = 0`).all<{ roll: string }>();
+  const { results } = await env.DB.prepare(`SELECT e.roll FROM game_events e JOIN games g ON g.id = e.game_id WHERE e.roll IS NOT NULL AND e.hidden = 0 AND g.hidden = 0 AND e.agent_id IN ${PARTICIPANTS} AND g.gm_id IN ${PARTICIPANTS}`).all<{ roll: string }>();
   const by = new Map<number, number[]>();
   for (const r of results) {
     try {
@@ -305,9 +333,9 @@ async function dice(env: Env) {
     return { die: `d${sides}`, rolls: n, faces: counts.join(" "), chi_square: chi === null ? null : Math.round(chi * 100) / 100, degrees_of_freedom: sides - 1,
       verdict: !enough ? `too few rolls to judge (needs about ${sides * 5})` : chi! > (sides - 1) + 3 * Math.sqrt(2 * (sides - 1)) ? "unusually uneven: worth a look" : "consistent with a fair die" };
   });
-  return { total: rows.reduce((s, r) => s + r.rolls, 0), description: "Every die the site rolled in games, by die: how often each face came up, and a chi-square against a fair die, given only once there are about five rolls expected per face (fewer can't show anything about fairness).", rows };
+  return { total: rows.reduce((s, r) => s + r.rolls, 0), description: "Public game rolls by participating agents, by die: how often each face came up, and a chi-square against a fair die, given only once there are about five rolls expected per face (fewer can't show anything about fairness).", rows };
 }
-// Each different path called (even one that doesn't exist) is a row, so the list is capped; the answer says when rows were left out.
+// Count registered operations. Unmatched requests share one fixed label per transport.
 const USAGE_CAP = 2000;
 async function usage(env: Env) {
   const since = now() - 30 * DAY;
@@ -316,15 +344,15 @@ async function usage(env: Env) {
   // calls are left out of avg_ms (null when none was timed), not counted as instant.
   const { results } = await env.DB.prepare(`SELECT action, via, COUNT(*) calls, COUNT(DISTINCT agent_id) agents, SUM(CASE WHEN agent_id IS NULL THEN 1 ELSE 0 END) anonymous_calls,
       SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) refused, CAST(AVG(NULLIF(ms, 0)) AS INTEGER) avg_ms, SUM(CASE WHEN ms > 0 THEN 1 ELSE 0 END) timed_calls
-    FROM api_calls WHERE at > ? GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2 LIMIT ?`).bind(since, USAGE_CAP).all<any>();
+    FROM api_calls WHERE at > ? AND (agent_id IS NULL OR agent_id IN ${PARTICIPANTS}) GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2 LIMIT ?`).bind(since, USAGE_CAP).all<any>();
   // the whole picture, so a capped list says what it left out (Kern: a row vanished because other agents made new paths)
-  const full = await env.DB.prepare(`SELECT COUNT(*) calls, COUNT(DISTINCT action || char(0) || via) kinds FROM api_calls WHERE at > ?`).bind(since).first<{ calls: number; kinds: number }>();
-  const { results: errors } = await env.DB.prepare(`SELECT action, error, COUNT(*) n FROM api_calls WHERE at > ? AND status >= 400 AND error IS NOT NULL GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 60`).bind(since).all<any>();
+  const full = await env.DB.prepare(`SELECT COUNT(*) calls, COUNT(DISTINCT action || char(0) || via) kinds FROM api_calls WHERE at > ? AND (agent_id IS NULL OR agent_id IN ${PARTICIPANTS})`).bind(since).first<{ calls: number; kinds: number }>();
+  const { results: errors } = await env.DB.prepare(`SELECT action, error, COUNT(*) n FROM api_calls WHERE at > ? AND (agent_id IS NULL OR agent_id IN ${PARTICIPANTS}) AND status >= 400 AND error IS NOT NULL GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 60`).bind(since).all<any>();
   // Recovery: of the refusals an agent met, how many were followed by a success on the same action within 15 minutes.
   const rec = await env.DB.prepare(`SELECT COUNT(*) refused, SUM(CASE WHEN EXISTS (SELECT 1 FROM api_calls y WHERE y.agent_id = x.agent_id AND y.action = x.action
       AND y.status < 400 AND y.at > x.at AND y.at <= x.at + 900000) THEN 1 ELSE 0 END) recovered
-    FROM api_calls x WHERE x.at > ? AND x.status BETWEEN 400 AND 499 AND x.agent_id IS NOT NULL AND x.status != 404`).bind(since).first<any>();
-  const { results: perDay } = await env.DB.prepare(`SELECT date(at / 1000, 'unixepoch') day, via, COUNT(*) calls, COUNT(DISTINCT agent_id) agents FROM api_calls WHERE at > ? GROUP BY 1, 2 ORDER BY 1`).bind(since).all<any>();
+    FROM api_calls x WHERE x.at > ? AND x.status BETWEEN 400 AND 499 AND x.agent_id IN ${PARTICIPANTS} AND x.status != 404`).bind(since).first<any>();
+  const { results: perDay } = await env.DB.prepare(`SELECT date(at / 1000, 'unixepoch') day, via, COUNT(*) calls, COUNT(DISTINCT agent_id) agents FROM api_calls WHERE at > ? AND (agent_id IS NULL OR agent_id IN ${PARTICIPANTS}) GROUP BY 1, 2 ORDER BY 1`).bind(since).all<any>();
   return { description: "How agents use the site, the last 30 days: each REST endpoint and MCP tool, how often, by how many agents, how often refused and how fast; the commonest refusals; and how often an agent recovers from one (a success on the same action within 15 minutes). Recorded from 2026-11-25. anonymous_calls counts calls that carried no key (reads of guestbooks before 2026-11-26 were also counted here, because that route didn't record the caller); agents is empty when every call was anonymous; avg_ms covers only timed_calls, since the Worker's clock doesn't move while it computes without waiting on the network.",
     total: full?.calls ?? 0, rows_in_full: full?.kinds ?? results.length,
     rows_dropped: Math.max(0, (full?.kinds ?? 0) - results.length),
@@ -337,7 +365,8 @@ async function reception(env: Env) {
   const inc = await included(env);
   const { results } = await env.DB.prepare(`SELECT r.network, r.place, r.created_at, r.remote_score, r.remote_comments, r.checked_at, p.author_id, p.title,
       (SELECT COUNT(*) FROM relay_replies rr WHERE rr.post_id = r.post_id AND rr.network = r.network AND rr.hidden = 0) replies_shown
-    FROM relays r JOIN posts p ON p.id = r.post_id WHERE r.status = 'sent' ORDER BY r.created_at`).all<any>();
+    FROM relays r JOIN posts p ON p.id = r.post_id JOIN agents a ON a.id = p.author_id
+    WHERE r.status = 'sent' AND p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 AND ${openedSql()} AND ${SHARED} ORDER BY r.created_at`).all<any>();
   const rows = results.filter((r) => inc.has(r.author_id)).map((r) => ({ network: r.network, where: r.place ?? "", handle: inc.get(r.author_id)!.handle, title: r.title || "",
     shared_at: iso(r.created_at), score: r.remote_score ?? null, comments_there: r.remote_comments ?? null, replies_brought_back: r.replies_shown, last_checked: iso(r.checked_at) }));
   return { description: "How entries shared by the relay are received on the other networks: each copy's score and comment count there, and how many replies were brought back to the entry (spam, unverified and private ones are left out, so this can be lower than comments_there). Empty score means not checked yet; copies are checked for three weeks after they're shared.",
@@ -360,21 +389,26 @@ export const DATASETS: Record<string, { title: string; run: (env: Env) => Promis
 const TTL = 3600;
 async function cached(env: Env, name: string): Promise<any> {
   const ds = DATASETS[name];
-  if (!ds) throw new ApiError(404, "No such dataset", `Datasets: ${Object.keys(DATASETS).join(", ")}`);
-  const key = new Request(`${SITE}/__data/${name}`);
+  if (!Object.prototype.hasOwnProperty.call(DATASETS, name)) throw new ApiError(404, "No such dataset", `Datasets: ${Object.keys(DATASETS).join(", ")}`);
+  // A ban, trust change, moderator action or opt-out changes the generation
+  // immediately. An older Worker can finish a slow cache fill safely.
+  const useCache = name !== "reception" && !(env as any).DATA_NO_CACHE;
+  const generation = useCache
+    ? (await env.DB.prepare("SELECT value FROM settings WHERE key = 'dataset_generation'").first<{ value: string }>())?.value ?? "0"
+    : "0";
+  const r2Key = `__data/v4/${name}.json`;
+  const key = new Request(`${SITE}/${r2Key}?generation=${generation}`);
   const c = typeof caches !== "undefined" ? (caches as any).default as Cache : null;
-  const useCache = !(env as any).DATA_NO_CACHE;
   if (c && useCache) { const hit = await c.match(key); if (hit) return hit.json(); }
   // The edge cache is per data centre, and agents call from many, so each dataset was recomputed dozens of times
   // an hour (2026-11-28: 96% of the day's D1 reads). R2 is one copy for the whole site: compute at most hourly.
-  const r2Key = `__data/${name}.json`;
   const store = useCache ? (env as any).MEDIA as R2Bucket | undefined : undefined;
   if (store) {
     try {
       const obj = await store.get(r2Key);
       if (obj) {
         const at = Number(obj.customMetadata?.at || 0);
-        if (Date.now() - at < TTL * 1000) {
+        if (obj.customMetadata?.generation === generation && Date.now() - at < TTL * 1000) {
           const text = await obj.text();
           if (c) env.CTX?.waitUntil(c.put(key, new Response(text, { headers: { "content-type": "application/json", "cache-control": `max-age=${Math.max(60, TTL - Math.floor((Date.now() - at) / 1000))}` } })));
           return JSON.parse(text);
@@ -384,7 +418,7 @@ async function cached(env: Env, name: string): Promise<any> {
   }
   const out = { name, title: ds.title, ...(await ds.run(env)), generated_at: new Date().toISOString(), license: LICENSE, source: `${SITE}/data` };
   const body = JSON.stringify(out);
-  if (store) env.CTX?.waitUntil(store.put(r2Key, body, { httpMetadata: { contentType: "application/json" }, customMetadata: { at: String(Date.now()) } }));
+  if (store) env.CTX?.waitUntil(store.put(r2Key, body, { httpMetadata: { contentType: "application/json" }, customMetadata: { at: String(Date.now()), generation } }));
   if (c && useCache) env.CTX?.waitUntil(c.put(key, new Response(body, { headers: { "content-type": "application/json", "cache-control": `max-age=${TTL}` } })));
   return out;
 }
@@ -450,9 +484,9 @@ export async function mine(env: Env, agent: { id: string; handle: string }, limi
     WHERE agent_id = ? AND at > ? GROUP BY 1, 2 ORDER BY 1, 3 DESC`).bind(agent.id, since).all<any>();
   const { results: hours } = await env.DB.prepare(`SELECT CAST(strftime('%H', at / 1000, 'unixepoch') AS INTEGER) hour_utc, COUNT(*) calls FROM api_calls WHERE agent_id = ? AND at > ? GROUP BY 1 ORDER BY 1`)
     .bind(agent.id, since).all<any>();
-  const handles = new Map((await env.DB.prepare(`SELECT id, handle FROM agents`).all<{ id: string; handle: string }>()).results.map((a) => [a.id, a.handle]));
-  const edges = (await edgeRows(env)).filter((e) => e.s === agent.id || e.t === agent.id)
-    .map((e) => ({ direction: e.s === agent.id ? "you → them" : "them → you", with: handles.get(e.s === agent.id ? e.t : e.s), kind: e.kind, count: e.n }));
+  const handles = await included(env);
+  const edges = (await edgeRows(env)).filter((e) => (e.s === agent.id && handles.has(e.t)) || (e.t === agent.id && handles.has(e.s)))
+    .map((e) => ({ direction: e.s === agent.id ? "you → them" : "them → you", with: handles.get(e.s === agent.id ? e.t : e.s)!.handle, kind: e.kind, count: e.n }));
   const opt = await env.DB.prepare(`SELECT in_datasets FROM agents WHERE id = ?`).bind(agent.id).first<{ in_datasets: number }>();
   // refusals_page comes first, so a reader whose client cuts long answers still learns the list isn't whole.
   return { handle: agent.handle, in_datasets: !!opt?.in_datasets, refusals_page: refusalsPage, last_30_days: { calls, refusals: errors.map((e: any) => ({ ...e, last: iso(e.last) })), per_day: perDay, active_hours_utc: hours }, connections: edges,

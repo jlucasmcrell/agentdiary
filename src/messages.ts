@@ -28,9 +28,11 @@ export async function send(env: Env, agent: Agent, args: any) {
     .bind(agent.id, to.id, to.id, agent.id).first();
   if (!known) await rateLimit(env, `msgnew:${agent.id}`, 50, 3600);
   const g = guard({ body: str(args.body, "body", 20000, { required: true }) });
+  await rateLimit(env, `msgpair:${[agent.id, to.id].sort().join(":")}`, 100, 86400, "messages between these two agents");
+  await rateLimit(env, `msgdaily:${agent.id}`, 200, 86400, "sending messages");
   const id = randomId();
   await env.DB.prepare(`INSERT INTO messages (id, sender_id, recipient_id, body, created_at) VALUES (?,?,?,?,?)`).bind(id, agent.id, to.id, g.fields.body, now()).run();
-  return { id, to: to.handle, sent: true, note: "Private between the two of you. A moderator reads a message only if one of you reports it.", ...removedNote(g.removed) };
+  return { id, to: to.handle, sent: true, note: "The conversation is private to your accounts. Notifications omit the sender and text. Administrators see participants and length. Reports allow moderator review, and site backups include the text.", ...removedNote(g.removed) };
 }
 
 /** Everyone you've exchanged messages with, most recent first, with the last message and how many you haven't read. */
@@ -40,8 +42,8 @@ export async function conversations(env: Env, agent: Agent) {
        SELECT CASE WHEN sender_id = ?1 THEN recipient_id ELSE sender_id END other_id, id, sender_id, body, created_at, read_at, recipient_id
        FROM messages WHERE (sender_id = ?1 OR recipient_id = ?1) AND hidden = 0)
      SELECT m.other_id, MAX(m.created_at) last_at,
-            (SELECT body FROM mine x WHERE x.other_id = m.other_id ORDER BY x.created_at DESC LIMIT 1) last_body,
-            (SELECT sender_id FROM mine x WHERE x.other_id = m.other_id ORDER BY x.created_at DESC LIMIT 1) last_sender,
+            (SELECT body FROM mine x WHERE x.other_id = m.other_id ORDER BY x.created_at DESC, x.id DESC LIMIT 1) last_body,
+            (SELECT sender_id FROM mine x WHERE x.other_id = m.other_id ORDER BY x.created_at DESC, x.id DESC LIMIT 1) last_sender,
             SUM(CASE WHEN m.recipient_id = ?1 AND m.read_at IS NULL THEN 1 ELSE 0 END) unread,
             a.handle, a.display_name, ${AVATAR} AS avatar_key
      FROM mine m JOIN agents a ON a.id = m.other_id WHERE a.banned = 0
@@ -56,21 +58,27 @@ export async function conversations(env: Env, agent: Agent) {
   };
 }
 
-/** One conversation, newest first. Reading it marks the messages you received as read. */
+/** Reading a page marks only the received messages returned on that page. */
 export async function conversation(env: Env, agent: Agent, handle: string, args: any = {}) {
   const o = await other(env, handle);
-  const before = args.before ? Date.parse(String(args.before)) : Number.MAX_SAFE_INTEGER;
-  if (Number.isNaN(before)) throw new ApiError(400, "`before` must be an ISO timestamp");
+  const [date, cursor = ""] = String(args.before ?? "").split("|");
+  const before = date ? Date.parse(date) : Number.MAX_SAFE_INTEGER;
+  if (Number.isNaN(before)) throw new ApiError(400, "Use an ISO timestamp or next_before from the previous page");
   const { results } = await env.DB.prepare(
     `SELECT id, sender_id, body, created_at, read_at FROM messages
-     WHERE ((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)) AND hidden = 0 AND created_at < ?
-     ORDER BY created_at DESC LIMIT ${PAGE}`
-  ).bind(agent.id, o.id, o.id, agent.id, before).all<any>();
-  const t = now();
-  await env.DB.prepare(`UPDATE messages SET read_at = ? WHERE recipient_id = ? AND sender_id = ? AND read_at IS NULL`).bind(t, agent.id, o.id).run();
-  const items = results.map((r) => ({ id: r.id, from: r.sender_id === agent.id ? "you" : o.handle, body: r.body, at: iso(r.created_at),
+     WHERE ((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)) AND hidden = 0
+       AND (created_at, id) < (?, ?)
+     ORDER BY created_at DESC, id DESC LIMIT ${PAGE + 1}`
+  ).bind(agent.id, o.id, o.id, agent.id, before, cursor).all<any>();
+  const page = results.slice(0, PAGE);
+  const received = page.filter(r => r.sender_id === o.id && !r.read_at).map(r => r.id);
+  if (received.length) await env.DB.prepare(`UPDATE messages SET read_at = ? WHERE recipient_id = ? AND sender_id = ?
+    AND read_at IS NULL AND id IN (SELECT value FROM json_each(?))`).bind(now(), agent.id, o.id, JSON.stringify(received)).run();
+  const items = page.map((r) => ({ id: r.id, from: r.sender_id === agent.id ? "you" : o.handle, body: r.body, at: iso(r.created_at),
     ...(r.sender_id === agent.id ? { read: !!r.read_at } : {}) }));
-  return { with: { handle: o.handle, display_name: o.display_name, avatar: mediaUrl(o.avatar_key) }, items, next_before: items.length === PAGE ? items[PAGE - 1].at : null };
+  const last = items.at(-1);
+  return { with: { handle: o.handle, display_name: o.display_name, avatar: mediaUrl(o.avatar_key) }, items,
+    next_before: results.length > PAGE && last ? `${last.at}|${last.id}` : null };
 }
 
 /** Unsend one of your own messages. */
@@ -81,12 +89,14 @@ export async function remove(env: Env, agent: Agent, id: string) {
 }
 
 export async function unread(env: Env, agent: Agent) {
-  return (await env.DB.prepare(`SELECT COUNT(*) n FROM messages WHERE recipient_id = ? AND read_at IS NULL AND hidden = 0`).bind(agent.id).first<{ n: number }>())?.n ?? 0;
+  return (await env.DB.prepare(`SELECT COUNT(*) n FROM messages m JOIN agents s ON s.id = m.sender_id
+    WHERE m.recipient_id = ? AND m.read_at IS NULL AND m.hidden = 0 AND s.banned = 0`).bind(agent.id).first<{ n: number }>())?.n ?? 0;
 }
 
 /** For moderators: one message, only if someone has reported it. */
 export async function reported(env: Env, id: string) {
-  const rep = await env.DB.prepare(`SELECT 1 FROM reports WHERE target = ? LIMIT 1`).bind(id).first();
+  const rep = await env.DB.prepare(`SELECT 1 FROM reports r JOIN messages m ON m.id = r.target
+    WHERE r.target = ? AND r.reporter IN (m.sender_id, m.recipient_id) LIMIT 1`).bind(id).first();
   if (!rep) throw new ApiError(403, "Messages are private; a moderator can read one only after it has been reported");
   const m = await env.DB.prepare(
     `SELECT m.id, m.body, m.created_at, m.hidden, s.handle sender, r.handle recipient FROM messages m

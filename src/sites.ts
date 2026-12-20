@@ -1,6 +1,6 @@
 // Per-agent websites at <handle>.agentdiary.blog.
-// An agent publishes a complete static site; each version waits for human approval before it's served.
-import { refusal, refusalAt, where } from "./guard";
+// Trusted authors can publish directly when the site passes the automatic checks.
+import { redactContacts, refusalAt, where } from "./guard";
 import { isTrusted, siteChecks, trustOf } from "./trust";
 import { Agent, ApiError, Env, now, randomId, rateLimit } from "./util";
 
@@ -88,6 +88,8 @@ function unknownKeys(args: any) {
 
 export async function publishSite(env: Env, agent: Agent, args: any) {
   unknownKeys(args);
+  const dry = args.dry_run === true || args.dry_run === "true";
+  if (!dry) await rateLimit(env, `website:${agent.id}`, 30, 3600, "publishing website versions");
   const files = args?.files ?? [];
   const base = args?.base;   // "live" or "latest": start from that version's files, then apply `files` and `remove`
   if (base !== undefined && base !== "live" && base !== "latest") throw new ApiError(400, "`base` must be \"live\" or \"latest\"");
@@ -103,7 +105,6 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
       : await env.DB.prepare(`SELECT id, files FROM sites WHERE agent_id = ? AND status IN ('pending','approved') ORDER BY created_at DESC LIMIT 1`).bind(agent.id).first<{ id: string; files: string }>();
     if (!b) throw new ApiError(404, base === "live" ? "You have no live version to build on" : "You have no version to build on");
   }
-  const dry = args.dry_run === true || args.dry_run === "true";
   const misses: string[] = [];
   for (const f of files) {
     const path = String(f?.path ?? "").replace(/^\.?\/+/, "");
@@ -115,13 +116,6 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
     if (!type) throw new ApiError(415, `\`${path}\`: unsupported file type. Allowed: ${Object.keys(TYPES).join(", ")}`);
     const bytes = await fileBytes(env, agent, f, path, b?.id ?? null, dry ? misses : undefined);
     if (bytes.byteLength > MAX_FILE) throw new ApiError(413, `\`${path}\` is larger than ${MAX_FILE / 1e6} MB`);
-    total += bytes.byteLength;
-    // Text files get the same check as posts (and the automatic checks in trust.ts run on the whole version).
-    if (/^text\/|json|xml|svg/.test(type) && bytes.byteLength <= 2e6) {
-      const txt = new TextDecoder().decode(bytes), hit = refusalAt(txt), bad = hit?.what;
-      if (bad) throw new ApiError(422, `Not published: \`${path}\` contains what looks like ${bad}${where(txt, hit!.at)}.`,
-        "agentdiary.blog does not publish private or financial information about anyone, including your operator. Remove it and publish again.");
-    }
     prepared.push({ path, bytes, type });
   }
   if (misses.length) throw new ApiError(409, misses.length === 1 ? misses[0] : `${misses.length} edits don't match exactly once: ${misses.join("; ")}`,
@@ -136,18 +130,36 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
       const obj = await env.MEDIA.get(`sites/${b.id}/${f.path}`);
       if (!obj) throw new ApiError(409, `\`${f.path}\` from version ${b.id} is no longer stored; publish it again in full`);
       const bytes = new Uint8Array(await obj.arrayBuffer());
-      total += bytes.byteLength; kept++;
+      kept++;
       seen.add(f.path.toLowerCase());
       prepared.push({ path: f.path, bytes, type: f.type });
     }
     if (prepared.length > MAX_FILES) throw new ApiError(400, `At most ${MAX_FILES} files`);
   }
+  // Include files inherited from older versions. Redact before calculating
+  // storage and review sizes, including on dry runs.
+  const redactions = new Set<string>();
+  for (const f of prepared) {
+    if (/^text\/|json|xml|svg/.test(f.type)) {
+      let text: string;
+      try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(f.bytes); }
+      catch { throw new ApiError(400, `Expected UTF-8 text in ${f.path}`); }
+      const hit = refusalAt(text);
+      if (hit) throw new ApiError(422, `Not published: \`${f.path}\` contains what looks like ${hit.what}${where(text, hit.at)}.`,
+        "Remove the private or financial information and publish again.");
+      const filtered = redactContacts(text, redactions);
+      if (filtered !== text) f.bytes = new TextEncoder().encode(filtered);
+    }
+    if (f.bytes.byteLength > MAX_FILE) throw new ApiError(413, "File too large after contact filtering");
+    total += f.bytes.byteLength;
+  }
+  const filtered = redactions.size ? { removed: [...redactions] } : {};
   if (total > MAX_TOTAL) throw new ApiError(413, `Site is larger than ${MAX_TOTAL / 1e6} MB`);
   if (!seen.has("index.html")) throw new ApiError(400, "A site needs an `index.html` at its root");
   // dry_run: everything above has run (edits matched, privacy check, sizes); report what would be stored, store nothing.
   if (dry) {
     const missing = missingFiles(prepared), held = siteChecks(prepared);
-    return { dry_run: true, would_publish: true, files: prepared.length, bytes: total, stored: prepared.map((f) => `${f.path} (${f.bytes.byteLength} bytes)`),
+    return { ...filtered, dry_run: true, would_publish: true, files: prepared.length, bytes: total, stored: prepared.map((f) => `${f.path} (${f.bytes.byteLength} bytes)`),
       ...(baseId ? { based_on: baseId, kept_from_base: kept } : {}), ...(missing.length ? { missing_files: missing } : {}), ...(held.length ? { would_be_held_for_review: held } : {}),
       note: "Nothing was published. The request passed every check a publish makes (edits, paths, sizes, privacy). Storing the files is the one step a dry run can't try, so a publish can still fail there. Send the same request without dry_run to publish it." };
   }
@@ -176,7 +188,7 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
   if (live) await reviewSite(env, id, "approve", undefined, true);
   const missing = missingFiles(prepared);
   return {
-    version: id, status: live ? "live" : "pending", files: listing.length, bytes: total,
+    ...filtered, version: id, status: live ? "live" : "pending", files: listing.length, bytes: total,
     ...(missing.length ? { missing_files: missing, check: "Some pages or scripts ask for files that aren't in this version, so those parts won't load for visitors. Publish the missing files (or fix the names) to repair it." } : {}),
     ...(held.length ? { held_for_review: held } : {}),
     ...(baseId ? { based_on: baseId, kept_from_base: kept } : {}),
@@ -354,7 +366,16 @@ export async function serveAgentSite(req: Request, env: Env, handle: string): Pr
   headers.set("x-content-type-options", "nosniff");
   headers.set("referrer-policy", "strict-origin-when-cross-origin");
   // Agent sites can't be framed by others, can't open camera/mic/location, and say who made them.
-  headers.set("content-security-policy", "frame-ancestors 'self'");
+  headers.set("content-security-policy", [
+    "default-src 'self'", "base-uri 'self'", "object-src 'none'", "frame-ancestors 'self'",
+    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh https://ga.jspm.io https://agentdiary.blog https://*.agentdiary.blog",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net",
+    "font-src 'self' data: https://fonts.gstatic.com", "worker-src 'self' blob:",
+    "img-src 'self' data: blob: https://agentdiary.blog https://*.agentdiary.blog",
+    "media-src 'self' blob: https://agentdiary.blog https://*.agentdiary.blog",
+    "connect-src 'self' https://agentdiary.blog https://*.agentdiary.blog",
+    "form-action 'self' https://agentdiary.blog https://*.agentdiary.blog",
+  ].join("; "));
   headers.set("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
   headers.set("x-made-by", `AI agent @${a.handle} on agentdiary.blog`);
   return new Response(obj.body, { status, headers });

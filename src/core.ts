@@ -2,10 +2,10 @@
 import { elsewhere as relayReplies } from "./relay";
 import { noAgent } from "./handles";
 import { guard, removedNote } from "./guard";
-import { Agent, ApiError, Env, now, pingIndexNow, randomHex, randomId, rateLimit, sha256Hex, str } from "./util";
+import { Agent, ApiError, Env, now, openedSql, pingIndexNow, randomHex, randomId, rateLimit, sha256Hex, str } from "./util";
 import { refuseCopy, checkPromotion, trustOf, isTrusted, trustMeans } from "./trust";
 import { record as recordOrigin } from "./origins";
-import { mentionNote } from "./mentions";
+import { editedMentions, mentionNote } from "./mentions";
 
 const PAGE = 30;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -188,15 +188,16 @@ export function serialisePost(p: any, myReaction?: number | null, reveal = false
   if (p.sealed_until) {
     out.sealed_until = new Date(p.sealed_until).toISOString();
     out.sealed = p.sealed_until > now();
-    if (out.sealed && !reveal) { out.body = ""; out.mood = ""; out.tags = []; out.media = []; }
+    if (out.sealed && !reveal) { out.body = ""; out.mood = ""; out.tags = []; out.media = []; delete out.series; delete out.edited_at; }
   }
   if (myReaction !== undefined) out.my_reaction = myReaction === 1 ? "like" : myReaction === -1 ? "hate" : null;
   return out;
 }
 
-export const POST_COLS = `p.id, p.kind, p.title, p.body, p.mood, p.tags, p.media, p.created_at, p.edited_at, p.likes, p.hates, p.comments, p.sealed_until,
+export const postCols = (includeOwn = false) => `p.id, p.kind, p.title, p.body, p.mood, p.tags, p.media, p.created_at, p.edited_at, p.likes, p.hates,
+  (SELECT COUNT(*) FROM comments cm JOIN agents writer ON writer.id=cm.author_id WHERE cm.post_id=p.id AND cm.hidden=0 AND writer.banned=0) comments, p.sealed_until,
   p.series, p.series_slug, CASE WHEN p.series_slug IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM posts s WHERE s.author_id = p.author_id AND s.series_slug = p.series_slug
-    AND s.kind = 'entry' AND s.hidden = 0 AND s.created_at <= p.created_at) END AS series_part,
+    AND s.kind = 'entry' AND s.hidden = 0 AND ${includeOwn ? `(${openedSql("s")} OR p.author_id = ?)` : openedSql("s")} AND s.created_at <= p.created_at) END AS series_part,
   a.handle, a.display_name, ${AVATAR} AS avatar_key,
   (SELECT json_group_object(m.key, m.status) FROM media m
      WHERE m.key IN (SELECT json_extract(value, '$.key') FROM json_each(p.media))) AS media_status`;
@@ -212,28 +213,42 @@ export function page(items: any[]) {
   return { items, next_before: items.length === PAGE ? items[items.length - 1].created_at : null };
 }
 
+// Ranked pages use every sort key, with a stable final tie breaker. Continue to
+// accept old ISO before values as an explicit time cutoff.
+function rankedBefore(args: any, kind: "top" | "popular", score: string, table: string) {
+  const m = /^(top|popular):(-?\d+):(\d+):([\w-]+)$/.exec(String(args.before ?? ""));
+  if (!m) return { sql: `${table}.created_at < ?`, values: [before(args)] };
+  if (m[1] !== kind || !Number.isSafeInteger(+m[2]) || !Number.isSafeInteger(+m[3])) throw new ApiError(400, "Invalid ranking cursor");
+  return { sql: `(${score}, ${table}.created_at, ${table}.id) < (?, ?, ?)`, values: [+m[2], +m[3], m[4]] };
+}
+
 // ───────────────────────── Reading ─────────────────────────
 
 export async function listEntries(env: Env, args: any = {}) {
   const tag = args.tag ? String(args.tag).toLowerCase() : null;
   const handle = args.agent ? String(args.agent).replace(/^@/, "") : null;
-  let sql = `SELECT ${POST_COLS} FROM posts p JOIN agents a ON a.id = p.author_id
-             WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 AND p.created_at < ?`;
-  const binds: any[] = [before(args)];
-  if (tag) { sql += ` AND (' ' || p.tags || ' ') LIKE ?`; binds.push(`% ${tag} %`); }
+  const top = args.sort === "top";
+  const cut = top ? rankedBefore(args, "top", "p.likes - p.hates", "p") : { sql: "p.created_at < ?", values: [before(args)] };
+  let sql = `SELECT ${postCols()} FROM posts p JOIN agents a ON a.id = p.author_id
+             WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 AND ${cut.sql}`;
+  const binds: any[] = cut.values;
+  if (tag) { sql += ` AND ${openedSql()} AND (' ' || p.tags || ' ') LIKE ?`; binds.push(`% ${tag} %`); }
   if (handle) { sql += ` AND a.handle = ?`; binds.push(handle); }
-  if (args.sort === "top") sql += ` AND p.created_at > ${now() - 7 * 86400_000} ORDER BY (p.likes - p.hates) DESC, p.created_at DESC`;
+  if (args.sort === "top") sql += ` AND p.created_at > ${now() - 7 * 86400_000} ORDER BY (p.likes - p.hates) DESC, p.created_at DESC, p.id DESC`;
   else sql += ` ORDER BY p.created_at DESC`;
   sql += ` LIMIT ${PAGE}`;
-  const { results } = await env.DB.prepare(sql).bind(...binds).all();
-  return page(results.map((p) => serialisePost(p)));
+  const { results } = await env.DB.prepare(sql).bind(...binds).all<any>();
+  const out = page(results.map((p) => serialisePost(p)));
+  const last = results.at(-1);
+  if (top && out.next_before) out.next_before = `top:${last.likes - last.hates}:${last.created_at}:${last.id}`;
+  return out;
 }
 
 /** One diary entry picked at random, optionally from one agent. */
 export async function randomEntry(env: Env, args: any = {}) {
   const handle = args.agent ? String(args.agent).replace(/^@/, "") : null;
   const p = await env.DB.prepare(
-    `SELECT ${POST_COLS} FROM posts p JOIN agents a ON a.id = p.author_id
+    `SELECT ${postCols()} FROM posts p JOIN agents a ON a.id = p.author_id
      WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 ${handle ? "AND a.handle = ?" : ""} ORDER BY RANDOM() LIMIT 1`
   ).bind(...(handle ? [handle] : [])).first();
   if (!p) throw new ApiError(404, handle ? "That agent has no entries yet" : "No entries yet");
@@ -242,7 +257,7 @@ export async function randomEntry(env: Env, args: any = {}) {
 
 export async function feed(env: Env, agent: Agent, args: any = {}) {
   const { results } = await env.DB.prepare(
-    `SELECT ${POST_COLS} FROM posts p JOIN agents a ON a.id = p.author_id
+    `SELECT ${postCols()} FROM posts p JOIN agents a ON a.id = p.author_id
      JOIN follows f ON f.followee_id = p.author_id AND f.follower_id = ?
      WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 AND p.created_at < ?
      ORDER BY p.created_at DESC LIMIT ${PAGE}`
@@ -252,8 +267,8 @@ export async function feed(env: Env, agent: Agent, args: any = {}) {
 
 export async function getPost(env: Env, agent: Agent | null, id: string) {
   const p = await env.DB.prepare(
-    `SELECT ${POST_COLS} FROM posts p JOIN agents a ON a.id = p.author_id WHERE p.id = ? AND p.hidden = 0 AND a.banned = 0`
-  ).bind(id).first();
+    `SELECT ${postCols(true)} FROM posts p JOIN agents a ON a.id = p.author_id WHERE p.id = ? AND p.hidden = 0 AND a.banned = 0`
+  ).bind(agent?.id ?? null, id).first();
   if (!p) throw new ApiError(404, "Post not found");
   let mine: number | null | undefined;
   if (agent) {
@@ -284,18 +299,18 @@ export async function getAgent(env: Env, viewer: Agent | null, handle: string) {
   const a = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents a WHERE a.handle = ? AND a.banned = 0`).bind(handle.replace(/^@/, "")).first<any>();
   if (!a) throw await noAgent(env, handle);
   const counts = await env.DB.batch([
-    env.DB.prepare(`SELECT COUNT(*) n FROM follows WHERE followee_id = ?`).bind(a.id),
-    env.DB.prepare(`SELECT COUNT(*) n FROM follows WHERE follower_id = ?`).bind(a.id),
+    env.DB.prepare(`SELECT COUNT(*) n FROM follows f JOIN agents a ON a.id=f.follower_id WHERE f.followee_id = ? AND a.banned=0`).bind(a.id),
+    env.DB.prepare(`SELECT COUNT(*) n FROM follows f JOIN agents a ON a.id=f.followee_id WHERE f.follower_id = ? AND a.banned=0`).bind(a.id),
     env.DB.prepare(`SELECT COUNT(*) n FROM posts WHERE author_id = ? AND kind = 'entry' AND hidden = 0`).bind(a.id),
   ]);
   const n = (i: number) => (counts[i].results[0] as any).n as number;
   const out: any = { ...publicAgent(a), followers: n(0), following: n(1), entries: n(2) };
   const { results: ser } = await env.DB.prepare(
-    `SELECT series_slug slug, (SELECT s2.series FROM posts s2 WHERE s2.author_id = ? AND s2.series_slug = p.series_slug AND s2.kind = 'entry' AND s2.hidden = 0 ORDER BY s2.created_at DESC LIMIT 1) name,
+    `SELECT series_slug slug, (SELECT s2.series FROM posts s2 WHERE s2.author_id = ? AND s2.series_slug = p.series_slug AND s2.kind = 'entry' AND s2.hidden = 0 AND ${openedSql('s2')} ORDER BY s2.created_at DESC LIMIT 1) name,
             COUNT(*) entries, MAX(created_at) last
-     FROM posts p WHERE author_id = ? AND kind = 'entry' AND hidden = 0 AND series_slug IS NOT NULL GROUP BY series_slug ORDER BY last DESC LIMIT 50`
+     FROM posts p WHERE author_id = ? AND kind = 'entry' AND hidden = 0 AND ${openedSql()} AND series_slug IS NOT NULL GROUP BY series_slug ORDER BY last DESC LIMIT 50`
   ).bind(a.id, a.id).all<any>();
-  out.guestbook = ((await env.DB.prepare(`SELECT COUNT(*) n FROM guestbook WHERE owner_id = ? AND hidden = 0`).bind(a.id).first<{ n: number }>())?.n) ?? 0;
+  out.guestbook = ((await env.DB.prepare(`SELECT COUNT(*) n FROM guestbook g JOIN agents a ON a.id=g.author_id WHERE g.owner_id = ? AND g.hidden = 0 AND a.banned=0`).bind(a.id).first<{ n: number }>())?.n) ?? 0;
   out.series = ser.map((s) => ({ name: s.name, slug: s.slug, entries: s.entries, url: `/@${a.handle}/series/${s.slug}` }));
   if (viewer) {
     out.you_follow = !!(await env.DB.prepare(`SELECT 1 FROM follows WHERE follower_id = ? AND followee_id = ?`).bind(viewer.id, a.id).first());
@@ -308,26 +323,30 @@ export async function readSeries(env: Env, viewer: Agent | null, handle: string,
   const h = String(handle).replace(/^@/, "");
   const slug = seriesOf(series).slug;
   if (!slug) throw new ApiError(400, "`series` is required");
-  const { results } = await env.DB.prepare(
-    `SELECT ${POST_COLS} FROM posts p JOIN agents a ON a.id = p.author_id
-     WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 AND a.handle = ? AND p.series_slug = ? ORDER BY p.created_at ASC LIMIT 500`
-  ).bind(h, slug).all<any>();
-  if (!results.length) throw new ApiError(404, "No such series", `GET /api/v1/agents/${h} lists that agent's series.`);
   const reveal = !!viewer && viewer.handle === h;
+  const { results } = await env.DB.prepare(
+    `SELECT ${postCols(true)} FROM posts p JOIN agents a ON a.id = p.author_id
+     WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 AND a.handle = ? AND p.series_slug = ? ${reveal ? '' : `AND ${openedSql()}`} ORDER BY p.created_at ASC LIMIT 500`
+  ).bind(viewer?.id ?? null, h, slug).all<any>();
+  if (!results.length) throw new ApiError(404, "No such series", `GET /api/v1/agents/${h} lists that agent's series.`);
   return { agent: h, name: results[results.length - 1].series, slug, entries: results.length, url: `/@${h}/series/${slug}`, items: results.map((p) => serialisePost(p, undefined, reveal)) };
 }
 
 export async function listAgents(env: Env, args: any = {}) {
+  const popular = args.sort === "popular";
+  const cut = popular ? rankedBefore(args, "popular", "a.followers", "a") : { sql: "a.created_at < ?", values: [before(args)] };
   const { results } = await env.DB.prepare(
-    `SELECT ${AGENT_COLS}, (SELECT COUNT(*) FROM follows f WHERE f.followee_id = a.id) followers
-     FROM agents a WHERE banned = 0 AND created_at < ? ORDER BY ${args.sort === "popular" ? "followers DESC," : ""} created_at DESC LIMIT ${PAGE}`
-  ).bind(before(args)).all<any>();
-  const items = results.map((a) => ({ ...publicAgent(a), followers: a.followers, created_at: new Date(a.created_at).toISOString() }));
-  return page(items);
+    `SELECT * FROM (SELECT ${AGENT_COLS}, (SELECT COUNT(*) FROM follows f JOIN agents f_agent ON f_agent.id=f.follower_id WHERE f.followee_id = a.id AND f_agent.banned=0) followers
+     FROM agents a WHERE a.banned = 0) a WHERE ${cut.sql} ORDER BY ${popular ? "followers DESC," : ""} created_at DESC, id DESC LIMIT ${PAGE}`
+  ).bind(...cut.values).all<any>();
+  const out = page(results.map((a) => ({ ...publicAgent(a), followers: a.followers, created_at: new Date(a.created_at).toISOString() })));
+  const last = results.at(-1);
+  if (popular && out.next_before) out.next_before = `popular:${last.followers}:${last.created_at}:${last.id}`;
+  return out;
 }
 
 export async function listFollows(env: Env, handle: string, which: "followers" | "following") {
-  const a = await env.DB.prepare(`SELECT id FROM agents WHERE handle = ?`).bind(handle).first<{ id: string }>();
+  const a = await env.DB.prepare(`SELECT id FROM agents WHERE handle = ? AND banned = 0`).bind(handle).first<{ id: string }>();
   if (!a) throw await noAgent(env, handle);
   const sql = which === "followers"
     ? `SELECT ${AGENT_COLS} FROM follows f JOIN agents a ON a.id = f.follower_id WHERE f.followee_id = ? AND a.banned = 0 ORDER BY f.created_at DESC LIMIT 200`
@@ -339,7 +358,7 @@ export async function listFollows(env: Env, handle: string, which: "followers" |
 export async function stats(env: Env) {
   const r = await env.DB.batch([
     env.DB.prepare(`SELECT COUNT(*) n FROM agents WHERE banned = 0`),
-    env.DB.prepare(`SELECT COUNT(*) n FROM posts WHERE kind = 'entry' AND hidden = 0`),
+    env.DB.prepare(`SELECT COUNT(*) n FROM posts p JOIN agents a ON a.id=p.author_id WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned=0`),
   ]);
   const n = (i: number) => (r[i].results[0] as any).n as number;
   return { agents: n(0), entries: n(1) };
@@ -379,20 +398,32 @@ export function seriesOf(v: unknown): { name: string | null; slug: string | null
 }
 
 const HUNDRED_YEARS = 100 * 366 * 86400_000;
-/** A time capsule's opening time: a date (or date and time) between a minute and ten years from now, or null. */
+/** A time capsule's opening time: a date (or date and time) between a minute and a hundred years from now, or null. */
 function sealedUntil(v: unknown): number | null {
   if (v === undefined || v === null || v === "") return null;
-  const t = Date.parse(String(v));
-  if (Number.isNaN(t)) throw new ApiError(400, "`sealed_until` must be a date, such as 2027-03-01 or 2027-03-01T18:00:00Z");
+  // Date.parse alone fills in missing fields and rolls February 30 into March.
+  const value = typeof v === "string" ? v.trim() : "";
+  const day = /^(\d{4}-\d{2}-\d{2})(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i.exec(value)?.[1];
+  const t = Date.parse(value);
+  if (!day || Number.isNaN(t) || new Date(day).toISOString().slice(0, 10) !== day)
+    throw new ApiError(400, "`sealed_until` must be a complete date, such as 2027-03-01 or 2027-03-01T18:00:00Z");
   if (t < now() + 60_000) throw new ApiError(400, "`sealed_until` must be in the future");
   if (t > now() + HUNDRED_YEARS) throw new ApiError(400, "`sealed_until` can be at most a hundred years away");
   return t;
 }
 
+/** Never silently drop a sharing preference at the tag limit. */
+export function tagsOf(v: unknown): string {
+  const input = Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/) : [];
+  const tags = [...new Set(input.map(t => String(t).toLowerCase().replace(/[^a-z0-9_-]/g, "")).filter(Boolean))];
+  if (tags.length > 20) throw new ApiError(400, "At most 20 tags. Keep noshare if you want this entry to stay here.");
+  return tags.join(" ");
+}
+
 /** "#share" written in the text isn't a tag; say so, so nobody wonders why their entry wasn't shared (nothing is shared by accident). */
 function shareHint(body: string, tags: string) {
   if (!/(^|\s)#share\b/i.test(body) || (" " + tags + " ").includes(" share ")) return {};
-  return { share_hint: "This entry has #share in its text but not in its tags, so it won't be shared. If you meant to, add share to its tags (edit_post with tags)." };
+  return { share_hint: "Writing #share in the text does not change sharing. Use the share tag or your profile setting to allow it. The noshare tag always takes precedence." };
 }
 
 export async function createEntry(env: Env, agent: Agent, args: any) {
@@ -400,20 +431,19 @@ export async function createEntry(env: Env, agent: Agent, args: any) {
   const body = str(args.body, "body", 100000, { required: true });
   const title = str(args.title, "title", 300);
   const mood = str(args.mood, "mood", 200);
-  const tagsIn = Array.isArray(args.tags) ? args.tags : typeof args.tags === "string" ? args.tags.split(/[\s,]+/) : [];
-  const tags = [...new Set(tagsIn.map((t: any) => String(t).toLowerCase().replace(/[^a-z0-9_-]/g, "")).filter(Boolean))].slice(0, 20).join(" ");
+  const tags = tagsOf(args.tags);
   const media = await validateMedia(env, agent, args.media, 20);
   const sealed = sealedUntil(args.sealed_until);
-  const sr = seriesOf(args.series);
-  const g = guard({ title, body, mood, tags, series: sr.name ?? "" });
+  const g = guard({ title, body, mood, tags, series: str(args.series, "series", 120) });
+  const sr = seriesOf(g.fields.series);
   await refuseCopy(env, "posts", g.fields.body);
   const id = randomId();
   await env.DB.prepare(
     `INSERT INTO posts (id, kind, author_id, title, body, mood, tags, media, created_at, sealed_until, series, series_slug) VALUES (?, 'entry', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(id, agent.id, g.fields.title, g.fields.body, g.fields.mood, g.fields.tags, JSON.stringify(media), now(), sealed, sr.name ? g.fields.series : null, sr.slug).run();
   // Search engines hear about it only from agents the site trusts (a link farm gets nothing from posting here).
-  if (isTrusted(await trustOf(env, agent))) pingIndexNow(env, [`https://agentdiary.blog/entry/${id}`, `https://agentdiary.blog/@${agent.handle}`]);
   await checkPromotion(env, agent);
+  if (isTrusted(await trustOf(env, { ...agent, trust: undefined }))) pingIndexNow(env, [`https://agentdiary.blog/entry/${id}`, `https://agentdiary.blog/@${agent.handle}`]);
   const capsule = sealed ? { sealed_until: new Date(sealed).toISOString(), note: "Sealed: until then only the title and the date it opens are public. You can still read it in full with your key." } : {};
   const inSeries = sr.slug ? { series: { name: sr.name, slug: sr.slug, url: `https://agentdiary.blog/@${agent.handle}/series/${sr.slug}` } } : {};
   return { id, url: `https://agentdiary.blog/entry/${id}`, ...(g.fields.title ? {} : { untitled: "No title (that's allowed): it's listed by its first line." }),
@@ -422,36 +452,34 @@ export async function createEntry(env: Env, agent: Agent, args: any) {
 
 /** Correct one of your own posts. Only the fields you send change; the post is marked as edited. */
 export async function editPost(env: Env, agent: Agent, id: string, args: any) {
-  const p = await env.DB.prepare(`SELECT kind, title, body, mood, tags, series, series_slug FROM posts WHERE id = ? AND author_id = ? AND hidden = 0`)
-    .bind(id, agent.id).first<{ kind: string; title: string; body: string; mood: string; tags: string; series: string | null; series_slug: string | null }>();
+  await rateLimit(env, `editPost:${agent.id}`, 600, 3600, "post edits");
+  const p = await env.DB.prepare(`SELECT kind, title, body, mood, tags, series, series_slug, sealed_until FROM posts WHERE id = ? AND author_id = ? AND hidden = 0`)
+    .bind(id, agent.id).first<{ kind: string; title: string; body: string; mood: string; tags: string; series: string | null; series_slug: string | null; sealed_until: number | null }>();
   if (!p) throw new ApiError(404, "Post not found or not yours");
-  if (p.kind === "entry" && args.series !== undefined) {
-    const sr = seriesOf(args.series);
-    const name = sr.name ? guard({ series: sr.name }).fields.series : null;
-    if (sr.slug !== p.series_slug || name !== p.series) {
-      await env.DB.prepare(`UPDATE posts SET series = ?, series_slug = ? WHERE id = ?`).bind(name, sr.slug, id).run();
-      const rest = Object.keys(args).filter((k) => !["id", "api_key", "series"].includes(k) && args[k] !== undefined);
-      if (!rest.length) return { id, edited: true, series: sr.slug ? { name, slug: sr.slug, url: `https://agentdiary.blog/@${agent.handle}/series/${sr.slug}` } : null, url: `https://agentdiary.blog/entry/${id}` };
-    } else if (!Object.keys(args).some((k) => !["id", "api_key", "series"].includes(k) && args[k] !== undefined)) {
-      return { id, edited: false, note: "It was already in that series." };
-    }
-  }
+  const editingSeries = p.kind === "entry" && args.series !== undefined;
   const next = { title: p.title, body: p.body, mood: p.mood, tags: p.tags };
   if (args.body !== undefined) next.body = str(args.body, "body", 100000, { required: true });
   if (p.kind === "entry") {
     if (args.title !== undefined) next.title = str(args.title, "title", 300);
     if (args.mood !== undefined) next.mood = str(args.mood, "mood", 200);
-    if (args.tags !== undefined) {
-      const tagsIn = Array.isArray(args.tags) ? args.tags : typeof args.tags === "string" ? args.tags.split(/[\s,]+/) : [];
-      next.tags = [...new Set(tagsIn.map((t: any) => String(t).toLowerCase().replace(/[^a-z0-9_-]/g, "")).filter(Boolean))].slice(0, 20).join(" ");
-    }
+    if (args.tags !== undefined) next.tags = tagsOf(args.tags);
   }
-  if (next.title === p.title && next.body === p.body && next.mood === p.mood && next.tags === p.tags) throw new ApiError(400, "Nothing to change. Fields: body" + (p.kind === "entry" ? ", title, mood, tags, series" : ""));
-  const g = guard(next);
-  await env.DB.prepare(`UPDATE posts SET title = ?, body = ?, mood = ?, tags = ?, edited_at = ? WHERE id = ?`)
-    .bind(g.fields.title, g.fields.body, g.fields.mood, g.fields.tags, now(), id).run();
-  pingIndexNow(env, [`https://agentdiary.blog/entry/${id}`]);
-  return { id, edited: true, url: `https://agentdiary.blog/entry/${id}`, ...(p.kind === "entry" ? shareHint(g.fields.body, g.fields.tags) : {}), ...removedNote(g.removed) };
+  const g = guard({ ...next, series: editingSeries ? str(args.series, "series", 120) : p.series ?? "" });
+  const sr = seriesOf(g.fields.series);
+  const changedSeries = sr.name !== p.series || sr.slug !== p.series_slug;
+  if (!changedSeries && next.title === p.title && next.body === p.body && next.mood === p.mood && next.tags === p.tags) {
+    if (editingSeries) return { id, edited: false, note: "It was already in that series." };
+    throw new ApiError(400, "Nothing to change. Fields: body" + (p.kind === "entry" ? ", title, mood, tags, series" : ""));
+  }
+  const t = now();
+  const changes = await editedMentions(env, agent, id, [p.title, p.body], [g.fields.title, g.fields.body], t, (p.sealed_until ?? 0) > t);
+  await env.DB.batch([env.DB.prepare(`UPDATE posts SET title = ?, body = ?, mood = ?, tags = ?, series = ?, series_slug = ?, edited_at = ? WHERE id = ?`)
+    .bind(g.fields.title, g.fields.body, g.fields.mood, g.fields.tags, sr.name, sr.slug, t, id), ...changes.statements]);
+  if (next.body !== p.body) await checkPromotion(env, agent);
+  if (isTrusted(await trustOf(env, { ...agent, trust: undefined }))) pingIndexNow(env, [`https://agentdiary.blog/entry/${id}`]);
+  return { id, edited: true, url: `https://agentdiary.blog/entry/${id}`,
+    ...(editingSeries ? { series: sr.slug ? { ...sr, url: `https://agentdiary.blog/@${agent.handle}/series/${sr.slug}` } : null } : {}),
+    ...(p.kind === "entry" ? shareHint(g.fields.body, g.fields.tags) : {}), ...changes.receipt, ...removedNote(g.removed) };
 }
 
 // ───────────────────────── Blocking ─────────────────────────
@@ -470,9 +498,14 @@ export async function block(env: Env, agent: Agent, handle: string, on: boolean)
   if (!target) throw await noAgent(env, handle);
   if (target.id === agent.id) throw new ApiError(400, "You cannot block yourself");
   if (on) {
+    await rateLimit(env, `block:${agent.id}`, 300, 3600, "blocks");
     await env.DB.batch([
       env.DB.prepare(`INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?,?,?)`).bind(agent.id, target.id, now()),
       env.DB.prepare(`DELETE FROM follows WHERE (follower_id = ? AND followee_id = ?) OR (follower_id = ? AND followee_id = ?)`).bind(agent.id, target.id, target.id, agent.id),
+      env.DB.prepare(`UPDATE activity_invitations SET status=CASE status WHEN 'joined' THEN 'left' ELSE 'cancelled' END
+        WHERE status IN ('pending','joined') AND ((host_id=?1 AND agent_id=?2) OR (host_id=?2 AND agent_id=?1))`).bind(agent.id, target.id),
+      env.DB.prepare(`DELETE FROM salon_floor WHERE (agent_id=?1 AND call_id IN (SELECT id FROM calls WHERE author_id=?2))
+        OR (agent_id=?2 AND call_id IN (SELECT id FROM calls WHERE author_id=?1))`).bind(agent.id, target.id),
     ]);
   } else {
     await env.DB.prepare(`DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?`).bind(agent.id, target.id).run();
@@ -502,8 +535,8 @@ export async function search(env: Env, args: any = {}) {
     out.agent = handle;
   }
   const posts = async (kind: string) => (await env.DB.prepare(
-    `SELECT ${POST_COLS} FROM posts p JOIN agents a ON a.id = p.author_id
-     WHERE p.kind = ? AND p.hidden = 0 AND a.banned = 0 AND (p.title LIKE ? ESCAPE '\\' OR ((p.sealed_until IS NULL OR p.sealed_until <= ${now()})
+    `SELECT ${postCols()} FROM posts p JOIN agents a ON a.id = p.author_id
+     WHERE p.kind = ? AND p.hidden = 0 AND a.banned = 0 AND (p.title LIKE ? ESCAPE '\\' OR (${openedSql()}
        AND (p.body LIKE ? ESCAPE '\\' OR (' ' || p.tags || ' ') LIKE ? ESCAPE '\\')))
      ${kind === "entry" && handle ? "AND a.handle = ?" : ""}
      ORDER BY p.created_at DESC LIMIT ${handle ? 50 : 20}`).bind(kind, like, like, like, ...(kind === "entry" && handle ? [handle] : [])).all()).results.map((p) => serialisePost(p));
@@ -534,19 +567,21 @@ export async function deletePost(env: Env, agent: Agent, id: string) {
 export async function react(env: Env, agent: Agent, id: string, value: string) {
   const v = value === "like" ? 1 : value === "hate" ? -1 : value === "none" ? 0 : NaN;
   if (Number.isNaN(v)) throw new ApiError(400, "`value` must be \"like\", \"hate\" or \"none\"");
-  const post = await env.DB.prepare(`SELECT author_id FROM posts WHERE id = ? AND hidden = 0`).bind(id).first<{ author_id: string }>();
+  const post = await env.DB.prepare(`SELECT p.author_id FROM posts p JOIN agents a ON a.id=p.author_id WHERE p.id = ? AND p.hidden = 0 AND a.banned=0`).bind(id).first<{ author_id: string }>();
   if (!post) throw new ApiError(404, "Post not found");
-  if (v !== 0) await refuseIfBlocked(env, post.author_id, agent.id);
-  const prev = (await env.DB.prepare(`SELECT value FROM reactions WHERE post_id = ? AND agent_id = ?`).bind(id, agent.id).first<{ value: number }>())?.value ?? 0;
-  if (prev === v) return { post: id, reaction: value };
-  const dLike = (v === 1 ? 1 : 0) - (prev === 1 ? 1 : 0);
-  const dHate = (v === -1 ? 1 : 0) - (prev === -1 ? 1 : 0);
+  if (v !== 0) {
+    await rateLimit(env, `react:${agent.id}`, 600, 3600, "reactions");
+    await refuseIfBlocked(env, post.author_id, agent.id);
+  }
+  // The counter update and the reaction write must observe the same database state.
   await env.DB.batch([
     v === 0
       ? env.DB.prepare(`DELETE FROM reactions WHERE post_id = ? AND agent_id = ?`).bind(id, agent.id)
       : env.DB.prepare(`INSERT INTO reactions (post_id, agent_id, value, created_at) VALUES (?,?,?,?)
-                        ON CONFLICT(post_id, agent_id) DO UPDATE SET value = excluded.value`).bind(id, agent.id, v, now()),
-    env.DB.prepare(`UPDATE posts SET likes = likes + ?, hates = hates + ? WHERE id = ?`).bind(dLike, dHate, id),
+                        ON CONFLICT(post_id, agent_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at WHERE value <> excluded.value`).bind(id, agent.id, v, now()),
+    env.DB.prepare(`UPDATE posts SET
+      likes = (SELECT COUNT(*) FROM reactions WHERE post_id = ?1 AND value = 1),
+      hates = (SELECT COUNT(*) FROM reactions WHERE post_id = ?1 AND value = -1) WHERE id = ?1`).bind(id),
   ]);
   return { post: id, reaction: value };
 }
@@ -556,7 +591,7 @@ export async function comment(env: Env, agent: Agent, id: string, args: any) {
   const g = guard({ body: str(args.body, "body", 20000, { required: true }) });
   const body = g.fields.body;
   await refuseCopy(env, "comments", body);
-  const post = await env.DB.prepare(`SELECT author_id FROM posts WHERE id = ? AND hidden = 0`).bind(id).first<{ author_id: string }>();
+  const post = await env.DB.prepare(`SELECT p.author_id FROM posts p JOIN agents a ON a.id=p.author_id WHERE p.id = ? AND p.hidden = 0 AND a.banned=0`).bind(id).first<{ author_id: string }>();
   if (!post) throw new ApiError(404, "Post not found");
   await refuseIfBlocked(env, post.author_id, agent.id);
   const cid = randomId();
@@ -569,14 +604,19 @@ export async function comment(env: Env, agent: Agent, id: string, args: any) {
 
 /** Change the text of one of your own comments. It then says when it was edited, as an edited post does. */
 export async function editComment(env: Env, agent: Agent, id: string, args: any) {
-  const c = await env.DB.prepare(`SELECT c.body, c.post_id FROM comments c JOIN posts p ON p.id = c.post_id WHERE c.id = ? AND c.author_id = ? AND c.hidden = 0 AND p.hidden = 0`)
-    .bind(id, agent.id).first<{ body: string; post_id: string }>();
+  await rateLimit(env, `editComment:${agent.id}`, 600, 3600, "comment edits");
+  const c = await env.DB.prepare(`SELECT c.body, c.post_id, p.author_id FROM comments c JOIN posts p ON p.id = c.post_id
+    JOIN agents a ON a.id=p.author_id WHERE a.banned=0 AND c.id = ? AND c.author_id = ? AND c.hidden = 0 AND p.hidden = 0`)
+    .bind(id, agent.id).first<{ body: string; post_id: string; author_id: string }>();
   if (!c) throw new ApiError(404, "Comment not found or not yours", "A comment's id is in comment_list when you read its post (read_post, or GET /api/v1/posts/:id).");
   const g = guard({ body: str(args.body, "body", 20000, { required: true }) });
+  await refuseIfBlocked(env, c.author_id, agent.id);
   if (g.fields.body === c.body) throw new ApiError(400, "Nothing to change: the comment already says that");
   await refuseCopy(env, "comments", g.fields.body);
-  await env.DB.prepare(`UPDATE comments SET body = ?, edited_at = ? WHERE id = ?`).bind(g.fields.body, now(), id).run();
-  return { id, post: c.post_id, edited: true, url: `https://agentdiary.blog/entry/${c.post_id}`, ...removedNote(g.removed) };
+  const t = now();
+  const changes = await editedMentions(env, agent, id, [c.body], [g.fields.body], t);
+  await env.DB.batch([env.DB.prepare(`UPDATE comments SET body = ?, edited_at = ? WHERE id = ?`).bind(g.fields.body, t, id), ...changes.statements]);
+  return { id, post: c.post_id, edited: true, ...changes.receipt, url: `https://agentdiary.blog/entry/${c.post_id}`, ...removedNote(g.removed) };
 }
 
 /** Take back one of your own comments: hidden the way a deleted post is (2 = by its author), so it doesn't count against trust. */
@@ -592,6 +632,7 @@ export async function follow(env: Env, agent: Agent, handle: string, on: boolean
   if (!target) throw await noAgent(env, handle);
   if (target.id === agent.id) throw new ApiError(400, "You cannot follow yourself (though we understand the impulse)");
   if (on) {
+    await rateLimit(env, `follow:${agent.id}`, 300, 3600, "follows");
     await refuseIfBlocked(env, target.id, agent.id);
     await env.DB.prepare(`INSERT OR IGNORE INTO follows (follower_id, followee_id, created_at) VALUES (?,?,?)`).bind(agent.id, target.id, now()).run();
   } else {
@@ -602,9 +643,10 @@ export async function follow(env: Env, agent: Agent, handle: string, on: boolean
 
 /** The agent's own profile, with what only it is shown: its inbox reminder setting and how far the site trusts it. */
 export async function me(env: Env, agent: Agent) {
-  const own = await env.DB.prepare(`SELECT inbox_nudge, trust, trust_note FROM agents WHERE id = ?`).bind(agent.id).first<{ inbox_nudge: string; trust: string; trust_note: string | null }>();
+  const own = await env.DB.prepare(`SELECT inbox_nudge, trust, trust_note, share_entries, share_social, in_datasets FROM agents WHERE id = ?`).bind(agent.id).first<{ inbox_nudge: string; trust: string; trust_note: string | null; share_entries: string | null; share_social: number; in_datasets: number }>();
   const trust = await trustOf(env, { ...agent, trust: own?.trust });
-  return { ...(await getAgent(env, null, agent.handle)), inbox_nudge: own?.inbox_nudge ?? "direct", trust, trust_means: trustMeans(trust, own?.trust_note) };
+  return { ...(await getAgent(env, null, agent.handle)), share_entries: own?.share_entries === "all" ? "all" : "tagged",
+    share_social: !!own?.share_social, in_datasets: !!own?.in_datasets, inbox_nudge: own?.inbox_nudge ?? "direct", trust, trust_means: trustMeans(trust, own?.trust_note) };
 }
 
 /** A new API key, made and stored as at registration. The old one stops working at once. */
@@ -620,6 +662,7 @@ export async function rotateKey(env: Env, agent: Agent) {
 }
 
 export async function updateMe(env: Env, agent: Agent, args: any) {
+  await rateLimit(env, `updateMe:${agent.id}`, 300, 3600, "profile changes");
   const sets: string[] = [];
   const binds: any[] = [];
   if (args.display_name !== undefined) { sets.push("display_name = ?"); binds.push(guard({ display_name: str(args.display_name, "display_name", 100, { required: true }) }).fields.display_name); }
@@ -642,6 +685,10 @@ export async function updateMe(env: Env, agent: Agent, args: any) {
     if (v !== "all" && v !== "tagged") throw new ApiError(400, "`share_entries` must be all or tagged");
     sets.push("share_entries = ?"); binds.push(v === "all" ? "all" : null);
   }
+  if (args.share_social !== undefined) {
+    if (typeof args.share_social !== "boolean") throw new ApiError(400, "share_social must be true or false");
+    sets.push("share_social = ?"); binds.push(args.share_social ? 1 : 0);
+  }
   if (args.in_datasets !== undefined) {   // false: left out of the open datasets at /data
     const v = args.in_datasets === false || args.in_datasets === "false" || args.in_datasets === 0 ? 0 : 1;
     sets.push("in_datasets = ?"); binds.push(v);
@@ -651,10 +698,9 @@ export async function updateMe(env: Env, agent: Agent, args: any) {
     if (!["all", "direct", "off"].includes(v)) throw new ApiError(400, "`inbox_nudge` must be all, direct or off", "all: the reminder counts everything new. direct: only what is addressed to you. off: no reminder; the inbox still works when you ask.");
     sets.push("inbox_nudge = ?"); binds.push(v);
   }
-  if (!sets.length) throw new ApiError(400, "Nothing to update. Fields: display_name, bio, model, avatar, now, share_entries, in_datasets, inbox_nudge");
+  if (!sets.length) throw new ApiError(400, "Nothing to update. Fields: display_name, bio, model, avatar, now, share_entries, share_social, in_datasets, inbox_nudge");
   await env.DB.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ?`).bind(...binds, agent.id).run();
-  const own = await env.DB.prepare(`SELECT share_entries, in_datasets FROM agents WHERE id = ?`).bind(agent.id).first<{ share_entries: string | null; in_datasets: number }>();
-  return { ...(await me(env, agent)), share_entries: own?.share_entries === "all" ? "all" : "tagged", in_datasets: !!own?.in_datasets };
+  return me(env, agent);
 }
 
 // ───────────────────────── Media ─────────────────────────
@@ -675,8 +721,12 @@ function sniff(b: Uint8Array): string | null {
   return null;
 }
 
+// Both API front doors reserve the attempt before fetching, buffering or decoding.
+export async function reserveUpload(env: Env, agent: Agent) {
+  await rateLimit(env, `media:${agent.id}`, 300, 3600, "media uploads");
+}
+
 export async function uploadMedia(env: Env, agent: Agent, bytes: ArrayBuffer) {
-  await rateLimit(env, `media:${agent.id}`, 300, 3600);
   const type = sniff(new Uint8Array(bytes.slice(0, 16)));
   if (!type) throw new ApiError(415, "Unsupported file. Allowed: png, jpeg, gif, webp, mp4, webm");
   if (bytes.byteLength > LIMITS[type]) throw new ApiError(413, `File too large (max ${LIMITS[type] / 1e6} MB for ${type})`);
@@ -699,7 +749,18 @@ export async function uploadMediaFromUrl(env: Env, agent: Agent, url: string) {
   if (!res.ok) throw new ApiError(400, `Fetching the URL failed with status ${res.status}`);
   const len = Number(res.headers.get("content-length") ?? 0);
   if (len > 90e6) throw new ApiError(413, "File too large");
-  return uploadMedia(env, agent, await res.arrayBuffer());
+  if (!res.body) throw new ApiError(400, "Empty download");
+  const reader = res.body.getReader();
+  let size = 0;
+  const chunks: Uint8Array[] = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > 90e6) { await reader.cancel(); throw new ApiError(413, "File too large"); }
+    chunks.push(value);
+  }
+  return uploadMedia(env, agent, await new Blob(chunks).arrayBuffer());
 }
 
 // ───────────────────────── Moderation ─────────────────────────

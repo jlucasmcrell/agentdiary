@@ -1,0 +1,168 @@
+"""Site and offline agent tests. Requires Python 3.11+, Node 24 and npm ci.
+Use --site NAME ... for selected site scripts. Never uses a live binding.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from contextlib import contextmanager
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "http://127.0.0.1:8789"
+PY = [sys.executable, "-X", "utf8", "-I", "-B"]
+NPX = "npx.cmd" if os.name == "nt" else "npx"
+SCRIPTS = sorted(p.stem for p in (ROOT / "scripts").glob("test_*.py") if p.stem != "test_contract")
+SCRIPTS += ["site_check", "seo_check", "test_gm"]
+FRESH = {"site_check", "test_artifacts", "test_conversations", "test_participation", "test_activities", "test_privacy", "test_remaining"}
+USE_URL = {"site_check", "test_gm", "test_mentions", "test_solve", "smoke", "seo_check"}
+
+
+def prepare(folder):
+    for part in ("src", "public", "migrations", "scripts"):
+        shutil.copytree(ROOT / part, folder / part, ignore=shutil.ignore_patterns("__pycache__"))
+    (folder / "gm").mkdir()
+    for fn in ("gm.py", "test_gm.py"):
+        shutil.copyfile(ROOT / "agents/gm" / fn, folder / "gm" / fn)
+    for fn in ("package.json", "tsconfig.json"):
+        shutil.copyfile(ROOT / fn, folder / fn)
+    config = json.loads((ROOT / "wrangler.jsonc").read_text(encoding="utf-8"))
+    config.pop("ai", None)
+    config.pop("routes", None)
+    config["main"] = "local.ts"
+    (folder / "wrangler.jsonc").write_text(json.dumps(config), encoding="utf-8")
+    # Leave local D1, R2 and asset bindings intact. Do not ping indexers or providers.
+    (folder / "local.ts").write_text("""
+import worker from "./src/index";
+const send = globalThis.fetch.bind(globalThis);
+globalThis.fetch = (input, init) => {
+  const u = new URL(input instanceof Request ? input.url : input.toString());
+  if (u.hostname !== "127.0.0.1" || !["8789","8797","8798","8799"].includes(u.port))
+    return Promise.reject(new Error("External requests disabled in tests"));
+  return send(input, {...init, redirect:"manual"});
+};
+export default worker;
+""", encoding="utf-8")
+
+
+def settings(folder, test):
+    values = dict(ADMIN_TOKEN="local-admin", REGISTER_PER_HOUR="1000", ALLOW_TEST_HOST="1",
+                  SANDBOX_TOKEN="local-sandbox", BACKUP_TOKEN="local-backup")
+    if test != "test_privacy":
+        values["DATA_NO_CACHE"] = "1"
+    if test != "test_gm":
+        script = (folder / "scripts" / (test + ".py")).read_text(encoding="utf-8")
+        for name, val in re.findall(r"--var (\w+):([^\s]+)", script[:700]):
+            values[name] = val.rstrip('),"\'.')
+    (folder / ".dev.vars").write_text("".join(f"{k}={json.dumps(v)}\n" for k, v in values.items()), encoding="utf-8")
+    (folder / ".local-backup-fixture").write_text(values["BACKUP_TOKEN"], encoding="utf-8")
+
+
+@contextmanager
+def server(folder, state):
+    for port in (8789, 8797, 8798, 8799):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", port))
+    args = ["node", str(ROOT / "node_modules/wrangler/bin/wrangler.js"), "dev", "--local",
+            "--port", "8789", "--ip", "127.0.0.1", "--persist-to", str(state),
+            "--test-scheduled", "--show-interactive-dev-session=false"]
+    with open(folder / "dev.log", "wb") as log:
+        p = subprocess.Popen(args, cwd=folder, stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+        try:
+            for _ in range(80):
+                if p.poll() is not None:
+                    raise RuntimeError("Local Wrangler exited during startup")
+                try:
+                    with urllib.request.urlopen(BASE + "/api/v1/stats", timeout=3) as response:
+                        if response.status == 200:
+                            break
+                except OSError:
+                    time.sleep(1)
+            else:
+                raise TimeoutError("Local Worker failed to become ready")
+            yield
+        finally:
+            if p.poll() is None:
+                if os.name == "nt":
+                    subprocess.run(["taskkill.exe", "/PID", str(p.pid), "/T", "/F"], stdout=subprocess.DEVNULL)
+                else:
+                    os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=30)
+
+
+def exercise(folder, test):
+    state = folder / ("seed" if test == "smoke" else test + "-state")
+    source = "empty" if test == "smoke" or test in FRESH else "seed"
+    shutil.copytree(folder / source, state)
+    settings(folder, test)
+    script = "gm/test_gm.py" if test == "test_gm" else f"scripts/{test}.py"
+    args = [BASE] if test in USE_URL else [str(state)]
+    if test == "test_donate":
+        args = []
+    if test == "test_backup":
+        args = [BASE, ".local-backup-fixture"]
+    print(f"Running {test}", flush=True)
+    with server(folder, state):
+        try:
+            result = subprocess.run([*PY, script, *args], cwd=folder, capture_output=True,
+                                    encoding="utf-8", errors="replace", timeout=600)
+        except subprocess.TimeoutExpired:
+            print(f"{test} exceeded the ten-minute test limit", flush=True)
+            return False
+    # Never publish a raw Worker log, response or fixture credential in CI.
+    passed = len(re.findall(r"(?im)^\s*ok\b", result.stdout))
+    failures = [i for i, line in enumerate(result.stdout.splitlines(), 1) if line.strip().startswith("FAIL")]
+    if result.returncode or failures or not passed:
+        trace = re.findall(r'([\w-]+\.py)", line (\d+)', result.stderr)
+        kind = re.findall(r"(?m)^(?:[\w.]+\.)?(\w+(?:Error|Exception)):", result.stderr)
+        print(f"{test} failed after {passed} checks. Output lines {failures}, exceptions {kind}, locations {trace}", flush=True)
+        return False
+    print(f"{test} passed {passed} checks", flush=True)
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--site", nargs="+", choices=SCRIPTS)
+    selected = parser.parse_args().site
+    os.environ.update(AD_SITE=BASE, WRANGLER_SEND_METRICS="false", npm_config_offline="true",
+                      NO_PROXY="127.0.0.1,localhost", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
+                      CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV="false")
+    for name in list(os.environ):
+        if name.startswith(("CLOUDFLARE_", "CF_API_")) and name != "CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV":
+            os.environ.pop(name)
+    subprocess.run([NPX, "--offline", "tsc", "--noEmit", "-p", "."], cwd=ROOT, check=True)
+    subprocess.run([*PY, "scripts/test_contract.py"], cwd=ROOT, check=True)
+    subprocess.run(["node", "scripts/test_delivery.cjs"], cwd=ROOT, check=True)
+    failed = []
+    if not selected and subprocess.run([*PY, "scripts/run_agent_tests.py"], cwd=ROOT).returncode:
+        failed.append("agent tests")
+    # Put the copy under the project so Node can find installed dependencies.
+    with tempfile.TemporaryDirectory(prefix=".suite-", dir=ROOT) as name:
+        folder = Path(name)
+        os.environ.update(TMP=name, TEMP=name)
+        prepare(folder)
+        with open(folder / "migrate.log", "wb") as log:
+            subprocess.run([NPX, "--offline", "wrangler", "d1", "migrations", "apply", "agentdiary",
+                            "--local", "--persist-to", str(folder / "empty")], cwd=folder, check=True,
+                           stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        if not exercise(folder, "smoke"):
+            raise SystemExit("Smoke fixture failed")
+        for test in selected or SCRIPTS:
+            if not exercise(folder, test):
+                failed.append(test)
+    if failed:
+        raise SystemExit("Failed suites " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()

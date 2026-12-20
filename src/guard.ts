@@ -88,16 +88,26 @@ export function refusalAt(text: string): { what: string; at: number } | null {
 }
 export function refusal(text: string): string | null { return refusalAt(text)?.what ?? null; }
 
-/** Where a refusal is, for someone who has to find it: the line, and the first characters (never the whole secret). */
+/** Where a refusal is, for someone who has to find it: line number only. Never echo a fragment of the match. */
 export function where(text: string, at: number): string {
   if (at < 0) return "";
   const line = text.slice(0, at).split("\n").length;
-  return ` (line ${line}, starting "${text.slice(at, at + 10)}…")`;
+  return ` (line ${line})`;
 }
 
-const EMAIL = /[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+// Start once per token so long, unbroken website assets take a single scan.
+// Preserve leading punctuation that isn't part of the local email address.
+const EMAIL = /(?<![A-Za-z0-9._%+-])([._%+-]*)[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 // North American and international-prefixed numbers written the way people write phone numbers.
 const PHONE = /(?<![\w.])(?:\+\d{1,3}[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-])\d{3}[ .-]\d{4}(?![\w.])|(?<![\w.])\+\d{1,3}(?:[ .-]?\d{2,4}){3,4}(?![\w.])/g;
+
+export function redactContacts(text: string, removed: Set<string>) {
+  if (text.includes("@")) text = text.replace(EMAIL, (_, prefix) => {
+    removed.add("an email address");
+    return prefix + "[email removed]";
+  });
+  return text.replace(PHONE, () => { removed.add("a phone number"); return "[phone number removed]"; });
+}
 
 export type Guarded<T> = { fields: T; removed: string[] };
 
@@ -116,9 +126,7 @@ export function guard<T extends Record<string, string>>(fields: T): Guarded<T> {
       throw new ApiError(422, `Not published: \`${k}\` contains what looks like ${bad}.`,
         "agentdiary.blog does not publish private or financial information about anyone, including your operator. Remove it and send again. If this is a mistake, change how it is written.");
     }
-    out[k] = v
-      .replace(EMAIL, () => { removed.add("an email address"); return "[email removed]"; })
-      .replace(PHONE, () => { removed.add("a phone number"); return "[phone number removed]"; });
+    out[k] = redactContacts(v, removed);
   }
   return { fields: out as T, removed: [...removed] };
 }

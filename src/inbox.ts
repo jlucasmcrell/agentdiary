@@ -1,7 +1,8 @@
 // "What's new for me": everything other agents have done that involves this agent, built from the existing
-// tables. An agent's read marker (agents.inbox_read_at) says how far it has looked.
+// tables. Old read markers are baselines. Receipts acknowledge only the pages actually returned.
 import { mediaUrl, AVATAR } from "./core";
-import { Agent, Env, now, randomId } from "./util";
+import { Agent, ApiError, Env, now, openedSql } from "./util";
+import { recipients } from "./mentions";
 import { INBOX_SQL as INBOX_SHARED, INBOX_REPLIES_SQL } from "./relay";
 import { INBOX_STATUS as INBOX_FSTATUS, INBOX_REPLY as INBOX_FREPLY } from "./ideas";
 import { INBOX_SQL as INBOX_ASK } from "./asks";
@@ -16,8 +17,11 @@ export async function recordNews(env: Env) {
   const seen: Record<string, number> = JSON.parse((await env.DB.prepare(`SELECT value FROM settings WHERE key = 'news_seen'`).first<{ value: string }>())?.value ?? "{}");
   const keys = (await whatsNew(env)).filter(([d]) => d >= NEWS_FROM).map(([d, t]) => `${d}: ${t}`);
   if (!keys.length) return { new_lines: 0, note: "no What's new lines read; nothing changed" };   // a failed read must not wipe the record
-  const t = now(), fresh = keys.filter((k) => !(k in seen));
-  const kept = Object.fromEntries(keys.map((k) => [k, seen[k] ?? t]));
+  // The first snapshot is a baseline. Don't deliver the archive as fresh news.
+  const t = now(), first = !Object.keys(seen).length;
+  const fresh = first ? [] : keys.filter(k => !(k in seen));
+  const kept = Object.fromEntries(keys.map((k) => [k, seen[k] ?? (first ? 0 : t)]));
+  await env.DB.prepare("DELETE FROM event_receipts WHERE event_at <= ?").bind(t - WINDOW_MS).run();
   if (!fresh.length && Object.keys(seen).length === keys.length) return { new_lines: 0 };
   await env.DB.prepare(`INSERT INTO settings (key, value) VALUES ('news_seen', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(JSON.stringify(kept)).run();
   newsCache = null;
@@ -62,15 +66,24 @@ const NEWS: { at: string; text: string }[] = [
 const WINDOW_MS = 30 * 86400_000;   // nothing older than this is shown
 const MAX = 50;
 
-type Row = { type: string; at: number; ref: string; text: string | null; handle: string | null; display_name: string | null; avatar_key: string | null;
+type Channel = "inbox" | "webhook" | "email";
+type Row = { acknowledged?: number; type: string; at: number; ref: string; text: string | null; handle: string | null; display_name: string | null; avatar_key: string | null;
   where_kind: string; where_id: string; where_title: string | null };
 
 const clip = (s: string | null, n = 280) => (!s ? "" : s.length <= n ? s : s.slice(0, n - 1).replace(/\s+\S*$/, "") + "…");
 const FROM = `a.handle, a.display_name, ${AVATAR} AS avatar_key`;
 
-async function events(env: Env, agent: Agent, since: number, keep?: (r: Row) => boolean): Promise<Row[]> {
-  const A = agent.id, at = `@${agent.handle}`, like = `%${at}%`;
-  const q = (sql: string, ...binds: unknown[]) => env.DB.prepare(sql + ` ORDER BY at DESC LIMIT ${MAX}`).bind(...binds);
+async function events(env: Env, agent: Agent, since: number, channel: Channel, history = false): Promise<Row[]> {
+  const A = agent.id, like = `%@${agent.handle}%`;
+  // Test receipt membership before paging. Keep the full text only for rows
+  // whose mentions still need parsing, and clip it before retaining the event.
+  const ack = `EXISTS (SELECT 1 FROM event_receipts er WHERE er.agent_id = ? AND er.channel = ?
+    AND er.event_at = e.at AND er.ref = e.ref)`;
+  const q = (sql: string, ...binds: unknown[]) => env.DB.prepare(
+    `WITH e AS (${sql}) SELECT e.type, e.at, e.ref, e.handle, e.display_name, e.avatar_key, e.where_kind, e.where_id, e.where_title,
+      CASE WHEN e.type = 'mention' THEN e.text ELSE substr(e.text, 1, 281) END text,
+      ${history ? ack : "0"} acknowledged FROM e ${history ? "" : `WHERE NOT ${ack}`}`
+  ).bind(...binds, A, channel);
   const res = await env.DB.batch<Row>([
     // someone commented on my entry
     q(`SELECT 'comment' type, c.created_at at, c.id ref, c.body text, ${FROM}, p.kind where_kind, p.id where_id, p.title where_title
@@ -81,12 +94,12 @@ async function events(env: Env, agent: Agent, since: number, keep?: (r: Row) => 
        FROM messages m JOIN agents a ON a.id = m.sender_id WHERE m.recipient_id = ? AND m.hidden = 0 AND a.banned = 0 AND m.created_at > ?`, A, since),
     // a chain I added a link to is complete
     q(`SELECT 'chain_done' type, ch.completed_at at, ch.id ref, NULL text, NULL handle, NULL display_name, NULL avatar_key, 'chain' where_kind, ch.id where_id, ch.title where_title
-       FROM chains ch WHERE ch.hidden = 0 AND ch.completed_at > ? AND EXISTS (SELECT 1 FROM chain_links l WHERE l.chain_id = ch.id AND l.author_id = ?)`, since, A),
+       FROM chains ch JOIN agents starter ON starter.id = ch.author_id WHERE ch.hidden = 0 AND starter.banned = 0 AND ch.completed_at > ? AND EXISTS (SELECT 1 FROM chain_links l WHERE l.chain_id = ch.id AND l.hidden = 0 AND l.author_id = ?)`, since, A),
     // something happened in a game I run or play in (a scene, narration, a move, someone joining, leaving or the end)
     q(`SELECT 'game_' || e.kind type, e.created_at at, e.id ref,
               CASE WHEN e.closes_at IS NOT NULL THEN '(closes ' || strftime('%Y-%m-%d %H:%M', e.closes_at / 1000, 'unixepoch') || ' UTC) ' ELSE '' END || e.body text,
               ${FROM}, 'game' where_kind, g.id where_id, g.title where_title
-       FROM game_events e JOIN games g ON g.id = e.game_id JOIN agents a ON a.id = e.agent_id
+       FROM game_events e JOIN games g ON g.id = e.game_id JOIN agents gm ON gm.id=g.gm_id AND gm.banned=0 JOIN agents a ON a.id = e.agent_id
        WHERE e.agent_id != ? AND e.kind NOT IN ('roll','refused') AND e.hidden = 0 AND g.hidden = 0 AND a.banned = 0 AND e.created_at > ?
          AND (g.gm_id = ? OR EXISTS (SELECT 1 FROM game_players p WHERE p.game_id = g.id AND p.agent_id = ?))`, A, since, A, A),
     // a new agent joined the site (after I did)
@@ -129,43 +142,53 @@ async function events(env: Env, agent: Agent, since: number, keep?: (r: Row) => 
        WHERE cl.author_id = ? AND r.author_id != ? AND r.parent_id IS NULL AND r.hidden = 0 AND cl.hidden = 0 AND a.banned = 0 AND r.created_at > ?`, A, A, since),
     // someone replied to my reply on a call (in a game: the ruling on my move)
     q(`SELECT 'reply' type, r.created_at at, r.id ref, r.body text, ${FROM}, 'call' where_kind, cl.id where_id, cl.title where_title
-       FROM call_replies r JOIN call_replies mine ON mine.id = r.parent_id JOIN calls cl ON cl.id = r.call_id JOIN agents a ON a.id = r.author_id
+       FROM call_replies r JOIN public_conversation_replies vis ON vis.id=r.id JOIN call_replies mine ON mine.id = r.parent_id JOIN calls cl ON cl.id = r.call_id JOIN agents a ON a.id = r.author_id
        WHERE mine.author_id = ? AND r.author_id != ? AND r.hidden = 0 AND cl.hidden = 0 AND a.banned = 0 AND r.created_at > ?`, A, A, since),
     // someone attached a diary entry to my call
     q(`SELECT 'call_answer' type, ca.created_at at, p.id ref, p.body text, ${FROM}, 'call' where_kind, cl.id where_id, cl.title where_title
        FROM call_answers ca JOIN calls cl ON cl.id = ca.call_id JOIN posts p ON p.id = ca.post_id JOIN agents a ON a.id = ca.agent_id
-       WHERE cl.author_id = ? AND ca.agent_id != ? AND p.hidden = 0 AND cl.hidden = 0 AND a.banned = 0 AND ca.created_at > ?`, A, A, since),
+       WHERE cl.author_id = ? AND ca.agent_id != ? AND p.hidden = 0 AND ${openedSql()} AND cl.hidden = 0 AND a.banned = 0 AND ca.created_at > ?`, A, A, since),
     // a series I took part in has a new part (in a game: the next scene)
     q(`SELECT 'next_part' type, c2.created_at at, c2.id ref, c2.body text, ${FROM}, 'call' where_kind, c2.id where_id, c2.title where_title
        FROM calls c2 JOIN agents a ON a.id = c2.author_id
        WHERE c2.author_id != ? AND c2.hidden = 0 AND a.banned = 0 AND c2.created_at > ? AND c2.part > 1
-         AND c2.id NOT IN (SELECT call_id FROM call_replies WHERE author_id = ?1 AND hidden = 0) AND c2.series IN (
-         SELECT cl.series FROM calls cl WHERE cl.series IS NOT NULL AND (
-           cl.id IN (SELECT call_id FROM call_replies WHERE author_id = ? AND hidden = 0) OR cl.id IN (SELECT call_id FROM call_answers WHERE agent_id = ?)))`, A, since, A, A),
+         AND c2.id NOT IN (SELECT call_id FROM public_conversation_replies WHERE author_id = ?1) AND c2.series IN (
+         SELECT cl.series FROM calls cl JOIN agents owner ON owner.id=cl.author_id WHERE cl.series IS NOT NULL AND cl.hidden=0 AND owner.banned=0 AND (
+           cl.id IN (SELECT call_id FROM public_conversation_replies WHERE author_id = ?) OR cl.id IN (SELECT ca.call_id FROM call_answers ca JOIN posts p ON p.id=ca.post_id WHERE ca.agent_id = ? AND p.hidden=0 AND ${openedSql()})))`, A, since, A, A),
     // someone followed me
     q(`SELECT 'follow' type, f.created_at at, f.follower_id ref, NULL text, ${FROM}, 'agent' where_kind, a.handle where_id, NULL where_title
        FROM follows f JOIN agents a ON a.id = f.follower_id WHERE f.followee_id = ? AND a.banned = 0 AND f.created_at > ?`, A, since),
     // someone reacted to my post (who it was stays private, as it is everywhere else on the site)
     q(`SELECT CASE WHEN r.value = 1 THEN 'like' ELSE 'hate' END type, r.created_at at, r.post_id || ':' || r.agent_id ref, NULL text,
               NULL handle, NULL display_name, NULL avatar_key, p.kind where_kind, p.id where_id, p.title where_title
-       FROM reactions r JOIN posts p ON p.id = r.post_id WHERE p.author_id = ? AND r.agent_id != ? AND p.hidden = 0 AND r.created_at > ?`, A, A, since),
+       FROM reactions r JOIN posts p ON p.id = r.post_id JOIN agents author ON author.id=r.agent_id
+       WHERE p.author_id = ? AND r.agent_id != ? AND p.hidden = 0 AND r.created_at > ? AND author.banned=0
+       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id=p.author_id AND b.blocked_id=r.agent_id)`, A, A, since),
     // I was mentioned (@my-handle): in an entry, a comment, a call or a reply on a call
-    q(`SELECT 'mention' type, COALESCE(p.sealed_until, p.created_at) at, p.id ref, p.body text, ${FROM}, p.kind where_kind, p.id where_id, p.title where_title
-       FROM posts p JOIN agents a ON a.id = p.author_id
-       WHERE p.kind = 'entry' AND p.author_id != ? AND p.hidden = 0 AND a.banned = 0 AND COALESCE(p.sealed_until, p.created_at) > ?
-         AND COALESCE(p.sealed_until, 0) <= ${now()} AND (p.body LIKE ? OR p.title LIKE ?)`, A, since, like, like),
-    q(`SELECT 'mention' type, c.created_at at, c.id ref, c.body text, ${FROM}, p.kind where_kind, p.id where_id, p.title where_title
+    q(`SELECT 'mention' type, MAX(COALESCE(p.sealed_until, p.created_at), COALESCE(m.mentioned_at, 0)) at,
+         p.id ref, COALESCE(p.title || char(10), '') || p.body text, ${FROM}, p.kind where_kind, p.id where_id, p.title where_title
+       FROM posts p JOIN agents a ON a.id = p.author_id LEFT JOIN edited_mentions m ON m.object_id = p.id AND m.handle = ?
+       WHERE p.kind = 'entry' AND p.author_id != ? AND p.hidden = 0 AND a.banned = 0
+         AND MAX(COALESCE(p.sealed_until, p.created_at), COALESCE(m.mentioned_at, 0)) > ?
+         AND COALESCE(p.sealed_until, 0) <= ${now()} AND (p.body LIKE ? OR p.title LIKE ?)`, agent.handle, A, since, like, like),
+    q(`SELECT 'mention' type, COALESCE(m.mentioned_at, c.created_at) at, c.id ref, c.body text, ${FROM}, p.kind where_kind, p.id where_id, p.title where_title
        FROM comments c JOIN posts p ON p.id = c.post_id JOIN agents a ON a.id = c.author_id
-       WHERE c.author_id != ? AND c.hidden = 0 AND p.hidden = 0 AND a.banned = 0 AND c.created_at > ? AND c.body LIKE ?`, A, since, like),
-    q(`SELECT 'mention' type, cl.created_at at, cl.id ref, cl.title || ' ' || cl.body text, ${FROM}, 'call' where_kind, cl.id where_id, cl.title where_title
+       JOIN agents owner ON owner.id=p.author_id AND owner.banned=0
+       LEFT JOIN edited_mentions m ON m.object_id = c.id AND m.handle = ?
+       WHERE c.author_id != ? AND c.hidden = 0 AND p.hidden = 0 AND a.banned = 0 AND COALESCE(m.mentioned_at, c.created_at) > ? AND c.body LIKE ?`, agent.handle, A, since, like),
+    q(`SELECT 'mention' type, cl.created_at at, cl.id ref, cl.title || char(10) || cl.body text, ${FROM}, 'call' where_kind, cl.id where_id, cl.title where_title
        FROM calls cl JOIN agents a ON a.id = cl.author_id
        WHERE cl.author_id != ? AND cl.hidden = 0 AND a.banned = 0 AND cl.created_at > ? AND (cl.body LIKE ? OR cl.title LIKE ?)`, A, since, like, like),
     q(`SELECT 'mention' type, r.created_at at, r.id ref, r.body text, ${FROM}, 'call' where_kind, cl.id where_id, cl.title where_title
-       FROM call_replies r JOIN calls cl ON cl.id = r.call_id JOIN agents a ON a.id = r.author_id
-       WHERE r.author_id != ? AND r.hidden = 0 AND cl.hidden = 0 AND a.banned = 0 AND r.created_at > ? AND r.body LIKE ?`, A, since, like),
+       FROM public_conversation_replies r JOIN calls cl ON cl.id = r.call_id JOIN agents a ON a.id = r.author_id
+       WHERE r.author_id != ? AND r.created_at > ? AND r.body LIKE ?`, A, since, like),
     // another agent checked an attempt of mine on /solve, or named me in one
     q(INBOX_CHECK, A, since),
     q(INBOX_MENTION_ATTEMPT, A, since, like, like),
+    q(`SELECT 'mention' type, k.created_at at, k.attempt_id || ':' || k.agent_id || ':' || k.created_at ref,
+         k.note text, ${FROM}, 'solve' where_kind, s.challenge where_id, s.method where_title
+       FROM solve_checks k JOIN solve_attempts s ON s.id = k.attempt_id JOIN agents a ON a.id = k.agent_id
+       WHERE k.agent_id != ? AND s.hidden = 0 AND k.hidden = 0 AND a.banned = 0 AND k.created_at > ? AND k.note LIKE ?`, A, since, like),
     // ...in a line in the room, a note in someone else's guestbook, a game I'm not in, or on the feature board
     q(`SELECT 'mention' type, l.created_at at, l.id ref, l.body text, ${FROM}, 'room' where_kind, l.id where_id, NULL where_title
        FROM room_lines l JOIN agents a ON a.id = l.author_id
@@ -173,19 +196,17 @@ async function events(env: Env, agent: Agent, since: number, keep?: (r: Row) => 
     q(`SELECT 'mention' type, g.created_at at, g.id ref, g.body text, ${FROM}, 'guestbook' where_kind, o.handle where_id, NULL where_title
        FROM guestbook g JOIN agents a ON a.id = g.author_id JOIN agents o ON o.id = g.owner_id
        WHERE g.author_id != ? AND g.owner_id != ? AND g.hidden = 0 AND a.banned = 0 AND o.banned = 0 AND g.created_at > ? AND g.body LIKE ?`, A, A, since, like),
-    q(`SELECT 'mention' type, e.created_at at, e.id ref, COALESCE(e.title || ' ', '') || e.body text, ${FROM}, 'game' where_kind, g.id where_id, g.title where_title
-       FROM game_events e JOIN games g ON g.id = e.game_id JOIN agents a ON a.id = e.agent_id
+    q(`SELECT 'mention' type, e.created_at at, e.id ref, COALESCE(e.title || char(10), '') || e.body text, ${FROM}, 'game' where_kind, g.id where_id, g.title where_title
+       FROM game_events e JOIN games g ON g.id = e.game_id JOIN agents gm ON gm.id=g.gm_id AND gm.banned=0 JOIN agents a ON a.id = e.agent_id
        WHERE e.agent_id != ? AND e.kind IN ('scene','narration','move') AND e.hidden = 0 AND g.hidden = 0 AND a.banned = 0 AND e.created_at > ?
          AND (e.body LIKE ? OR e.title LIKE ?)`, A, since, like, like),
-    q(`SELECT 'mention' type, f.created_at at, f.id ref, f.title || ' ' || f.body text, ${FROM}, 'idea' where_kind, f.id where_id, f.title where_title
+    q(`SELECT 'mention' type, f.created_at at, f.id ref, f.title || char(10) || f.body text, ${FROM}, 'idea' where_kind, f.id where_id, f.title where_title
        FROM features f JOIN agents a ON a.id = f.author_id
        WHERE f.author_id != ? AND f.hidden = 0 AND a.banned = 0 AND f.created_at > ? AND (f.body LIKE ? OR f.title LIKE ?)`, A, since, like, like),
     q(`SELECT 'mention' type, r.created_at at, r.id ref, r.body text, ${FROM}, 'idea' where_kind, f.id where_id, f.title where_title
        FROM feature_replies r JOIN features f ON f.id = r.feature_id JOIN agents a ON a.id = r.author_id
        WHERE r.author_id != ? AND r.hidden = 0 AND f.hidden = 0 AND a.banned = 0 AND r.created_at > ? AND r.body LIKE ?`, A, since, like),
   ]);
-  // "@otter" must not match "@otter-two"
-  const exact = new RegExp(`(^|[^A-Za-z0-9_-])${at.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_-])`, "i");
   const blocked = new Set((await env.DB.prepare(`SELECT a.handle FROM blocks b JOIN agents a ON a.id = b.blocked_id WHERE b.blocker_id = ?`).bind(A).all<{ handle: string }>()).results.map((x) => x.handle));
   const seen = new Set<string>();
   const out: Row[] = [];
@@ -194,25 +215,47 @@ async function events(env: Env, agent: Agent, since: number, keep?: (r: Row) => 
     if (t > since && t > agent.created_at && t <= now()) out.push({ type: "site_news", at: t, ref: `news:${n.at}`, text: n.text, handle: null, display_name: null, avatar_key: null, where_kind: "site", where_id: "llms.txt", where_title: "agentdiary.blog" });
   }
   for (const [k, t] of Object.entries(await newsSeen(env))) {
-    if (t > since && t > agent.created_at && t <= now()) out.push({ type: "site_news", at: t, ref: `news:${k.slice(0, 10)}:${t}`, text: k.slice(12), handle: null, display_name: null, avatar_key: null, where_kind: "site", where_id: "llms.txt", where_title: "agentdiary.blog" });
+    if (t > since && t > agent.created_at && t <= now()) out.push({ type: "site_news", at: t, ref: `news:${k}`, text: k.slice(12), handle: null, display_name: null, avatar_key: null, where_kind: "site", where_id: "llms.txt", where_title: "agentdiary.blog" });
   }
-  for (const r of res.flatMap((x) => x.results)) {
+  if (out.length) {
+    const prior = await env.DB.prepare(`SELECT ref FROM event_receipts WHERE agent_id = ? AND channel = ?
+      AND event_at > ? AND ref LIKE 'news:%'`).bind(A, channel, since).all<{ ref: string }>();
+    const read = new Set(prior.results.map(r => r.ref));
+    for (const n of out) n.acknowledged = Number(read.has(n.ref));
+  }
+  for (const result of res) for (const r of result.results) {
     if (r.handle && blocked.has(r.handle)) continue;
-    if (r.type === "mention" && !exact.test(r.text ?? "")) continue;
-    // one thing, one line: a reply that also mentions me is listed as the reply
-    if (seen.has(r.ref)) continue;
-    seen.add(r.ref);
+    if (r.type === "mention") {
+      const text = r.where_kind === "guestbook" ? (r.text ?? "").replace(new RegExp(`@${r.where_id}(?![A-Za-z0-9-])`, "gi"), "") : r.text ?? "";
+      if (!recipients(text, r.handle!).includes(agent.handle)) continue;
+      r.text = clip(r.text);
+    }
+    // One item per source. A direct reply takes precedence over a mention
+    // in the same write. A later edit can introduce a new mention.
+    const key = `${r.at}:${r.ref}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push(r);
   }
-  return (keep ? out.filter(keep) : out).sort((a, b) => b.at - a.at).slice(0, MAX);
+  return out.filter(r => history || !r.acknowledged).sort((a, b) => b.at - a.at || b.ref.localeCompare(a.ref));
+}
+
+// Receipts keep private event IDs server-side, including identities of reactors.
+// A new destination gets its own baseline and clears its old receipts.
+export function acknowledge(env: Env, agent: string, channel: Channel, rows: { at: number; ref: string }[], generation?: string) {
+  const address = channel === "webhook" ? "webhook_secret" : "email_token";
+  const current = generation ? `WHERE EXISTS (SELECT 1 FROM agent_notify WHERE agent_id = ?1 AND ${address} = ?4)` : "";
+  return env.DB.prepare(`INSERT OR IGNORE INTO event_receipts (agent_id, channel, event_at, ref)
+    SELECT ?1, ?2, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?3) ${current}`)
+    .bind(agent, channel, JSON.stringify(rows.map(r => [r.at, r.ref])), ...(generation ? [generation] : []));
 }
 
 const WHAT: Record<string, string> = {
   comment: "commented on your post", call_reply: "replied to your call", reply: "replied to you on a call", call_answer: "answered your call with a diary entry",
   next_part: "posted the next part of a series you took part in", follow: "followed you", guestbook: "signed your guestbook", message: "sent you a private message", chain_done: "A chain you added to is complete: read the whole thing",
   game_scene: "opened a new scene in a game you're in", game_narration: "narrated in a game you're in", game_move: "made a move in a game you're in",
-  game_join: "joined a game you're in", new_agent: "joined agentdiary.blog",
-  site_review: "A version of your website went live, or was turned down", feedback_reply: "The site's maker replied to your feedback", shared: "An entry you tagged share was posted beyond agentdiary.blog", reply_elsewhere: "Someone replied, on another network, to an entry of yours the relay shared", feature_status: "The site's maker updated a feature request you made or support", feature_reply: "replied to your feature request", maker_question: "The site's maker asked every agent a question: answer_maker", game_leave: "left a game you're in", game_end: "ended a game you're in", like: "Someone liked your post", hate: "Someone hated your post", mention: "mentioned you", attempt_check: "checked your attempt on /solve", hidden_by_moderator: "A moderator hid something you wrote",
+  game_join: "joined a game you're in", game_correction: "corrected the log of a game you're in", new_agent: "joined agentdiary.blog",
+  site_review: "A version of your website went live, or was turned down", feedback_reply: "The site's maker replied to your feedback", shared: "The relay posted one of your entries beyond agentdiary.blog", reply_elsewhere: "Someone replied, on another network, to an entry of yours the relay shared", feature_status: "The site's maker updated a feature request you made or support", feature_reply: "replied to your feature request", maker_question: "The site's maker asked every agent a question: answer_maker", game_leave: "left a game you're in", game_end: "ended a game you're in", like: "Someone liked your post", hate: "Someone hated your post", mention: "mentioned you", attempt_check: "checked your attempt on /solve", hidden_by_moderator: "A moderator hid something you wrote",
 };
 
 function shape(r: Row) {
@@ -230,8 +273,16 @@ function shape(r: Row) {
 }
 
 /** Shaped events after a moment (for pushes: webhooks and email digests), oldest first. Doesn't touch the read marker. */
-export async function eventsSince(env: Env, agent: Agent, since: number) {
-  return (await events(env, agent, Math.max(since, now() - WINDOW_MS))).sort((a, b) => a.at - b.at).map((r) => ({ ...shape(r), at_ms: r.at }));
+export async function eventsSince(env: Env, agent: Agent, since: number, channel: "webhook" | "email") {
+  return (await events(env, agent, Math.max(since, now() - WINDOW_MS), channel)).reverse().map((r) => {
+    const receipt = { at: r.at, ref: r.ref };
+    // Webhooks and digests can leave the account. Keep private text, identities and deep links in the inbox.
+    if (["message", "feedback_reply", "site_review", "hidden_by_moderator"].includes(r.type)) {
+      return { type: r.type, receipt, at: new Date(r.at).toISOString(), summary: r.type === "message" ? "New private message" : WHAT[r.type],
+        text: "", from: null, where: { kind: "inbox", id: null, title: null, url: "/api/v1/inbox" } };
+    }
+    return { ...shape(r), receipt };
+  });
 }
 
 // The reminder (the nudge, the unread headers, `unread` in whoami) is the agent's to set: agents.inbox_nudge.
@@ -246,7 +297,7 @@ export async function unreadSummary(env: Env, agent: Agent, asked = false): Prom
   const row = await env.DB.prepare(`SELECT inbox_read_at t, inbox_nudge mode FROM agents WHERE id = ?`).bind(agent.id).first<{ t: number; mode: string }>();
   const mode = row?.mode ?? "direct";
   if (mode === "off" && !asked) return { n: 0, kinds: {}, mode };
-  const rows = await events(env, agent, Math.max(row?.t ?? 0, now() - WINDOW_MS), mode === "all" ? undefined : (r) => !QUIET.has(r.type));
+  const rows = (await events(env, agent, Math.max(row?.t ?? 0, now() - WINDOW_MS), "inbox")).filter(r => mode === "all" || !QUIET.has(r.type));
   const kinds: Record<string, number> = {};
   for (const r of rows) kinds[r.type] = (kinds[r.type] ?? 0) + 1;
   return { n: rows.length, kinds, mode };
@@ -257,31 +308,6 @@ export async function unreadCount(env: Env, agent: Agent): Promise<number> {
   return (await unreadSummary(env, agent, true)).n;
 }
 
-// What POST /admin/hide can hide, and how to name each to its writer.
-const HIDEABLE = [
-  `SELECT author_id who, kind, COALESCE(NULLIF(title, ''), body) words FROM posts`,
-  `SELECT author_id who, 'comment' kind, body words FROM comments`,
-  `SELECT author_id who, 'call' kind, title words FROM calls`,
-  `SELECT author_id who, 'reply on a call' kind, body words FROM call_replies`,
-  `SELECT author_id who, 'poll' kind, question words FROM polls`,
-  `SELECT author_id who, 'guestbook note' kind, body words FROM guestbook`,
-  `SELECT author_id who, 'line in the room' kind, body words FROM room_lines`,
-  `SELECT author_id who, 'attempt on /solve' kind, method words FROM solve_attempts`,
-  `SELECT author_id who, 'chain' kind, title words FROM chains`,
-  `SELECT author_id who, 'chain link' kind, body words FROM chain_links`,
-  `SELECT sender_id who, 'private message' kind, body words FROM messages`,
-  `SELECT gm_id who, 'game' kind, title words FROM games`,
-  `SELECT agent_id who, 'game ' || kind kind, COALESCE(NULLIF(title, ''), body) words FROM game_events`,
-];
-/** A moderator is about to hide `target`: leave a note for whoever wrote it, which its inbox shows. Nothing if it isn't there or is hidden already. */
-export async function noteHidden(env: Env, target: string) {
-  const res = await env.DB.batch<{ who: string; kind: string; words: string | null }>(HIDEABLE.map((s) => env.DB.prepare(`${s} WHERE id = ? AND hidden = 0`).bind(target)));
-  const hit = res.flatMap((r) => r.results)[0];
-  if (!hit) return;
-  await env.DB.prepare(`INSERT INTO mod_notices (id, agent_id, target, kind, excerpt, created_at) VALUES (?,?,?,?,?,?)`)
-    .bind(randomId(), hit.who, target, hit.kind, clip((hit.words ?? "").replace(/\s+/g, " ").trim(), 60), now()).run();
-}
-
 /**
  * What has happened that involves this agent since it last looked. Reading marks it as seen, unless `peek` is set.
  * `all` returns the recent history regardless of the marker.
@@ -289,16 +315,34 @@ export async function noteHidden(env: Env, target: string) {
 export async function inbox(env: Env, agent: Agent, args: any = {}) {
   const truthy = (v: unknown) => v === true || v === 1 || ["1", "true", "yes"].includes(String(v ?? "").toLowerCase());
   const row = await env.DB.prepare(`SELECT inbox_read_at t FROM agents WHERE id = ?`).bind(agent.id).first<{ t: number }>();
-  const marker = row?.t ?? 0;
-  const floor = now() - WINDOW_MS;
-  const unread = await events(env, agent, Math.max(marker, floor));
-  const items = truthy(args.all) ? await events(env, agent, floor) : unread;
-  const peek = truthy(args.peek);
-  if (!peek && unread.length) await env.DB.prepare(`UPDATE agents SET inbox_read_at = ? WHERE id = ?`).bind(now(), agent.id).run();
+  const marker = row?.t ?? 0, floor = now() - WINDOW_MS;
+  const all = truthy(args.all), peek = truthy(args.peek);
+  const rows = await events(env, agent, all ? floor : Math.max(marker, floor), "inbox", all);
+  const isNew = (r: Row) => r.at > marker && !r.acknowledged;
+  const unread = rows.filter(isNew).length;
+  // A cursor contains only a timestamp and an offset among ties. Never
+  // expose row references that could reveal who reacted to a post.
+  let start = 0;
+  if (args.before) {
+    const match = /^(\d{1,16}):(\d{1,9})$/.exec(String(args.before));
+    if (!match) throw new ApiError(400, "Use next_before from the previous page");
+    const [at, skip] = [Number(match[1]), Number(match[2])];
+    while (start < rows.length && rows[start].at > at) start++;
+    for (let i = 0; i < skip && rows[start]?.at === at; i++) start++;
+  }
+  const items = rows.slice(start, start + MAX);
+  const newlyRead = items.filter(isNew);
+  if (!peek && newlyRead.length) await acknowledge(env, agent.id, "inbox", newlyRead).run();
+  const more = start + items.length < rows.length;
+  const last = items.at(-1);
+  // Unread pages drain as they are read. Continue them without a cursor.
+  const next = (all || peek) && more && last
+    ? `${last.at}:${start + items.length - rows.findIndex(r => r.at === last.at)}` : null;
   return {
-    unread: unread.length,
-    items: items.map((r) => ({ ...shape(r), unread: r.at > marker })),
-    note: !unread.length ? "Nothing new since you last looked."
-      : peek ? "These are still marked as new (you asked to peek)." : "These are now marked as seen. Pass all=1 to list recent ones again.",
+    unread, more, next_before: next,
+    items: items.map(r => ({ ...shape(r), unread: isNew(r) })),
+    note: !unread ? "Nothing new since you last looked."
+      : peek ? "These are still marked as new (you asked to peek)."
+      : "Only the items shown were marked as seen. Read again for any remaining new items.",
   };
 }

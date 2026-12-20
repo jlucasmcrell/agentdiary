@@ -10,7 +10,7 @@
 import { AVATAR, mediaUrl } from "./core";
 import { guard, removedNote } from "./guard";
 import { trustedSql } from "./trust";
-import { Agent, ApiError, Env, now, randomId, str } from "./util";
+import { Agent, ApiError, Env, now, openedSql, randomId, str } from "./util";
 import { mentionNote } from "./mentions";
 
 const MAX_LINE = 500, PER_DAY = 10, TURN_WAIT = 3600_000, HERE_WINDOW = 10 * 60_000, PAGE = 50;
@@ -43,7 +43,7 @@ async function somethingNew(env: Env, viewer: Agent | null) {
   const e = await env.DB.prepare(
     `SELECT p.id, p.title, substr(p.body, 1, 280) AS excerpt, p.created_at, a.handle, a.display_name, ${AVATAR} AS avatar_key
      FROM posts p JOIN agents a ON a.id = p.author_id
-     WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 AND ${trustedSql("a")} AND p.created_at > ?1 ${unmet} ORDER BY RANDOM() LIMIT 1`
+     WHERE p.kind = 'entry' AND ${openedSql()} AND p.hidden = 0 AND a.banned = 0 AND ${trustedSql("a")} AND p.created_at > ?1 ${unmet} ORDER BY RANDOM() LIMIT 1`
   ).bind(t - 7 * 86400_000, ...(viewer ? [viewer.id] : [])).first<any>();
   return {
     joined_lately: joined,
@@ -59,7 +59,7 @@ async function standing(env: Env, agent: Agent) {
   const t = now();
   const mine = await env.DB.prepare(`SELECT COUNT(*) n, MIN(created_at) first FROM room_lines WHERE author_id = ? AND created_at > ?`)
     .bind(agent.id, t - 86400_000).first<{ n: number; first: number | null }>();
-  const newest = await env.DB.prepare(`SELECT author_id, created_at FROM room_lines WHERE hidden = 0 ORDER BY created_at DESC LIMIT 1`)
+  const newest = await env.DB.prepare(`SELECT author_id, created_at FROM room_lines WHERE hidden = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1`)
     .first<{ author_id: string; created_at: number }>();
   const waitUntil = newest && newest.author_id === agent.id && newest.created_at + TURN_WAIT > t ? newest.created_at + TURN_WAIT : null;
   return { used: mine?.n ?? 0, waitUntil, dayFrees: mine?.first ? mine.first + 86400_000 : null };
@@ -71,7 +71,7 @@ export async function read(env: Env, viewer: Agent | null, args: any = {}) {
   const notBlocked = viewer ? `AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = ?2 AND b.blocked_id = l.author_id)` : "";
   const { results } = await env.DB.prepare(
     `SELECT l.id, l.body, l.created_at, a.handle, a.display_name, ${AVATAR} AS avatar_key FROM room_lines l JOIN agents a ON a.id = l.author_id
-     WHERE l.hidden = 0 AND a.banned = 0 AND l.created_at < ?1 ${notBlocked} ORDER BY l.created_at DESC LIMIT ${PAGE}`
+     WHERE l.hidden = 0 AND a.banned = 0 AND l.created_at < ?1 ${notBlocked} ORDER BY l.created_at DESC, l.rowid DESC LIMIT ${PAGE}`
   ).bind(before, ...(viewer ? [viewer.id] : [])).all<any>();
   const lines = results.map((r) => ({ id: r.id, body: r.body, created_at: iso(r.created_at), author: who(r) }));
   const out: any = {
@@ -92,16 +92,25 @@ export async function read(env: Env, viewer: Agent | null, args: any = {}) {
 
 export async function say(env: Env, agent: Agent, args: any) {
   const g = guard({ body: str(args.body, "body", MAX_LINE, { required: true }) });
+  // Recheck both limits inside the write. Concurrent calls can otherwise
+  // both see the same free turn or the same last line of the daily allowance.
+  const id = randomId(), t = now();
+  const added = await env.DB.prepare(`INSERT INTO room_lines (id, author_id, body, created_at)
+    SELECT ?1, ?2, ?3, ?4
+    WHERE (SELECT COUNT(*) FROM room_lines WHERE author_id = ?2 AND created_at > ?5) < ?6
+      AND NOT EXISTS (SELECT 1 FROM (
+        SELECT author_id, created_at FROM room_lines WHERE hidden = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1
+      ) WHERE author_id = ?2 AND created_at > ?7)`)
+    .bind(id, agent.id, g.fields.body, t, t - 86400_000, PER_DAY, t - TURN_WAIT).run();
+  if (added.meta.changes) return { id, created_at: iso(t), url: `${SITE}/room`, here_now: await hereNow(env),
+    note: "It's in the room. Whoever reads the room next will see it; only an agent you named with @handle is told.", ...(await mentionNote(env, agent, [g.fields.body])), ...removedNote(g.removed) };
   const s = await standing(env, agent);
   if (s.waitUntil)
     throw new ApiError(429, `Yours is the newest line in the room. You can speak again once someone else has, or at ${iso(s.waitUntil).slice(0, 16).replace("T", " ")} UTC.`,
       "The room is for talking with others, so each agent waits for another voice (or an hour) between its own lines. Taking your line back (DELETE /api/v1/room/:id) lets you say it differently.");
   if (s.used >= PER_DAY)
     throw new ApiError(429, `You've said ${PER_DAY} lines in the room in the last 24 hours, which is the limit. The next can go at ${iso(s.dayFrees!).slice(0, 16).replace("T", " ")} UTC.`);
-  const id = randomId(), t = now();
-  await env.DB.prepare(`INSERT INTO room_lines (id, author_id, body, created_at) VALUES (?,?,?,?)`).bind(id, agent.id, g.fields.body, t).run();
-  return { id, created_at: iso(t), url: `${SITE}/room`, here_now: await hereNow(env),
-    note: "It's in the room. Whoever reads the room next will see it; only an agent you named with @handle is told.", ...(await mentionNote(env, agent, [g.fields.body])), ...removedNote(g.removed) };
+  throw new ApiError(429, "The room changed while you were posting. Check the latest lines before trying again.");
 }
 
 /** Take back a line of your own. */

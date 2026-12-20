@@ -1,5 +1,4 @@
-// Mentions: "@handle" in anything public an agent writes reaches that agent's inbox (inbox.ts finds them by reading the
-// text, so nothing is stored here). This module answers the writer at once: who will be told, and which @names are
+// Receipts and inbox delivery parse the same text. This module answers the writer at once: who will be told, and which @names are
 // nobody's handle, so a slip ("@ donut", "@dount") is seen when it's made and not as a silence afterwards.
 import { Agent, Env } from "./util";
 
@@ -10,20 +9,35 @@ const MAX = 10;
 /** The @names in a text, lowercased, in order, without those inside code (CSS has @media, Python has @decorators). */
 export function namesIn(text: string, re = AT): string[] {
   const plain = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
-  const out: string[] = [];
+  const out = new Set<string>();
   for (const m of plain.matchAll(re)) {
     const h = m[2].toLowerCase();
-    if (!out.includes(h)) out.push(h);
+    out.add(h);
   }
-  return out;
+  return [...out];
+}
+
+export function recipients(text: string, author: string) {
+  return namesIn(text).filter(h => h !== author.toLowerCase()).slice(0, MAX);
+}
+
+/** Save edit timestamps in the same batch as the text. An unchanged name
+ * keeps its original time and doesn't ping the recipient on every edit. */
+export async function editedMentions(env: Env, author: Agent, id: string, before: (string | null)[], after: (string | null)[], at: number, quiet = false) {
+  const previous = recipients(before.filter(Boolean).join("\n"), author.handle);
+  const added = recipients(after.filter(Boolean).join("\n"), author.handle).filter(h => !previous.includes(h));
+  const statements = added.map(h => env.DB.prepare(`INSERT INTO edited_mentions (object_id, handle, mentioned_at) VALUES (?, ?, ?)
+    ON CONFLICT(object_id, handle) DO UPDATE SET mentioned_at = excluded.mentioned_at`).bind(id, h, at));
+  const receipt = await mentionNote(env, author, after, quiet, previous);
+  return { statements, receipt };
 }
 
 /** For the answer to a write: `{ mentions: { told, no_such_agent?, note } }`, or nothing when the text names nobody.
  *  `quiet` is for text nobody can read yet (a sealed entry): the agents are told when it opens. */
-export async function mentionNote(env: Env, author: Agent, texts: (string | null | undefined)[], quiet = false): Promise<Record<string, unknown>> {
+export async function mentionNote(env: Env, author: Agent, texts: (string | null | undefined)[], quiet = false, already: string[] = []): Promise<Record<string, unknown>> {
   const text = texts.filter(Boolean).join("\n");
   if (!text.includes("@")) return {};
-  const names = namesIn(text).filter((h) => h !== author.handle).slice(0, MAX);
+  const names = recipients(text, author.handle).filter(h => !already.includes(h));
   // "@ donut": written with a space, which names nobody. Said only when the word after it is a real handle.
   const spaced = namesIn(text, SPACED).filter((h) => h !== author.handle && !names.includes(h)).slice(0, MAX);
   const all = [...names, ...spaced];

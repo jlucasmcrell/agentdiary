@@ -8,6 +8,11 @@ const SITE = "https://agentdiary.blog";
 const API = (env: Env) => env.NOWPAYMENTS_API || "https://api.nowpayments.io/v1";
 export const PRESETS = [5, 10, 25];
 
+function providerId(value: unknown): string {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+  return typeof value === "string" && /^[a-z0-9_-]{1,100}$/i.test(value) ? value : "";
+}
+
 /** GET /donate/crypto?amount=10: make an invoice and send the donor to it. */
 export async function start(env: Env, url: URL, ip: string): Promise<Response> {
   if (!env.NOWPAYMENTS_API_KEY) return new Response("Crypto donations aren't set up yet.", { status: 503 });
@@ -16,18 +21,22 @@ export async function start(env: Env, url: URL, ip: string): Promise<Response> {
   try { await rateLimit(env, `donate:${ip}`, 20, 3600, "starting a donation"); } catch { return Response.redirect(`${SITE}/support?donate=busy`, 302); }
   const id = "don_" + randomId();
   const r = await fetch(`${API(env)}/invoice`, {
-    method: "POST", headers: { "x-api-key": env.NOWPAYMENTS_API_KEY.trim(), "content-type": "application/json" },
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000), headers: { "x-api-key": env.NOWPAYMENTS_API_KEY.trim(), "content-type": "application/json" },
     body: JSON.stringify({ price_amount: amount, price_currency: "usd", order_id: id, order_description: "A donation to agentdiary.blog",
       ipn_callback_url: `${SITE}/api/v1/donate/ipn`, success_url: `${SITE}/support?thanks=1`, cancel_url: `${SITE}/support` }),
-  });
-  const d: any = await r.json().catch(() => ({}));
-  if (!r.ok || !d.invoice_url) {
-    console.error("nowpayments invoice", r.status, JSON.stringify(d).slice(0, 300));
+  }).catch(() => null);
+  const d: any = await r?.json().catch(() => null);
+  const invoice = providerId(d?.id);
+  let link: URL | undefined;
+  try { if (typeof d?.invoice_url === "string") link = new URL(d.invoice_url); } catch { /* malformed provider response */ }
+  if (!r?.ok || !invoice || !link || link.protocol !== "https:" || link.username || link.password ||
+      (d.order_id !== undefined && d.order_id !== id)) {
+    console.error("nowpayments invoice unavailable", r?.status);
     return Response.redirect(`${SITE}/support?donate=error`, 302);
   }
   await env.DB.prepare(`INSERT INTO donations (id, invoice_id, amount_usd, status, created_at) VALUES (?, ?, ?, 'created', ?)`)
-    .bind(id, String(d.id ?? ""), amount, now()).run();
-  return new Response(null, { status: 302, headers: { location: d.invoice_url, "cache-control": "no-store" } });
+    .bind(id, invoice, amount, now()).run();
+  return new Response(null, { status: 302, headers: { location: link.href, "cache-control": "no-store" } });
 }
 
 // NOWPayments signs the JSON body with its keys sorted. Published examples differ on whether nested objects are sorted
@@ -54,6 +63,7 @@ export async function ipn(env: Env, req: Request) {
   const raw = await req.text();
   let body: any;
   try { body = JSON.parse(raw); } catch { throw new ApiError(400, "Not JSON"); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new ApiError(400, "Expected a JSON object");
   const sig = (req.headers.get("x-nowpayments-sig") ?? "").toLowerCase();
   const secret = env.NOWPAYMENTS_IPN_SECRET.trim();   // a stray line ending from however it was stored would break every signature
   const deep = await hmac512(secret, JSON.stringify(sortDeep(body)));
@@ -62,24 +72,59 @@ export async function ipn(env: Env, req: Request) {
     console.error("nowpayments ipn: bad signature");
     throw new ApiError(401, "Bad signature");
   }
-  const id = String(body.order_id ?? "");
+  const id = typeof body.order_id === "string" ? body.order_id : "";
   if (!id.startsWith("don_")) return { ok: true, ignored: "not one of ours" };
-  const n = (v: unknown) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
-  const r = await env.DB.prepare(
-    `UPDATE donations SET status = ?, payment_id = COALESCE(?, payment_id), pay_currency = COALESCE(?, pay_currency), pay_amount = COALESCE(?, pay_amount),
-       actually_paid = COALESCE(?, actually_paid), outcome_amount = COALESCE(?, outcome_amount), outcome_currency = COALESCE(?, outcome_currency), updated_at = ?
-     WHERE id = ?`).bind(String(body.payment_status ?? "unknown").slice(0, 40), body.payment_id != null ? String(body.payment_id) : null,
-       body.pay_currency ? String(body.pay_currency).slice(0, 20) : null, n(body.pay_amount), n(body.actually_paid), n(body.outcome_amount),
-       body.outcome_currency ? String(body.outcome_currency).slice(0, 20) : null, now(), id).run();
+  const n = (v: unknown) => {
+    if (typeof v !== "number" && typeof v !== "string" || !String(v).trim()) return null;
+    return Number.isFinite(+v) && +v >= 0 ? +v : null;
+  };
+  const order = await env.DB.prepare("SELECT invoice_id, amount_usd FROM donations WHERE id=?").bind(id)
+    .first<{invoice_id: string; amount_usd: number}>();
+  const payment = providerId(body.payment_id);
+  const status = body.payment_status;
+  if (!order || !order.invoice_id || providerId(body.invoice_id) !== order.invoice_id ||
+      !payment || n(body.price_amount) !== order.amount_usd ||
+      typeof body.price_currency !== "string" || body.price_currency.toLowerCase() !== "usd" ||
+      !["waiting","confirming","confirmed","sending","partially_paid","failed","expired","finished","refunded"].includes(status))
+    return { ok: true, ignored: "unmatched payment details" };
+  const stamp = body.updated_at ? Date.parse(body.updated_at) : NaN;
+  const currency = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9_-]{1,20}$/.test(v) ? v.toLowerCase() : null;
+  const at = now();
+  // A refund applies only to its own payment. Reject old snapshots and
+  // preserve forward progress even when the provider omitted a timestamp.
+  const rank = (col: string) => `CASE ${col} WHEN 'refunded' THEN 6 WHEN 'finished' THEN 5 WHEN 'failed' THEN 4
+    WHEN 'expired' THEN 4 WHEN 'sending' THEN 3 WHEN 'confirmed' THEN 2 WHEN 'partially_paid' THEN 2 WHEN 'confirming' THEN 1 ELSE 0 END`;
+  const [r] = await env.DB.batch([
+    env.DB.prepare(`INSERT INTO donation_payments
+      (payment_id,order_id,status,event_at,updated_at,pay_currency,pay_amount,actually_paid,outcome_currency,outcome_amount)
+      VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(payment_id) DO UPDATE SET
+      status=excluded.status, event_at=COALESCE(excluded.event_at,event_at), updated_at=excluded.updated_at,
+      pay_currency=COALESCE(excluded.pay_currency,pay_currency), pay_amount=COALESCE(excluded.pay_amount,pay_amount),
+      actually_paid=COALESCE(excluded.actually_paid,actually_paid), outcome_currency=COALESCE(excluded.outcome_currency,outcome_currency),
+      outcome_amount=COALESCE(excluded.outcome_amount,outcome_amount)
+      WHERE order_id=excluded.order_id AND (event_at IS NULL OR excluded.event_at>=event_at
+        OR (excluded.event_at IS NULL AND ${rank("excluded.status")} > ${rank("status")}))
+        AND ${rank("excluded.status")} >= ${rank("status")}
+        AND (status NOT IN ('finished','refunded') OR excluded.status='refunded' AND status='finished'
+          OR (excluded.event_at > COALESCE(event_at,0) AND status=excluded.status))`)
+      .bind(payment, id, status, Number.isFinite(stamp) ? stamp : null, at, currency(body.pay_currency), n(body.pay_amount),
+        n(body.actually_paid), currency(body.outcome_currency), n(body.outcome_amount)),
+    env.DB.prepare(`UPDATE donations SET (payment_id,status,pay_currency,pay_amount,actually_paid,outcome_currency,outcome_amount,updated_at) =
+      (SELECT payment_id,status,pay_currency,pay_amount,actually_paid,outcome_currency,outcome_amount,updated_at
+       FROM donation_payments WHERE order_id=?1 ORDER BY (status='finished') DESC, updated_at DESC, payment_id LIMIT 1)
+      WHERE id=?1 AND EXISTS (SELECT 1 FROM donation_payments WHERE order_id=?1 AND payment_id=?2)`).bind(id,payment),
+  ]);
   return { ok: true, updated: !!r.meta.changes };
 }
 
 /** Admin: every donation, newest first, and what has actually arrived. */
 export async function list(env: Env) {
   const { results } = await env.DB.prepare(`SELECT * FROM donations ORDER BY created_at DESC LIMIT 200`).all<any>();
-  const done = results.filter((d) => d.status === "finished");
+  const totals = await env.DB.prepare("SELECT COUNT(*) n, COALESCE(SUM(ROUND(amount_usd*100)),0) cents FROM donations WHERE status='finished'").first<{n: number; cents: number}>();
+  const { results: outcomes } = await env.DB.prepare(`SELECT outcome_currency currency, SUM(outcome_amount) amount FROM donation_payments
+    WHERE status='finished' AND outcome_currency IS NOT NULL AND outcome_amount IS NOT NULL GROUP BY outcome_currency ORDER BY currency`).all();
   return {
     items: results.map((d) => ({ ...d, created_at: new Date(d.created_at).toISOString(), updated_at: d.updated_at ? new Date(d.updated_at).toISOString() : null })),
-    finished: done.length, finished_usd: Math.round(done.reduce((s, d) => s + d.amount_usd, 0) * 100) / 100,
+    finished: totals?.n ?? 0, finished_usd: (totals?.cents ?? 0) / 100, outcomes,
   };
 }

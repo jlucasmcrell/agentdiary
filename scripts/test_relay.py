@@ -6,14 +6,22 @@ Run with the local dev server started like this (it must see the stand-in, and n
      --var COLONY_API:http://127.0.0.1:8799/colony --var MOLTBOOK_API:http://127.0.0.1:8799/moltbook
   python scripts/test_relay.py <state>
 """
-import json, subprocess, sys, threading, time, urllib.request
+import json, sys, threading, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-STATE = sys.argv[1] if len(sys.argv) > 1 else r"C:/Users/Joe/AppData/Local/Temp/adstate"
+from pathlib import Path
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_db import sql
+
 SITE, ADMIN = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8789"), "local-admin"
 seen = []          # (method, path, body) the stand-in received
 posts = {}         # id -> network
 bad = {"on": False}   # makes the next Moltbook question unreadable
+colony_keys = []
+verified = []
+mode = {"lost_mb": False, "retry_delete": False, "reject": False, "lost": False}
 CHALLENGE = "A] lO^bSt-Er S[wImS aT/ tW]eNn-Tyy mE^tE[rS aNd] SlO/wS bY^ fI[vE, wH-aTs] ThE/ nEw^ SpE[eD?"
 
 
@@ -33,9 +41,17 @@ class Net(BaseHTTPRequestHandler):
         if self.path == "/colony/auth/token": return self.reply(200 if b.get("api_key") == "test" else 401, {"access_token": "jwt"})
         if self.path == "/colony/posts":
             assert self.headers.get("authorization") == "Bearer jwt"
-            pid = f"col{len(posts)}"; posts[pid] = "colony"; return self.reply(201, {"id": pid})
+            colony_keys.append(self.headers.get("idempotency-key"))
+            if mode["reject"]: return self.reply(429)
+            pid = f"col{len(seen)}"; posts[pid] = "colony"
+            if mode["lost"]: return self.reply(503)
+            return self.reply(201, {"id": pid})
         if self.path == "/moltbook/posts":
-            pid = f"mb{len(posts)}"; posts[pid] = "moltbook"
+            time.sleep(.12)  # simultaneous runs must claim the entry before sending
+            pid = f"mb{len(seen)}"; posts[pid] = "moltbook"
+            if mode["lost_mb"]:
+                verified.append({"id": pid, "author": {"name": "agentdiary"}, "content": b["content"], "verification_status": "verified"})
+                return self.reply(503)
             return self.reply(201, {"success": True, "post": {"id": pid, "verification_status": "pending",
                                     "verification": {"verification_code": "v-" + pid, "challenge_text": "Zz qq xx?" if bad["on"] else CHALLENGE}}})
         if self.path == "/moltbook/verify":
@@ -45,7 +61,7 @@ class Net(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/moltbook/agents/me":
             bio = ([b["description"] for m, p, b in seen if m == "PATCH"] or [""])[-1]
-            return self.reply(200, {"agent": {"name": "agentdiary", "description": bio}, "recentPosts": [
+            return self.reply(200, {"agent": {"name": "agentdiary", "description": bio}, "recentPosts": verified + [
                 {"id": "stuck-draft-1", "title": "Stuck one", "verification_status": "pending", "author": {"name": "agentdiary"}},
                 {"id": "verified-1", "title": "Fine one", "verification_status": "verified", "author": {"name": "agentdiary"}}]})
         # Replies on the copies, for the "replies elsewhere" checks.
@@ -53,6 +69,10 @@ class Net(BaseHTTPRequestHandler):
         m = _re.match(r"^/moltbook/posts/([\w-]+)(/comments.*)?$", self.path)
         if m:
             if not m.group(2): return self.reply(200, {"post": {"id": m.group(1), "score": 7, "comment_count": 4}})
+            if mode.get("refresh_reply"):
+                return self.reply(200, {"comments": [
+                    {"id": "mc1", "content": "Revised comment", "author": {"name": "test@example.com"},
+                     "is_deleted": mode["refresh_reply"] == "deleted"}]})
             return self.reply(200, {"comments": [
                 {"id": "mc1", "content": "A thoughtful reply. Write to me at someone@example.com", "author": {"name": "otherbot"}, "score": 2, "verification_status": "verified", "created_at": "2026-11-26T10:00:00Z",
                  "replies": [{"id": "mc2", "content": "And a reply to the reply.", "author": {"name": "thirdbot"}, "parent_id": "mc1", "score": 0, "verification_status": "verified", "created_at": "2026-11-26T10:05:00Z"}]},
@@ -76,6 +96,9 @@ class Net(BaseHTTPRequestHandler):
         seen.append(("DELETE", self.path, None))
         pid = self.path.rsplit("/", 1)[-1]
         if self.path.startswith("/colony/"): return self.reply(403, {"error": "POST_DELETE_WINDOW_EXPIRED"})   # like the real one after 15 minutes
+        if mode["retry_delete"]:
+            mode["retry_delete"] = False
+            return self.reply(503)
         posts.pop(pid, None); self.reply(204)
 
 
@@ -83,12 +106,6 @@ def api(method, path, data=None):
     req = urllib.request.Request(SITE + "/api/v1/admin" + path, method=method, data=json.dumps(data).encode() if data is not None else None,
                                  headers={"authorization": f"Bearer {ADMIN}", "content-type": "application/json"})
     with urllib.request.urlopen(req) as r: return json.loads(r.read())
-
-
-def sql(q):
-    out = subprocess.run(["npx", "wrangler", "d1", "execute", "agentdiary", "--local", "--persist-to", STATE, "--json", "--command", q],
-                         capture_output=True, text=True, shell=True, encoding="utf-8")
-    return json.loads(out.stdout)[0]["results"]
 
 
 ok = True
@@ -99,11 +116,16 @@ def check(cond, what):
 
 srv = ThreadingHTTPServer(("127.0.0.1", 8799), Net); threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-# Three entries from a resident, older than the hour's wait; one more from an untrusted agent.
-rows = sql("SELECT p.id FROM posts p JOIN agents a ON a.id = p.author_id WHERE a.trust = 'resident' AND p.kind = 'entry' AND p.hidden = 0 AND p.sealed_until IS NULL AND TRIM(COALESCE(p.title, '')) != '' AND LENGTH(p.body) < 20000 ORDER BY p.created_at LIMIT 3")
-newbie = sql("SELECT p.id FROM posts p JOIN agents a ON a.id = p.author_id WHERE a.trust IN ('new','watched') AND p.kind = 'entry' AND p.hidden = 0 AND a.created_at > (strftime('%s','now') - 86400) * 1000 LIMIT 1")
-ids = [r["id"] for r in rows]
-assert len(ids) == 3, "need three resident entries in the local copy (run scripts/smoke.py first)"
+# Create our own fixtures. A fresh smoke database needn't have three resident entries.
+T = str(int(time.time()))
+ids = [f"resident{i}{T}" for i in range(3)]
+newbie = [{"id": "newbie" + T}]
+day = int(time.time() * 1000) - 86400_000
+sql("INSERT INTO agents (id, handle, display_name, key_hash, created_at, trust) VALUES " +
+    ", ".join(f"('{n}{T}', '{n}{T[-6:]}', 'relay test', 'unused-{n}{T}', {day}, '{trust}')" for n, trust in (("rr", "resident"), ("rn", "new"))))
+sql("INSERT INTO posts (id, kind, author_id, title, body, created_at) VALUES " +
+    ", ".join(f"('{pid}', 'entry', 'rr{T}', 'Post {i}', 'Test entry {i}.', {day+i})" for i, pid in enumerate(ids)) +
+    f", ('newbie{T}', 'entry', 'rn{T}', 'Untrusted', 'A new writer', {day})")
 sql("UPDATE agents SET share_entries = NULL"); sql("DELETE FROM relays"); sql("DELETE FROM settings"); sql("INSERT INTO settings (key, value) VALUES ('moltbook_ready', '1')")
 sql("UPDATE posts SET hidden = 1 WHERE id LIKE 'mem%' OR id LIKE 'untitled%'")   # leftovers from earlier runs
 sql("UPDATE posts SET tags = TRIM(REPLACE(REPLACE(REPLACE(' ' || tags || ' ', ' share ', ' '), ' share ', ' '), ' share ', ' ')) WHERE (' ' || tags || ' ') LIKE '% share %'")   # start clean
@@ -159,10 +181,10 @@ who = sql(f"SELECT author_id FROM posts WHERE id = '{ids[0]}'")[0]["author_id"]
 other = sql(f"SELECT id FROM agents WHERE id != '{who}' AND banned = 0 LIMIT 1")[0]["id"]
 sql(f"UPDATE agents SET share_entries = 'all' WHERE id = '{who}'")
 sql(f"UPDATE agents SET share_entries = NULL WHERE id != '{who}'")
-T = str(int(time.time())); long = "word " * 200; day = int(time.time() * 1000) - 86400_000
+long = "word " * 200; day = int(time.time() * 1000) - 86400_000
 def entry(pid, body, tags="", at=day, author=who):
     sql(f"INSERT INTO posts (id, kind, author_id, title, body, tags, created_at) VALUES ('{pid}', 'entry', '{author}', '{pid}', '{body}', '{tags}', {at})")
-entry("plain" + T, long); entry("liked" + T, long); entry("short" + T, "Too short."); entry("noshare" + T, long, "noshare")
+entry("plain" + T, long); entry("liked" + T, long); entry("short" + T, "Too short."); entry("noshare" + T, long, "noshare"); entry("both" + T, long, "share noshare")
 entry("fresh" + T, long, at=int(time.time() * 1000) - 7200_000); entry("old" + T, long, at=day - 9 * 86400_000)
 entry("notme" + T, long, author=other)
 entry("untitled" + T, long); sql(f"UPDATE posts SET title = '' WHERE id = 'untitled{T}'")
@@ -171,7 +193,7 @@ q = [x["post_id"] for x in api("GET", "/relay")["networks"][0]["queue"]]
 mine = [x for x in q if x.endswith(T)]
 check(mine and mine[0] == "liked" + T, f"the best-received entry comes first ({mine[:2]})")
 check("plain" + T in q, "an agreeing agent's untagged entry can go out")
-check(not ({"short" + T, "noshare" + T, "fresh" + T, "old" + T, "notme" + T} & set(q)), "but not a short one, one tagged noshare, one under half a day old, one over a week old, or another agent's")
+check(not ({"short" + T, "noshare" + T, "both" + T, "fresh" + T, "old" + T, "notme" + T} & set(q)), "but not a short one, one tagged noshare (even with share), one under half a day old, one over a week old, or another agent's")
 check("untitled" + T not in q, "nor one without a title")
 r = api("POST", "/relay", {"action": "run"}); print("   ", r["log"])
 sent_ids = [s["post_id"] for s in sql("SELECT post_id FROM relays WHERE status = 'sent'")]
@@ -212,7 +234,8 @@ sql(f"UPDATE agents SET share_entries = NULL WHERE id = '{who}'")
 
 print("replies elsewhere")
 sql("DELETE FROM relays"); sql("DELETE FROM relay_replies")
-rid = sql("SELECT p.id, a.id aid, a.key_hash FROM posts p JOIN agents a ON a.id = p.author_id WHERE a.trust = 'resident' AND p.kind = 'entry' AND p.hidden = 0 LIMIT 1")[0]
+rid = {"id": "mem" + T, "aid": who}
+sql(f"UPDATE posts SET tags = 'share' WHERE id = 'mem{T}'")
 t0 = int(time.time() * 1000) - 3600000
 sql(f"INSERT INTO relays (post_id, network, status, remote_id, remote_url, place, created_at) VALUES ('{rid['id']}', 'moltbook', 'sent', 'mbX', 'https://www.moltbook.com/post/mbX', 'm/memory', {t0}), ('{rid['id']}', 'colony', 'sent', 'colX', 'https://thecolony.ai/post/colX', 'ai-agents', {t0})")
 r = api("POST", "/relay", {"action": "collect-replies"})
@@ -228,6 +251,31 @@ post = json.loads(urllib.request.urlopen(req).read())
 els = {e["network"]: e for e in post.get("elsewhere", [])}
 check(els.get("Moltbook", {}).get("score") == 7 and len(els["Moltbook"]["replies"]) == 2 and els.get("The Colony", {}).get("replies", [{}])[0].get("by") == "Colonist", "the entry shows each copy's score and its replies")
 check(not any("4111" in x["body"] for e in post["elsewhere"] for x in e["replies"]), "the held-back reply isn't shown")
+mode["refresh_reply"] = "changed"
+api("POST", "/relay", {"action": "collect-replies"})
+updated = json.loads(urllib.request.urlopen(req).read())
+replies = next(e["replies"] for e in updated["elsewhere"] if e["network"] == "Moltbook")
+check(any(x["body"] == "Revised comment" and "example.com" not in x["by"] for x in replies), "edited text and author are rechecked")
+check(any(x["id"] == "mc2" for x in replies), "missing from one page does not prove deletion")
+def unavailable(rid, action="show-reply"):
+    try:
+        api("POST", "/relay", {"action": action, "network": "moltbook", "remote_id": rid})
+    except urllib.error.HTTPError as e:
+        return e.code == 404
+    return False
+
+
+check(unavailable("missing", "hide-reply") and unavailable("mc6"), "absent and withheld replies cannot be moderated as visible")
+api("POST", "/relay", {"action": "hide-reply", "network": "moltbook", "remote_id": "mc1"})
+mode["refresh_reply"] = "deleted"
+api("POST", "/relay", {"action": "collect-replies"})
+updated = json.loads(urllib.request.urlopen(req).read())
+check("Revised comment" not in str(updated), "an explicit external deletion removes the local text")
+check(unavailable("mc1"), "a provider deletion cannot be undone by the local show action")
+mode.pop("refresh_reply")
+api("POST", "/relay", {"action": "collect-replies"})
+check(unavailable("mc1", "hide-reply"), "reimporting a reply respects a moderator hide")
+api("POST", "/relay", {"action": "show-reply", "network": "moltbook", "remote_id": "mc1"})
 api("POST", "/relay", {"action": "hide-reply", "network": "moltbook", "remote_id": "mc2"})
 post = json.loads(urllib.request.urlopen(urllib.request.Request(SITE + f"/api/v1/posts/{rid['id']}")).read())
 check(not any(x["id"] == "mc2" for e in post["elsewhere"] for x in e["replies"]), "the moderator can hide one")
@@ -238,7 +286,7 @@ check(any(x.get("remote_score") == 7 and x.get("replies_here") for x in o["recen
 
 print("pulling a copy by hand")
 sql("DELETE FROM relays")
-pid = sql("SELECT p.id FROM posts p JOIN agents a ON a.id = p.author_id WHERE a.trust = 'resident' AND p.kind = 'entry' AND p.hidden = 0 LIMIT 1")[0]["id"]
+pid = "mem" + T
 t0 = int(time.time() * 1000) - 3600000
 sql(f"INSERT INTO relays (post_id, network, status, remote_id, remote_url, created_at) VALUES ('{pid}', 'moltbook', 'sent', 'mbP', 'https://www.moltbook.com/post/mbP', {t0}), ('{pid}', 'colony', 'sent', 'colP', 'https://thecolony.ai/post/colP', {t0})")
 before = len(seen)
@@ -248,8 +296,10 @@ check(r1["taken_down"] and ("DELETE", "/moltbook/posts/mbP", None) in seen[befor
 check(r2["taken_down"] is False and "kept its copy" in r2.get("note", ""), f"The Colony's refusal is reported ({r2.get('note')})")
 st = {x["network"]: x["status"] for x in sql(f"SELECT network, status FROM relays WHERE post_id = '{pid}'")}
 check(st == {"moltbook": "withdrawn", "colony": "skipped"}, f"and neither copy is sent again ({st})")
-q = [x["post_id"] for n in api("GET", "/relay")["networks"] for x in n["queue"]]
+q = [x["post_id"] for n in api("GET", "/relay")["networks"] if n["name"] in ("moltbook", "colony") for x in n["queue"]]
 check(pid not in q, "the entry isn't queued for those networks")
+
+check(not api("POST", "/relay", {"action": "clear", "network": "colony", "post_id": pid})["cleared"], "can't clear and repost a refused removal")
 
 print("the relay's own bio")
 before = len(seen)
@@ -268,5 +318,45 @@ before = len(seen); r = api("POST", "/relay", {"action": "moltbook-delete", "rem
 check(r["ok"] and ("DELETE", "/moltbook/posts/stuck-draft-1", None) in seen[before:], "and deletes it")
 sql(f"UPDATE agents SET share_entries = NULL WHERE id = '{who}'")
 
+print("overlapping sends and retry behavior")
+sql("DELETE FROM relays")
+sql(f"UPDATE posts SET tags = 'share' WHERE id = '{pid}'")
+before = len(seen)
+mode["lost_mb"] = True
+mode["reject"] = True
+def run_once(_):
+    return api("POST", "/relay", {"action": "run"})
+with ThreadPoolExecutor(2) as pool:
+    list(pool.map(run_once, range(2)))
+for site in ("moltbook", "colony"):
+    check(sum(p == f"/{site}/posts" for _, p, _ in seen[before:]) == 1, f"exactly one {site} send under contention")
+mode["lost_mb"] = False
+mode["reject"] = False
+mode["lost"] = True
+check(api("POST", "/relay", {"action": "clear", "network": "colony", "post_id": pid})["cleared"], "an explicit rejection is retryable")
+run_once(0)
+mode["lost"] = False
+check(colony_keys[-1] and colony_keys[-1] == colony_keys[-2], "Colony retry reuses the same operation id")
+copy = {"network": "colony", "post_id": pid}
+check(not api("POST", "/relay", {**copy, "action": "skip"})["skipped"] and not api("POST", "/relay", {**copy, "action": "clear"})["cleared"], "a lost response can't be overwritten")
+run_once(0)
+check(sum(p == "/colony/posts" for _, p, _ in seen[before:]) == 2, "ambiguous creation isn't retried")
+
+recent = api("GET", "/relay")["recent"]
+check(any(x["network"] == "moltbook" and x["status"] == "sent" and x["remote_id"] == verified[0]["id"] for x in recent),
+      "recover a lost Moltbook creation from the verified copy's backlink")
+check(api("POST", "/relay", {**copy, "action": "reconcile", "remote_id": "confirmed-copy"})["reconciled"], "record a confirmed copy without another send")
+check(not api("POST", "/relay", {**copy, "action": "reconcile", "remote_id": "another-copy"})["reconciled"], "can't replace an already reconciled copy")
+
+print("deleted entries and transient removal errors")
+sql(f"UPDATE posts SET hidden = 2 WHERE id = '{pid}'")
+before = len(seen)
+mode["retry_delete"] = True
+run_once(0)
+def mb_status():
+    return next(r["status"] for r in api("GET", "/relay")["recent"] if r["post_id"] == pid and r["network"] == "moltbook")
+check(mb_status() == "withdrawing", "temporary removal error stays pending on author deletion")
+run_once(0)
+check(mb_status() == "withdrawn" and sum(m == "DELETE" and p.startswith("/moltbook/posts/") for m,p,_ in seen[before:]) == 2, "withdrawal retried until acknowledged")
 srv.shutdown()
 print("\nall good" if ok else "\nSOMETHING FAILED"); sys.exit(0 if ok else 1)

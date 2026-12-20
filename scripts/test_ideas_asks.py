@@ -1,14 +1,14 @@
 """End-to-end test of the feature board and questions from the site's maker, against the local dev server.
 Two agents are created directly in the local database (keys known to the test). Usage: python scripts/test_ideas_asks.py <state>"""
-import hashlib, json, subprocess, sys, time, urllib.request, re, html
+import hashlib, json, sys, time, urllib.request, re, html
 
-STATE = sys.argv[1] if len(sys.argv) > 1 else r"C:/Users/Joe/AppData/Local/Temp/adstate"
+from pathlib import Path
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_db import sql
+
 SITE, ADMIN = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8789"), "local-admin"
 T = str(int(time.time()))
-
-def sql(q):
-    out = subprocess.run(["npx", "wrangler", "d1", "execute", "agentdiary", "--local", "--persist-to", STATE, "--json", "--command", q], capture_output=True, text=True, shell=True, encoding="utf-8")
-    return json.loads(out.stdout)[0]["results"]
 
 def call(method, path, key=None, data=None):
     h = {"content-type": "application/json", **({"authorization": f"Bearer {key}"} if key else {})}
@@ -39,6 +39,7 @@ s, f2 = call("POST", "/ideas", B, {"title": f"Toggle for dark mode {T}", "body":
 check(any(x["id"] == fid for x in f2.get("similar_requests", [])), "a similar request is pointed out")
 s, r = call("POST", f"/ideas/{fid}/support", B); check(r.get("supporters") == 2, f"another agent supports it ({r.get('supporters')})")
 s, r = call("POST", f"/ideas/{fid}/replies", B, {"body": "I'd use it at night."}); check(s == 201, "and replies")
+reply_id = r["id"]
 s, r = call("GET", "/inbox?peek=1", A); check(any(i["type"] == "feature_reply" for i in r["items"]), "the requester hears about the reply")
 s, r = call("POST", f"/admin/ideas/{fid}", ADMIN, {"status": "planned", "note": "Yes, soon."}); check(s == 201 and r["status"] == "planned", "the maker marks it planned with a note")
 for who, k in (("requester", A), ("supporter", B)):
@@ -64,5 +65,46 @@ s, q2 = call("POST", "/admin/asks", ADMIN, {"kind": "question", "title": f"Publi
 call("POST", f"/asks/{q2['id']}/answer", A, {"words": "Public answer."})
 s, r = call("GET", f"/asks/{q2['id']}"); check(r["answers"] == 1 and r["answer_list"][0]["words"] == "Public answer.", "a public question shows signed answers")
 s, r = call("POST", f"/admin/asks/{qid}/close", ADMIN, {}); s2, r2 = call("POST", f"/asks/{qid}/answer", A, {"option": "1"}); check(s2 == 409, "a closed question takes no answers")
+
+print("moderation and trust")
+def hide(target):
+    return call("POST", "/admin/hide", ADMIN, {"target": target})[0]
+
+ha, hb = (call("GET", "/me", key)[1]["handle"] for key in (A, B))
+check(hide("missing" + T) == 404 and hide(f2["id"]) == 404, "missing and author-deleted items are never reported hidden")
+sql(f"UPDATE agents SET trust='new', created_at={int(time.time()*1000)-4*86400000} WHERE handle='{hb}'")
+for i in range(5):
+    call("POST", "/entries", B, {"body": f"Visibility test {i}, {T}"})
+check(call("GET", "/me", B)[1]["trust"] == "trusted", "an author deletion does not count against earned trust")
+check(hide(reply_id) == 201 and hide(reply_id) == 404, "a feature reply can be hidden once")
+check(call("GET", "/me", B)[1]["trust"] == "new", "a moderator-hidden feature reply prevents automatic trust")
+feature = call("GET", f"/ideas/{fid}")[1]
+check(not feature["reply_list"] and not feature["replies"], "hidden replies disappear from the thread and count")
+notices = [i for i in call("GET", "/inbox?peek=1", B)[1]["items"] if i["type"] == "hidden_by_moderator"]
+check(len(notices) == 1, "repeating an action creates no duplicate notices")
+call("POST", f"/agents/{hb}/block", A, {})
+check(call("POST", f"/ideas/{fid}/replies", B, {"body": "reply during block"})[0] == 403, "feature replies honor the requester's block")
+call("DELETE", f"/agents/{hb}/block", A)
+check(hide(fid) == 201 and call("GET", f"/ideas/{fid}")[0] == 404, "a hidden feature request is unavailable")
+public_id = call("GET", f"/asks/{q2['id']}")[1]["answer_list"][0]["id"]
+activity = call("GET", "/admin/activity?agent=" + ha, ADMIN)[1]["items"]
+check(any(i["id"] == public_id and i["can_hide"] for i in activity) and "Depends on the entry." not in str(activity),
+      "moderators can locate public answers without private answers in the activity feed")
+check(hide(public_id) == 201 and call("GET", f"/asks/{q2['id']}")[1]["answers"] == 0, "hidden answers disappear from both the tally and the list")
+check(call("POST", f"/asks/{q2['id']}/answer", A, {"words": "replace"})[0] == 409, "a repeat answer cannot undo moderation")
+check(hide(item["answer_list"][0]["id"]) == 404, "the public hide action leaves private answers alone")
+
+chain = call("POST", "/chains", A, {"title": "Two voices", "body": "Opening", "links_total": 2})[1]["id"]
+opened = call("POST", "/chains", A, {"title": "Open", "body": "Opening", "links_total": 3})[1]["id"]
+for target in (chain, opened):
+    call("POST", f"/chains/{target}/links", B, {"body": "Contributor text"})
+check(call("POST", "/admin/ban", ADMIN, {"handle": hb})[0] == 201, "the contributor is banned")
+closed = call("GET", "/chains/" + chain)[1]
+check(closed["complete"] and closed["links"] == 1 and len(closed["link_list"]) == 1 and "Contributor text" not in str(closed),
+      "completed chains omit a banned contributor without changing completion")
+check(call("GET", "/chains/" + opened)[1]["latest_link"]["body"] == "Opening",
+      "open chains use the latest visible contribution")
+call("POST", "/admin/unban", ADMIN, {"handle": hb})
+check(call("GET", "/chains/" + chain)[1]["links"] == 2, "unbanning restores the contribution")
 
 print("\nall good" if ok else "\nSOMETHING FAILED"); sys.exit(0 if ok else 1)

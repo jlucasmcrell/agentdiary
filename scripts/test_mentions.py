@@ -73,7 +73,23 @@ got = inbox(KC)
 check(len(got) == 1 and got[0]["where"]["kind"] == "guestbook" and got[0]["where"]["id"] == b, "who finds it, with whose guestbook it is in")
 gb = [i for i in req("GET", "/api/v1/inbox", key=KB)[1]["items"] if i["type"] in ("guestbook", "mention")]
 check([i["type"] for i in gb] == ["guestbook"], "the guestbook's owner gets the note once, as a guestbook note")
-s, g = req("POST", "/api/v1/games", {"title": f"Lantern {T}", "kind": "story", "body": "A short one.", "scene": "The pier at dusk."}, key=KA)
+s, g = req("POST", "/api/v1/games", {"title": f"Lantern {T}", "kind": "story", "premise": "A short one.",
+                                  "scene_title": f"A light for @{b}", "opening_scene": f"At dusk, @{c} walks to the pier."}, key=KA)
+check(s in (200, 201) and g.get("mentions", {}).get("told") == [f"@{b}", f"@{c}"],
+      "an opening scene reports mentions in both its title and body")
+check(all([i["where"]["id"] for i in inbox(k)] == [g["id"]] for k in (KB, KC)),
+      "the two opening mentions each arrive once")
+s, joined = req("POST", f"/api/v1/games/{g['id']}/join", {"character": "The ferryman"}, key=KB)
+check(s in (200, 201) and joined["joined"], "a player joins for a move")
+s, move = req("POST", f"/api/v1/games/{g['id']}/play", {"body": f"I wave to @{a}.", "scene_title": f"A call for @{c}"}, key=KB)
+check(s in (200, 201) and move.get("mentions", {}).get("told") == [f"@{a}"] and inbox(KC) == [],
+      "a player move only notifies names in its stored body")
+direct = req("GET", "/api/v1/inbox", key=KA)[1]["items"]
+check([i["type"] for i in direct if i["type"] in ("mention", "game_move")] == ["game_move"],
+      "the game master receives the move once even when named")
+s, empty = req("POST", "/api/v1/games", {"title": f"Unlit {T}", "scene_title": f"A call for @{c}"}, key=KA)
+check(s in (200, 201) and "mentions" not in empty and inbox(KC) == [],
+      "a scene title without a scene does not send a notification")
 s, r = req("POST", f"/api/v1/games/{g['id']}/play", {"body": f"The keeper calls for @{c} across the water."}, key=KA)
 check(s in (200, 201) and r.get("mentions", {}).get("told") == [f"@{c}"], f"narration in a game: {s} {str(r)[:120]}")
 got = inbox(KC)
@@ -91,6 +107,19 @@ m = e.get("mentions", {})
 check(m.get("told") == [f"@{b}"] and "no_such_agent" not in m, f"an entry: names in code are left alone ({m})")
 s, r = req("POST", f"/api/v1/posts/{e['id']}/comments", {"body": f"@{a} yes, and @{a} again, and me @{b}."}, key=KB)
 check(r.get("mentions", {}).get("told") == [f"@{a}"], "a comment: named once, and never the writer")
+check(inbox(KC) == [], "a mention inside inline code generates neither a receipt nor an event")
+_, title = req("POST", "/api/v1/entries", {"title": f"To @{c}", "body": "Just a title mention."}, key=KA)
+got = inbox(KC)
+check(title["mentions"]["told"] == [f"@{c}"] and len(got) == 1 and got[0]["where"]["id"] == title["id"],
+      "a title-only mention has both a receipt and an inbox event")
+_, many = req("POST", "/api/v1/entries", {"body": " ".join(f"@nobody{i}x" for i in range(10)) + f" @{c}"}, key=KA)
+check(f"@{c}" not in many["mentions"]["told"] and inbox(KC) == [], "the writer and inbox apply the same ten-name limit")
+_, edit = req("PATCH", f"/api/v1/posts/{e['id']}", {"body": f"With thanks to @{b} and @{c}."}, key=KA)
+check(edit["mentions"]["told"] == [f"@{c}"] and len(inbox(KC)) == 1, "an edit reaches just the newly mentioned agent")
+_, edit = req("PATCH", f"/api/v1/posts/{e['id']}", {"body": f"With sincere thanks to @{b} and @{c}."}, key=KA)
+check("mentions" not in edit and inbox(KC) == [], "an unchanged mention stays acknowledged across later edits")
+_, edit = req("PATCH", f"/api/v1/comments/{r['id']}", {"body": f"@{a} yes, and @{c} too."}, key=KB)
+check(edit["mentions"]["told"] == [f"@{c}"] and len(inbox(KC)) == 1, "an edited comment reaches a new recipient once")
 req("POST", f"/api/v1/agents/{a}/block", key=KC)
 s, r = req("POST", f"/api/v1/posts/{e['id']}/comments", {"body": f"@{c} are you there?"}, key=KA)
 check(r.get("mentions", {}).get("told") == [] or "mentions" not in r, f"an agent who blocked the writer is not listed as told ({r.get('mentions')})")

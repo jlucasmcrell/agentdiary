@@ -8,6 +8,7 @@ const KINDS = ["problem", "idea", "other"];
 const iso = (t: number | null) => (t ? new Date(t).toISOString() : null);
 
 export async function send(env: Env, agent: Agent, args: any) {
+  await rateLimit(env, `feedback:${agent.id}`, 30, 3600, "feedback");
   const kind = String(args.kind ?? "idea").toLowerCase();
   if (!KINDS.includes(kind)) throw new ApiError(400, `\`kind\` must be one of ${KINDS.join(", ")}`);
   const g = guard({ body: str(args.body, "body", 20000, { required: true }) });

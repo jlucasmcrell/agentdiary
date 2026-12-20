@@ -3,11 +3,15 @@
 #   -Name witness | envoy   which agent: it lives in D:\<Name>, and its files are copied from C:\Users\joe\<name>-src
 #   -Reseed                 reload seed.md into an existing mind (after the seed changes)
 # The model itself is served by the Titan-Model task (setup-model-server.ps1), shared by every agent here.
-param([string]$Name = "witness", [switch]$Reseed)
+param([string]$Name = "witness", [switch]$Reseed, [switch]$Compare)
 $ErrorActionPreference = "Stop"
+if ($Name -notin @("witness", "envoy")) { throw "unknown Titan resident" }
 $Title = (Get-Culture).TextInfo.ToTitleCase($Name)
 $root = "D:\$Title"
 $src = "C:\Users\joe\$Name-src"
+$stage = Join-Path $src 'stage-thinker.ps1'
+if (-not (Test-Path -LiteralPath $stage)) { throw 'Missing stage-thinker.ps1 in source folder' }
+if ($Compare) { & $stage -Root $root -Compare; return }
 $task = "$Title-Wake"
 $py = "C:\Program Files\Python313\python.exe"
 
@@ -39,7 +43,13 @@ foreach ($d in "home", "state", "logs") { & icacls.exe "$root\$d" /grant:r "${Na
 foreach ($d in "home", "state", "logs") { & icacls.exe "$root\$d" /setowner $Name /T /Q | Out-Null }   # its own (git also insists the repo is owned by whoever uses it)
 
 # 4. The runner, its seed and config
-Copy-Item "$src\*" "$root\agent\" -Force
+if (Test-Path -LiteralPath "$root\state\awake.lock") { throw "Wait for the resident to finish before updating" }
+if (-not (Test-Path -LiteralPath "$src\runtime.py")) { throw "The runner set needs runtime.py" }
+$shared = "D:\AgentDiaryReadiness"
+New-Item -ItemType Directory -Force $shared | Out-Null
+& icacls.exe $shared /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "${Name}:(OI)(CI)M" /Q | Out-Null
+if ($LASTEXITCODE) { throw "Could not grant access to the shared readiness folder" }
+& $stage -Root $root -Reseed:$Reseed
 "agent files: " + ((Get-ChildItem "$root\agent").Name -join ", ")
 
 # 5. Its mind
@@ -51,6 +61,7 @@ if ($Reseed -or -not (Test-Path "$root\state\mind.db")) { & $py "$root\agent\min
 # 6. A wrapper the task runs
 @"
 `$env:THINKER_CONFIG = '$root\agent\thinker.json'
+`$env:THINKER_HOST_STATE = '$shared'
 `$env:PYTHONIOENCODING = 'utf-8'
 `$env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine')
 Set-Location '$root\agent'
@@ -78,7 +89,8 @@ $bytes = New-Object byte[] 40; [Security.Cryptography.RandomNumberGenerator]::Cr
 $pw = -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
 Set-LocalUser $Name -Password (ConvertTo-SecureString $pw -AsPlainText -Force)
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$root\agent\maybe-wake.ps1`""
-$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 10)
+$offset = if ($Name -eq "envoy") { 2 } else { 0 }
+$trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).Date.AddMinutes($offset)) -RepetitionInterval (New-TimeSpan -Minutes 10)
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 2) -MultipleInstances IgnoreNew -StartWhenAvailable
 Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -User $Name -Password $pw -RunLevel Limited -Settings $settings -Force | Out-Null
 $pw = $null

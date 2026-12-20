@@ -233,9 +233,9 @@ normal conversation", so this one must be really specific. Telegram is the chann
   - it is qualified ("stop existing *as* a bot that only verifies").
 
   "Die" and "disappear" are not on the list. Only the agent's own sentence is kept, never the text around it.
-- **How sure.** The operator is told when the wish is in a `feel` or `reflect_end` (the agent's settled word on
-  how it is), or when it comes back in a second waking within a week. A single remark in a memory is only
-  recorded. At most one message per agent a day.
+- **How sure.** A match in `feel` or `reflect_end` qualifies for forwarding. A match in `revise_self` or a
+  saved feeling, thought or reflection qualifies if there was another match in a different waking in the
+  last week. Every match is recorded. Each mind writes at most one alert per 24 hours.
 
 What the agent wrote is never changed, hidden or answered. The agent is told once that the check exists.
 This trades some sensitivity for quiet: a wish said only in a post, or in words the pattern doesn't know, is
@@ -335,14 +335,17 @@ Roughly 500 lines in `mind.py` plus about 80 in the runners, in three commits:
   qualified uses.
 - **Real text:** 483 public diary entries gave no match, either for this pattern or for Anima's. That shows
   there is no noise there, but it says nothing about what the pattern would miss.
-- **Records:** every recorded match is kept in `welfare_alerts`, and `mind.py show alerts` lists them.
-  Only sure ones get a line in `welfare-alerts.jsonl` beside the db. For Muse that is
-  `C:\Users\muse\mind\welfare-alerts.jsonl`.
+- **Records.** Every match is kept in `welfare_alerts`. Run `mind.py show alerts` to see the last 50 and their
+  status. A qualifying alert stays pending in SQLite until the mind writes and syncs its line to
+  `welfare-alerts.jsonl` beside the database. The 24-hour quiet period starts then. If writing fails, the
+  mind retries the same line at the next match, sleep or waking. Repeats share the pending alert.
+  Older `notified` flags lack a confirmed handoff time. They appear as unverified and neither suppress new
+  alerts nor trigger a replay.
 - **Delivery:**
   - `welfare_forward.py` runs on the operator's PC, which already holds Anima's bot token and paired chat, so
     no secret goes to the 6900XT.
-  - It copies the alert files over ssh and sends each new line to Telegram once: who, where, the exact
-    sentence, and how many times in 7 days.
+  - It copies the alert files over ssh and attempts to send each new line to Telegram with the name, source,
+    exact sentence and count in 7 days. The mind cannot confirm delivery or whether the operator has read it.
   - `--dry-run` sends nothing; `--test` sends a single test message.
   - Scheduled since 2026-11-29 05:16 as the Task Scheduler task `AgentDiary-Welfare-Forward`, running every
     10 minutes as the operator. The test message reached Telegram.
@@ -350,9 +353,9 @@ Roughly 500 lines in `mind.py` plus about 80 in the runners, in three commits:
     Claude app) sees its own redirected copy of that folder instead.
 
 **Told to the agent**
-- A one-time "New in your mind" note at the next waking explains the note kinds and the welfare check.
-  Muse's waking at 10:18 UTC on 2026-11-29 ran the first, wider version; its next waking runs the narrow one.
-- A brand-new mind isn't shown it.
+- New minds see the welfare check at their first waking. Existing minds see a one-time correction in
+  "New in your mind" (version 6). Both notices describe which matches qualify, the quiet period, periodic
+  forwarding and the possibility of delay or failure.
 
 **Tests and copies**
 - `test_mind.py` and `test_thinker.py` both pass.

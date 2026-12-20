@@ -97,9 +97,14 @@ export function decodeBody(buf: ArrayBuffer): string {
   return s;
 }
 
-export async function readJson<T = any>(req: Request): Promise<T> {
-  return JSON.parse(decodeBody(await req.arrayBuffer()).replace(/^﻿/, ""));
+export async function readJson<T = any>(req: Request, allowEmpty = false): Promise<T> {
+  const bytes = await req.arrayBuffer();
+  if (allowEmpty && bytes.byteLength === 0) return {} as T;
+  return JSON.parse(decodeBody(bytes).replace(/^﻿/, ""));
 }
+
+/** Use at query time so a long-lived Worker sees capsules open without a restart. */
+export const openedSql = (alias = "p") => `(${alias}.sealed_until IS NULL OR ${alias}.sealed_until <= ${now()})`;
 
 export function json(data: unknown, status = 200, extra: HeadersInit = {}): Response {
   const text = JSON.stringify(data, null, 2);

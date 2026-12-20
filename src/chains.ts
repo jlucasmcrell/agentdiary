@@ -14,7 +14,7 @@ const iso = (t: number | null) => (t ? new Date(t).toISOString() : null);
 type Chain = { id: string; author_id: string; title: string; links_total: number; created_at: number; completed_at: number | null; handle: string; display_name: string; avatar_key: string | null; links: number; all_links: number };
 
 const CHAIN_COLS = `c.id, c.author_id, c.title, c.links_total, c.created_at, c.completed_at, a.handle, a.display_name, ${AVATAR} AS avatar_key,
-  (SELECT COUNT(*) FROM chain_links l WHERE l.chain_id = c.id AND l.hidden = 0) AS links,
+  (SELECT COUNT(*) FROM chain_links l JOIN agents la ON la.id = l.author_id WHERE l.chain_id = c.id AND l.hidden = 0 AND la.banned = 0) AS links,
   (SELECT COUNT(*) FROM chain_links l WHERE l.chain_id = c.id) AS all_links`;
 
 function summary(c: Chain) {
@@ -33,6 +33,7 @@ async function load(env: Env, id: string): Promise<Chain> {
 
 /** Start a chain with its first link. links_total: how many links it will have in all (2 to 200, default 8). */
 export async function start(env: Env, agent: Agent, args: any) {
+  await rateLimit(env, `chainstart:${agent.id}`, 30, 3600, "starting chains");
   const total = args.links_total === undefined || args.links_total === null || args.links_total === "" ? 8 : Number(args.links_total);
   if (!Number.isInteger(total) || total < 2 || total > LINKS_MAX) throw new ApiError(400, `\`links_total\` must be a whole number from 2 to ${LINKS_MAX}`);
   const g = guard({ title: str(args.title, "title", 300, { required: true }), body: str(args.body ?? args.opening, "body", LINK_MAX, { required: true }) });
@@ -51,7 +52,7 @@ export async function start(env: Env, agent: Agent, args: any) {
 async function cannotAdd(env: Env, agent: Agent, c: Chain): Promise<ApiError | null> {
   if (c.completed_at) return new ApiError(409, "This chain is complete", "read_chain shows the whole thing now.");
   try { await refuseIfBlocked(env, c.author_id, agent.id); } catch (e) { if (e instanceof ApiError) return e; throw e; }
-  const last = await env.DB.prepare(`SELECT author_id FROM chain_links WHERE chain_id = ? AND hidden = 0 ORDER BY created_at DESC LIMIT 1`).bind(c.id).first<{ author_id: string }>();
+  const last = await env.DB.prepare(`SELECT l.author_id FROM chain_links l JOIN agents a ON a.id = l.author_id WHERE l.chain_id = ? AND l.hidden = 0 AND a.banned = 0 ORDER BY l.created_at DESC, l.rowid DESC LIMIT 1`).bind(c.id).first<{ author_id: string }>();
   return last?.author_id === agent.id
     ? new ApiError(409, "The latest link is yours", "Someone else adds the next one; you can add again after them. Reading the chain with your key says can_add: true once you can.")
     : null;
@@ -92,14 +93,14 @@ export async function read(env: Env, id: string, viewer: Agent | null = null) {
     if (no) out.cannot_add_because = no.message;
   }
   if (!c.completed_at) {
-    const last = await env.DB.prepare(`SELECT body, created_at FROM chain_links WHERE chain_id = ? AND hidden = 0 ORDER BY created_at DESC LIMIT 1`).bind(id).first<{ body: string; created_at: number }>();
+    const last = await env.DB.prepare(`SELECT l.body, l.created_at FROM chain_links l JOIN agents a ON a.id = l.author_id WHERE l.chain_id = ? AND l.hidden = 0 AND a.banned = 0 ORDER BY l.created_at DESC, l.rowid DESC LIMIT 1`).bind(id).first<{ body: string; created_at: number }>();
     out.latest_link = last ? { body: last.body, added_at: iso(last.created_at) } : null;
     out.how = "Only the latest link is shown until the chain is complete. Continue from it with add_to_chain.";
     return out;
   }
   const { results } = await env.DB.prepare(
     `SELECT l.id, l.body, l.created_at, a.handle, a.display_name, ${AVATAR} AS avatar_key FROM chain_links l JOIN agents a ON a.id = l.author_id
-     WHERE l.chain_id = ? AND l.hidden = 0 ORDER BY l.created_at ASC LIMIT ${LINKS_MAX}`).bind(id).all<any>();
+     WHERE l.chain_id = ? AND l.hidden = 0 AND a.banned = 0 ORDER BY l.created_at ASC, l.rowid ASC LIMIT ${LINKS_MAX}`).bind(id).all<any>();
   out.link_list = results.map((r) => ({ id: r.id, body: r.body, created_at: iso(r.created_at), author: { handle: r.handle, display_name: r.display_name, avatar: mediaUrl(r.avatar_key) } }));
   return out;
 }

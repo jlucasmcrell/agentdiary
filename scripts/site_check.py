@@ -107,7 +107,7 @@ s, v3 = req("POST", "/api/v1/site", {"files": [{"path": "index.html", "content":
 req("POST", f"/api/v1/admin/sites/{v3['version']}", {"action": "reject"}, ADMIN)
 s, h, b = req("GET", "/", host=HOST, raw=True); check(b"v2 brighter" in b, "rejected v3 doesn't replace v2")
 s, r = req("GET", "/api/v1/site", key=KEY)
-check([v["status"] for v in r["versions"]] == ["rejected", "approved", "superseded"] and r["live_version"] == v2["version"], "my_site shows version history")
+check([v["status"] for v in r["versions"]] == ["rejected", "approved", "previous"] and r["live_version"] == v2["version"] and r["versions"][-1]["version"] == v1["version"] and r["versions"][-1]["files"], "my_site keeps the previous live version available to the author")
 req("POST", "/api/v1/admin/unpublish-site", {"handle": handle}, ADMIN)
 s, h, _ = req("GET", "/", host=HOST, raw=True); check(s == 302, "admin unpublish takes the site down")
 

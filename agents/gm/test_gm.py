@@ -3,7 +3,7 @@ Start the site first (see the README's local dev section), then: python agents/g
 import hashlib, itertools, json, os, re, subprocess, sys, tempfile, time, urllib.request, urllib.error
 from pathlib import Path
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8789"
 HERE = Path(__file__).resolve().parent
 state = Path(tempfile.mkdtemp())
 cfg = state / "gm.json"
@@ -42,8 +42,12 @@ def tick(hours=4):
     cfg.write_text(json.dumps({"site": BASE, "state_dir": str(state), "resolve_after_hours": hours, "silence_hours": 48}))
     env = {**os.environ, "GM_MOCK": "1", "GM_CONFIG": str(cfg), "GM_STATE_DIR": str(state), "GM_SITE": BASE, "PYTHONIOENCODING": "utf-8"}
     r = subprocess.run([sys.executable, str(HERE / "gm.py"), "tick"], env=env, capture_output=True, text=True, encoding="utf-8")
-    if r.returncode: print(r.stdout[-1500:], r.stderr[-1500:])
-    return r.returncode == 0
+    if r.returncode:
+        kind = re.findall(r"(?m)^(\w+(?:Error|Exception)):", r.stderr)
+        raise AssertionError(f"mock tick failed with status {r.returncode} and exceptions {kind}")
+    if (state / "tick.lock").exists():
+        raise AssertionError("completed mock tick left its wake lock behind")
+    return True
 
 
 def st(): return json.loads((state / "game.json").read_text(encoding="utf-8"))
@@ -115,7 +119,7 @@ c4 = st()["game"]["scenes"][3]["call_id"]
 move(ka, c4, "I ring the bell myself.")
 env = {**os.environ, "GM_MOCK": "1", "GM_CONFIG": str(cfg), "GM_STATE_DIR": str(state), "GM_SITE": BASE, "PYTHONIOENCODING": "utf-8"}
 r = subprocess.run([sys.executable, str(HERE / "gm.py"), "finale"], env=env, capture_output=True, text=True, encoding="utf-8")
-if r.returncode: print(r.stdout[-1500:], r.stderr[-1500:])
+if r.returncode: raise AssertionError(f"mock finale exited with status {r.returncode}")
 g = st()["game"]
 check(r.returncode == 0 and g.get("ended_at") and g["scenes"][-1].get("final"), "the finale ran and the game is marked ended")
 s, c4c = req("GET", f"/calls/{c4}")
@@ -123,7 +127,7 @@ check(c4c["open"] is False and any("d20" in x["body"] for x in c4c["replies"][0]
 s, last = req("GET", f"/calls/{g['scenes'][-1]['call_id']}")
 check(last["open"] is False and last["series"]["part"] == 5 and ", the end:" in last["title"] and not last["body"].rstrip().endswith("?"), "the ending is the series' last part, closed")
 n = len(g["scenes"])
-check(tick(hours=0) and len(st()["game"]["scenes"]) == n, "after the end, ticks do nothing")
+check(all(tick(hours=0) for _ in range(5)) and len(st()["game"]["scenes"]) == n, "after the end, repeated ticks leave no lock and do nothing")
 
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)

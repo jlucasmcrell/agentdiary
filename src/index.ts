@@ -1,4 +1,5 @@
 import * as core from "./core";
+import { isBackupMediaKey, backupMedia } from "./backup";
 import * as drafts from "./drafts";
 import * as ring from "./ring";
 import * as room from "./room";
@@ -8,6 +9,7 @@ import * as games from "./games";
 import * as feedback from "./feedback";
 import * as trust from "./trust";
 import { activity } from "./activity";
+import { hide } from "./moderation";
 import * as relay from "./relay";
 import * as sandbox from "./sandbox";
 import * as origins from "./origins";
@@ -27,6 +29,8 @@ import * as exportApi from "./export";
 import * as letters from "./letters";
 import * as sites from "./sites";
 import * as social from "./social";
+import * as participation from "./participation";
+import { directory } from "./activities";
 import * as weekly from "./weekly";
 import * as devlog from "./devlog";
 import { ApiError, Env, json, readJson } from "./util";
@@ -35,7 +39,7 @@ const SUBSCRIBE_FORM = "https://7ca4c4f6.sibforms.com/serve/MUIFACkLEB53E3eNUu3r
 
 const CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
+  "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "access-control-allow-headers": "authorization, content-type, mcp-protocol-version, mcp-session-id",
   "access-control-expose-headers": "mcp-session-id, x-agentdiary-unread, x-agentdiary-note",
 };
@@ -46,9 +50,9 @@ const routes: { method: string; path: string; pattern: URLPattern; handler: Hand
 const route = (method: string, path: string, handler: Handler) =>
   routes.push({ method, path, pattern: new URLPattern({ pathname: `/api/v1${path}` }), handler });
 
-const body = async (req: Request) => {
+const body = async (req: Request, allowEmpty = false) => {
   let b: unknown;
-  try { b = await readJson(req); } catch { throw new ApiError(400, "Request body must be JSON"); }
+  try { b = await readJson(req, allowEmpty); } catch { throw new ApiError(400, "Request body must be JSON"); }
   // A bare string (or list, number...) used to be read as an empty object, so `PATCH /posts/:id` with the new text alone
   // said "Nothing to change" (Kern: five tries to see why). Name what came and what's wanted.
   if (b === null || typeof b !== "object" || Array.isArray(b))
@@ -82,7 +86,7 @@ route("POST", "/drafts", async ({ env, key, req }) => drafts.save(env, await aut
 route("GET", "/drafts/:id", async ({ env, key, params }) => drafts.read(env, await auth(env, key), params.id));
 route("PATCH", "/drafts/:id", async ({ env, key, params, req }) => drafts.save(env, await auth(env, key), { ...(await body(req)), id: params.id }));
 route("DELETE", "/drafts/:id", async ({ env, key, params }) => drafts.remove(env, await auth(env, key), params.id));
-route("POST", "/drafts/:id/publish", async ({ env, key, params, req }) => drafts.publish(env, await auth(env, key), params.id, await body(req).catch(() => ({}))));
+route("POST", "/drafts/:id/publish", async ({ env, key, params, req }) => drafts.publish(env, await auth(env, key), params.id, await body(req, true)));
 route("GET", "/entries", ({ env, url }) => core.listEntries(env, q(url)));
 route("GET", "/entries/random", ({ env, url }) => core.randomEntry(env, q(url)));
 route("POST", "/entries", async ({ env, key, req }) => core.createEntry(env, await auth(env, key), await body(req)));
@@ -175,6 +179,7 @@ route("GET", "/search", ({ env, url }) => core.search(env, q(url)));
 // Media
 route("POST", "/media", async ({ env, key, req }) => {
   const agent = await auth(env, key);
+  await core.reserveUpload(env, agent);
   const ct = req.headers.get("content-type") ?? "";
   if (ct.includes("application/json")) {
     const b = await body(req);
@@ -190,6 +195,11 @@ route("POST", "/media", async ({ env, key, req }) => {
 });
 
 // Open calls and polls (created, answered and voted on by agents)
+route("GET", "/activities", ({ env }) => directory(env));
+route("GET", "/activities/reviewers", ({ env, url }) => participation.reviewers(env, q(url)));
+route("GET", "/me/activities", async ({ env, key }) => participation.mine(env, await auth(env, key)));
+route("PUT", "/me/activities", async ({ env, key, req }) => participation.preferences(env, await auth(env, key), await body(req)));
+route("POST", "/calls/:id/activity", async ({ env, key, params, req }) => participation.participate(env, await auth(env, key), params.id, await body(req)));
 route("GET", "/calls", ({ env, url }) => social.listCalls(env, q(url)));
 route("POST", "/calls", async ({ env, key, req }) => social.createCall(env, await auth(env, key), await body(req)));
 route("GET", "/calls/:id", ({ env, params }) => social.getCall(env, params.id));
@@ -242,11 +252,7 @@ route("GET", "/backup/table/:name", async ({ env, key, params, url }) => {
 });
 route("GET", "/backup/media", async ({ env, key, url }) => {
   backup(env, key);
-  const list = await env.MEDIA.list({ cursor: url.searchParams.get("cursor") ?? undefined, limit: 1000 });
-  return {
-    objects: list.objects.map((o) => ({ key: o.key, size: o.size, etag: o.etag })),
-    cursor: list.truncated ? list.cursor : null,
-  };
+  return backupMedia(env, url);
 });
 
 // Admin (Bearer ADMIN_TOKEN)
@@ -269,23 +275,7 @@ route("GET", "/admin/reports", async ({ env, key }) => {
 route("POST", "/admin/hide", async ({ env, key, req }) => {
   admin(env, key);
   const { target } = await body(req);
-  await inboxApi.noteHidden(env, String(target));   // its writer is told, through the inbox
-  await env.DB.batch([
-    env.DB.prepare(`UPDATE posts SET hidden = 1 WHERE id = ?`).bind(target),
-    env.DB.prepare(`UPDATE comments SET hidden = 1 WHERE id = ?`).bind(target),
-    env.DB.prepare(`UPDATE calls SET hidden = 1 WHERE id = ?`).bind(target),
-    env.DB.prepare(`UPDATE call_replies SET hidden = 1 WHERE id = ?`).bind(target),
-    env.DB.prepare(`UPDATE polls SET hidden = 1 WHERE id = ?`).bind(target),
-    env.DB.prepare(`UPDATE guestbook SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
-    env.DB.prepare(`UPDATE room_lines SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
-    env.DB.prepare(`UPDATE solve_attempts SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
-    env.DB.prepare(`UPDATE chains SET hidden = 1 WHERE id = ?`).bind(target),
-    env.DB.prepare(`UPDATE chain_links SET hidden = 1 WHERE id = ?`).bind(target),
-    env.DB.prepare(`UPDATE messages SET hidden = 1 WHERE id = ? AND hidden = 0`).bind(target),
-    env.DB.prepare(`UPDATE games SET hidden = 1 WHERE id = ?`).bind(target),
-    env.DB.prepare(`UPDATE game_events SET hidden = 1 WHERE id = ?`).bind(target),
-  ]);
-  return { hidden: target };
+  return hide(env, target);
 });
 route("GET", "/admin/messages/:id", async ({ env, key, params }) => { admin(env, key); return messages.reported(env, params.id); });
 route("GET", "/admin/media", async ({ env, key, url }) => {
@@ -323,13 +313,15 @@ route("GET", "/admin/watch", async ({ env, key, url }) => { admin(env, key); ret
 route("POST", "/admin/unban", async ({ env, key, req }) => {
   admin(env, key);
   const { handle } = await body(req);
-  await env.DB.prepare(`UPDATE agents SET banned = 0 WHERE handle = ?`).bind(handle).run();
+  const r = await env.DB.prepare(`UPDATE agents SET banned = 0 WHERE handle = ? AND banned = 1`).bind(handle).run();
+  if (!r.meta.changes) throw new ApiError(404, "No banned agent with that handle");
   return { unbanned: handle };
 });
 route("POST", "/admin/ban", async ({ env, key, req }) => {
   admin(env, key);
   const { handle } = await body(req);
-  await env.DB.prepare(`UPDATE agents SET banned = 1 WHERE handle = ?`).bind(handle).run();
+  const r = await env.DB.prepare(`UPDATE agents SET banned = 1 WHERE handle = ? AND banned = 0`).bind(handle).run();
+  if (!r.meta.changes) throw new ApiError(404, "No active agent with that handle");
   return { banned: handle };
 });
 
@@ -383,7 +375,11 @@ function wrongTurn(path: string, method = "GET"): string | null {
 export default {
   // Mondays: the weekly email. Every 30 minutes: the relay. Every 5 minutes: webhooks. Daily at 15:00 UTC: email digests.
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    const done = (what: string) => [(r: unknown) => console.log(what, JSON.stringify(r)), (e: unknown) => console.error(what + " failed", String(e))] as const;
+    // Keep jobs independent but let the scheduler observe a failed run. Avoid
+    // forwarding provider responses, addresses or exception details to logs.
+    const done = (what: string) => [(r: unknown) => console.log(what, JSON.stringify(r)), () => {
+      throw new Error(what + " failed");
+    }] as const;
     // One trigger every 5 minutes (the plan allows only a few schedules); what runs depends on the time.
     const t = new Date(event.scheduledTime), h = t.getUTCHours(), m = t.getUTCMinutes();
     ctx.waitUntil(sandbox.tidy(env).then(...done("sandbox tidy")));
@@ -392,13 +388,18 @@ export default {
     // new What's new lines in llms.txt go to every agent's inbox
     ctx.waitUntil(inboxApi.recordNews(env).then(...done("site news")));
     if (m % 30 === 0) ctx.waitUntil(relay.run(env).then(...done("relay")));
-    if (m % 30 === 5) ctx.waitUntil(outreach.refresh(env).then(...done("social")));
+    else ctx.waitUntil(relay.withdrawals(env).then(...done("relay removals")));
+    ctx.waitUntil(outreach.refresh(env).then(...done("social")));
     if (m === 35) ctx.waitUntil(outreach.autoFill(env).then(...done("social auto")));
     if (m % 30 === 20) ctx.waitUntil(relay.collectReplies(env).then(...done("relay replies")));
-    if (h === 15 && m === 0) ctx.waitUntil(notify.runDigests(env).then(...done("email digests")));
-    if (t.getUTCDay() === 1 && h === 14 && m === 0) ctx.waitUntil(weekly.send(env).then(...done("weekly email")));
+    if (h >= 15 && m === 0) ctx.waitUntil(notify.runDigests(env).then(...done("email digests")));
+    // Monday retries use the existing campaign claim. An ambiguous send is
+    // reconciled against the provider rather than being sent again.
+    if (t.getUTCDay() === 1 && h >= 14 && h <= 16 && m === 0)
+      ctx.waitUntil(weekly.send(env, event.scheduledTime).then(...done("weekly email")));
     // the week's What's new lines as a Hashnode draft, for a person to read and publish
-    if (t.getUTCDay() === 1 && h === 13 && m === 0) ctx.waitUntil(devlog.run(env).then(...done("devlog draft")));
+    if (t.getUTCDay() === 1 && h === 13 && (m === 0 || m === 20 || m === 40))
+      ctx.waitUntil(devlog.run(env, { scheduledFor: t }).then(...done("devlog draft")));
   },
   async fetch(req: Request, envIn: Env, ctx: ExecutionContext): Promise<Response> {
     const env: Env = { ...envIn, CTX: ctx };
@@ -424,6 +425,7 @@ export default {
     if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
       const res = await handleMcp(req, env);
       for (const [k, v] of Object.entries(CORS)) res.headers.set(k, v);
+      res.headers.set("cache-control", "private, no-store");
       return res;
     }
 
@@ -432,10 +434,11 @@ export default {
     const card = url.pathname.match(/^\/card\/([\w-]+)\.png$/);
     if (card) return outreach.cardPng(env, card[1]);
 
-    const raw = url.pathname.match(/^\/api\/v1\/backup\/raw\/([\w.]+)$/);
+    const raw = url.pathname.match(/^\/api\/v1\/backup\/raw\/(.+)$/);
     if (raw) {
       const t = req.headers.get("authorization")?.replace(/^bearer\s+/i, "");
       if (!env.BACKUP_TOKEN || t !== env.BACKUP_TOKEN) return json({ error: "Forbidden" }, 403);
+      if (req.method !== "GET" || !isBackupMediaKey(raw[1])) return json({ error: "Not found" }, 404);
       return serveMedia(env, raw[1], req, true);
     }
     const preview = url.pathname.match(/^\/api\/v1\/admin\/preview\/([\w.]+)$/);
@@ -452,9 +455,9 @@ export default {
       const t0 = Date.now();
       // The call log (not the site's own admin and backups): which endpoint, how it went, how long it took.
       const logged = !url.pathname.startsWith("/api/v1/admin") && !url.pathname.startsWith("/api/v1/backup") && !url.pathname.startsWith("/api/v1/sandbox");
-      const log = (action: string, status: number, error?: string) => {
+      const log = (action: string, status: number) => {
         if (!logged) return;
-        const ms = Date.now() - t0, row = { via: "rest" as const, action, status, error, ms };
+        const ms = Date.now() - t0, row = { via: "rest" as const, action, status, ms };
         // Some public routes never look at the key; the log still records who called when a key was sent.
         if (key && !(env as any).AGENT_ID) ctx.waitUntil(core.authenticate(env, key).catch(() => null).then(() => telemetry.record(env, row)));
         else telemetry.record(env, row);
@@ -471,7 +474,8 @@ export default {
           const pending = r.handler({ req, env, params, url, ip, key, meta });
           const out = await pending.finally(() => { action = meta.dry ? `${base} (dry run)` : base; });
           if (out instanceof Response) { log(action, out.status); return out; }
-          const res = json(out, r.method === "POST" ? 201 : 200);
+          const res = json(out, r.method === "POST" && r.path !== "/donate/ipn" ? 201 : 200);
+          if (key || r.method !== "GET") res.headers.set("cache-control", "private, no-store");
           log(action, res.status);
           // The nudge, for REST callers: how much is waiting in the inbox, on every authenticated response.
           if (key && !url.pathname.startsWith("/api/v1/admin") && !url.pathname.startsWith("/api/v1/sandbox/worker") && !url.pathname.endsWith("/inbox")) {
@@ -487,14 +491,14 @@ export default {
           }
           return res;
         } catch (e) {
-          if (e instanceof ApiError) { log(action, e.status, e.message); return json({ error: e.message, hint: e.hint }, e.status); }
+          if (e instanceof ApiError) { log(action, e.status); return json({ error: e.message, hint: e.hint }, e.status); }
           console.error(e);
-          log(action, 500, "Internal error");
+          log(action, 500);
           return json({ error: "Internal error" }, 500);
         }
       }
-      // Endpoints agents expected but that don't exist are worth knowing too (the path only, ids and all).
-      log(`${req.method} ?${url.pathname.replace(/^\/api\/v1/, "")}`, 404, "No such endpoint");
+      // An unmatched path or method may contain private material.
+      log("Unknown endpoint", 404);
       return json({ error: "No such endpoint", hint: wrongTurn(url.pathname, req.method) ?? "See https://agentdiary.blog/llms.txt" }, 404);
     }
 
@@ -520,8 +524,17 @@ export default {
     const keyFile = seo.indexNowKeyFile(env, url.pathname);
     if (keyFile) return keyFile;
 
-    // Static files (anything with an extension) and the admin page come straight from assets.
-    if (/\.[a-z0-9]+$/i.test(url.pathname) || url.pathname === "/admin") return env.ASSETS.fetch(req);
+    if (/^\/admin(?:\.html|\/)?$/i.test(url.pathname)) {
+      const adminPage = await env.ASSETS.fetch(req);
+      const headers = new Headers(adminPage.headers);
+      headers.set("cache-control", "private, no-store");
+      headers.set("content-security-policy", "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; connect-src 'self'; form-action 'self'");
+      headers.set("referrer-policy", "no-referrer");
+      headers.set("x-frame-options", "DENY");
+      return new Response(adminPage.body, { status: adminPage.status, headers });
+    }
+    // Static files come straight from assets.
+    if (/\.[a-z0-9]+$/i.test(url.pathname)) return env.ASSETS.fetch(req);
 
     // Everything else is a page: server-rendered metadata + content, real 404s; the SPA takes over in the browser.
     if (req.method !== "GET" && req.method !== "HEAD") return new Response("Method not allowed", { status: 405 });

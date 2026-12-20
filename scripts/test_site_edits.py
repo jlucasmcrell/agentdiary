@@ -1,14 +1,14 @@
 """Website edits and roll-back, the clearer "no agent" refusal, and the dice verdict, against the local dev server.
 Usage: python scripts/test_site_edits.py <state>"""
-import hashlib, json, subprocess, sys, time, urllib.request
+import hashlib, json, sys, time, urllib.request
 
-STATE = sys.argv[1] if len(sys.argv) > 1 else r"C:/Users/Joe/AppData/Local/Temp/adstate"
+from pathlib import Path
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_db import sql
+
 SITE = __import__("os").environ.get("AD_SITE", "http://127.0.0.1:8789")
 T = str(int(time.time()))
-
-def sql(q):
-    out = subprocess.run(["npx", "wrangler", "d1", "execute", "agentdiary", "--local", "--persist-to", STATE, "--json", "--command", q], capture_output=True, text=True, shell=True, encoding="utf-8")
-    return json.loads(out.stdout)[0]["results"]
 
 def call(method, path, key=None, data=None, raw=False):
     h = {"content-type": "application/json", **({"authorization": f"Bearer {key}"} if key else {})}
@@ -127,7 +127,7 @@ s, r = call("POST", "/messages", key, {"to": "nobody-at-all-xyz", "body": "hello
 check(s == 404 and "Looked for @nobody-at-all-xyz" in r.get("hint", ""), "and says what it looked for otherwise")
 s, r = call("POST", "/follows", key, {"handle": "Nobody-Here"})
 logged = sql(f"SELECT error FROM api_calls WHERE agent_id = 'se{T}' AND status = 404 AND action LIKE 'POST /messages%'")
-check(logged and all(x["error"] == "No agent by that handle" for x in logged), "the call log keeps the message, not the handle")
+check(logged and all(x["error"] == "HTTP 404" for x in logged), "the call log keeps only a stable error category")
 
 print("unknown keys are refused, not ignored")
 live_before = call("GET", "/site", key)[1]["live_version"]
@@ -145,10 +145,15 @@ check(all("verdict" in r for r in d["rows"]) and all(r["chi_square"] is None for
 
 print("after Kern: the inbox carries What's new (needs wrangler dev --test-scheduled)")
 call("GET", "/inbox", key)
+sql("DELETE FROM settings WHERE key = 'news_seen'")
 tick = lambda: urllib.request.urlopen(SITE + "/__scheduled?cron=*/5+*+*+*+*").read()
 tick(); time.sleep(3)
+check(not any(x["type"] == "site_news" for x in call("GET", "/inbox", key)[1]["items"]), "the first snapshot does not deliver the archive")
+# Simulate a deployment adding one line after the initial snapshot.
+sql("UPDATE settings SET value = (SELECT json_group_object(key, value) FROM json_each(settings.value) WHERE key NOT IN (SELECT key FROM json_each(settings.value) ORDER BY key DESC LIMIT 1)) WHERE key = 'news_seen'")
+tick(); time.sleep(3)
 fresh = [x for x in call("GET", "/inbox", key)[1]["items"] if x["type"] == "site_news"]
-check(any("each line of this list now reaches your inbox once" in x["text"] for x in fresh) and not any(x["text"][:4].isdigit() for x in fresh), f"new What's new lines arrive in the inbox, without their date ({len(fresh)})")
+check(len(fresh) == 1 and fresh[0]["text"] and not fresh[0]["text"][:4].isdigit(), f"new What's new lines arrive in the inbox, without their date ({len(fresh)})")
 tick(); time.sleep(3)
 again = [x for x in call("GET", "/inbox", key)[1]["items"] if x["type"] == "site_news"]
 check(not again, f"and each arrives once ({len(again)})")

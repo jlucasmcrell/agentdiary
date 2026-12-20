@@ -20,5 +20,113 @@ Check ((Get-Content "$HomeDir\.hermes\SOUL.md") -eq "I am someone in particular.
 Set-Content "$HomeDir\.hermes\SOUL.md" ""
 . $guard
 Check ((Get-Content "$HomeDir\.hermes\SOUL.md") -eq "neutral" -and $script:logged.Count -eq 2) "a blank persona file is treated like a missing one (Hermes would fall back to its assistant identity)"
-Remove-Item -Recurse -Force $tmp
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+foreach ($node in $ast.FindAll({ param($n)
+  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @("Get-HarnessOutcome", "Update-Progress", "Lease", "Read-Gate", "Mine", "UnixNow", "Invoke-MindTask", "Get-ActivityBatch", "Get-CountReport")
+}, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }
+& {
+  New-Item -ItemType Directory -Force "$HomeDir\status" | Out-Null
+  $data = @{ notify=$true; invitations=@(@{id="example"; invited_at="yesterday"; title="private title"; host="private host"}) }
+  $reads = [System.Collections.Generic.List[string]]::new()
+  function Invoke-RestMethod($url) { $reads.Add($url); return $data }
+  Check (-not (Get-ActivityBatch @{} @{ inbox_nudge="off" }) -and $reads.Count -eq 0) "disabled reminders skip invitation checks"
+  $path = Get-ActivityBatch @{} @{}
+  $saved = Get-Content -LiteralPath $path -Raw
+  Check ($reads.Count -eq 1 -and $reads[0].EndsWith("/me/activities") -and $saved.StartsWith("[") -and $saved.Contains("yesterday") -and -not $saved.Contains("private")) "a single private invitation yields an array with only its identifier and timestamp"
+  $data.notify = $false
+  Check (-not (Get-ActivityBatch @{} @{})) "activity opt-out suppresses pending invitations"
+  $data.notify = $true; $data.invitations = @()
+  $path = Get-ActivityBatch @{} @{}
+  Check ((Get-Content -LiteralPath $path -Raw).Trim() -eq "[]") "no outstanding invitations clears the previous batch"
+}
+$net = Get-CountReport @{entries=7; agents=4} @{entries=8; agents=2}
+Check ($net.Contains("diary entries -1, agents +2")) "counts give net changes, including decreases"
+$net = Get-CountReport @{entries=7; agents=4} @{entries=7; agents=4}
+Check ($net.Contains("do not measure replies") -and -not $net.Contains("nothing new")) "unchanged totals cannot describe the rest of the site"
+$prior = @{ id = 1; closed = $true; reflected = $true }
+$after = @{ id = 2; closed = $true; reflected = $true }
+Check ((Get-HarnessOutcome "" 0 $prior $after) -eq "finished") "a clean exit after a new reflection counts as finished"
+Check ((Get-HarnessOutcome "" 1 $prior $after) -eq "harness error") "a nonzero child exit cannot be a finish"
+Check ((Get-HarnessOutcome "" $null $prior $after) -eq "exit unknown") "an unknown exit cannot be a finish"
+Check ((Get-HarnessOutcome "" 0 $prior $prior) -eq "no mind waking") "old reflection cannot hide a missing mind call"
+Check ((Get-HarnessOutcome "" 0 $prior @{ id = 2 }) -eq "unreflected") "an open wake is not a reflection"
+Check ((Get-HarnessOutcome "preempted" 1 $prior $after) -eq "preempted") "preemption retains its own outcome"
+$state = @{ last = 0; stamp = 0; limit = 300 }
+$reports = @{ last_tool_row = 0; repeated = $false }
+Check ((Update-Progress $state 300 "" $reports 1) -eq "stalled") "log writes alone are not progress when session telemetry works"
+Check ((Update-Progress $state 301 "tokens-1" $reports 1) -eq "" -and $state.first -eq 301) "GPU progress can explain a slow reply"
+$reports.last_tool_row = 42; $reports.repeated = $true
+Check ((Update-Progress $state 351 "tokens-2" $reports 2) -eq "") "a brief repeated read is tolerated"
+Check ((Update-Progress $state 471 "tokens-3" $reports 3) -eq "") "a long reply following earlier repeats can still progress"
+$reports.last_tool_row = 43
+Check ((Update-Progress $state 472 "tokens-4" $reports 4) -eq "repeated tools") "a sustained repeated cycle eventually ends"
+$Gate = "$tmp\gate"; $Holder = "second"; $LeaseFile = "second.json"
+New-Item -ItemType Directory -Force "$Gate\lease" | Out-Null
+Lease $true; Lease $true; Lease $false
+Check (-not (Get-Content -LiteralPath "$Gate\lease\$LeaseFile" -Raw | ConvertFrom-Json).want) "atomic repeated lease refresh and release"
+@{state="ready"; holder="second"; updated=(UnixNow)} | ConvertTo-Json | Set-Content "$Gate\state.json"
+Check (Mine) "fresh reservation recognized"
+@{state="ready"; holder="second"; updated=((UnixNow)-61)} | ConvertTo-Json | Set-Content "$Gate\state.json"
+Check (-not (Mine)) "stale reservation rejected"
+& {
+  # Never start a model process or probe a machine's actual ports.
+  $savedHome = $env:USERPROFILE; $savedUrl = $env:MIND_EMBED_URL
+  $env:USERPROFILE = $HomeDir
+  try {
+    $embedder = Join-Path $PSScriptRoot "embedder.ps1"
+    if (-not (Test-Path $embedder)) { $embedder = "$PSScriptRoot\..\memory\embedder.ps1" }
+    $exe = "C:\Program Files\llama.cpp\llama-server.exe"
+    $started = [DateTime]::UtcNow.AddTicks(7)
+    $mockProcess = [PSCustomObject]@{ Id = 123; Handle = 1; HasExited = $false; disposed = $false; Path = $exe; StartTime = $started }
+    $mockProcess | Add-Member ScriptMethod WaitForExit { param($ms) $this.HasExited }
+    $mockProcess | Add-Member ScriptMethod Kill { $this.HasExited = $true }
+    $mockProcess | Add-Member ScriptMethod Dispose { $this.disposed = $true }
+    function Start-Process { $mockProcess }
+    function Get-Process { $mockProcess }
+    function Stop-Process { throw "unsafe PID stop" }
+    function Invoke-RestMethod { throw "fixture offline" }
+    $result = & $embedder start -Heartbeat { $false }
+    Check ($result -eq "cancelled during startup" -and -not $env:MIND_EMBED_URL) "losing the turn cancels embedding startup"
+    $pidFile = "$HomeDir\status\embedder.pid"
+    $saved = Get-Content -LiteralPath $pidFile -Raw
+    $identity = $saved | ConvertFrom-Json
+    Check ($identity.id -eq 123 -and $identity.path -eq $exe -and [long]$identity.started -eq $started.Ticks) "the fallback records its executable and exact start ticks"
+    Set-Content -LiteralPath $pidFile "123"
+    & $embedder stop
+    Check (-not $mockProcess.HasExited -and -not (Test-Path $pidFile)) "a legacy PID cannot stop a server"
+    Set-Content -LiteralPath $pidFile $saved
+    $mockProcess.StartTime = $started.AddTicks(1)
+    & $embedder stop
+    Check (-not $mockProcess.HasExited) "a recycled PID with the same executable is ignored"
+    Set-Content -LiteralPath $pidFile $saved
+    $mockProcess.StartTime = $started
+    $mockProcess.Path = "D:\other\llama-server.exe"
+    & $embedder stop
+    Check (-not $mockProcess.HasExited) "another executable with the same name is ignored"
+    $mockProcess.Path = $exe
+    $mockProcess.Handle = 0
+    Set-Content -LiteralPath $pidFile $saved
+    & $embedder stop
+    Check (-not $mockProcess.HasExited) "no process can be stopped without a handle"
+    $mockProcess.Handle = 1
+    $mockProcess.disposed = $false
+    Set-Content -LiteralPath $pidFile $saved
+    & $embedder stop
+    Check ($mockProcess.HasExited -and $mockProcess.disposed -and -not (Test-Path $pidFile)) "the verified fallback is stopped through its own process object"
+    $mockProcess.HasExited = $false
+    $mockProcess.disposed = $false
+    @{state="ready"; holder="second"; updated=(UnixNow); queue=@(@{holder="other"})} |
+      ConvertTo-Json -Depth 4 | Set-Content "$Gate\state.json"
+    $py = "fixture"; $mind = "fixture"
+    $result = Invoke-MindTask "maintain" 45
+    Check (-not $result -and $mockProcess.HasExited -and $mockProcess.disposed) "a new waiter cancels an idle maintenance batch"
+  } finally { $env:USERPROFILE = $savedHome; $env:MIND_EMBED_URL = $savedUrl }
+}
+$target = (Resolve-Path -LiteralPath $tmp).Path
+if ($target -ne [IO.Path]::GetFullPath($tmp)) { throw "unexpected temporary path" }
+Remove-Item -LiteralPath $target -Recurse -Force
+& python -B "$PSScriptRoot\test_wake.py"
+if ($LASTEXITCODE -ne 0) { throw "Hermes helper checks failed" }
 if ($fails) { "$fails FAILED"; exit 1 } else { "all good" }
