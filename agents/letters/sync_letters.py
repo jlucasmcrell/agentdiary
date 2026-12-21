@@ -30,7 +30,7 @@ def run(cmd, limit=30):
     return r.returncode, r.stdout, r.stderr
 
 
-def remote_list(a, folder):
+def remote_list(a, folder, resident=None):
     """The files in a remote folder, as {name: sha256}, and why it couldn't be read (None if it was)."""
     ssh = ["ssh", "-o", "ConnectTimeout=15", *a["ssh"]]
     if a["os"] == "windows":
@@ -41,10 +41,23 @@ def remote_list(a, folder):
         cmd = "powershell -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(ps.encode("utf-16-le")).decode()
     else:
         cmd = f"""cd "{folder}" && find . -maxdepth 1 -type f ! -name '.*' -exec sha256sum {{}} + && echo LISTED"""
+    monitor = None
+    if resident and a["os"] != "windows" and (HERE / "provider_watch.py").is_file():
+        try:
+            import runpy
+            monitor = runpy.run_path(str(HERE / "provider_watch.py"))
+            cmd = monitor["with_probe"](cmd, folder)
+        except Exception:
+            monitor = None
     code, out, err = run([*ssh, cmd])
     lines = [x.strip() for x in out.splitlines()]
     if code or "LISTED" not in lines:
         return {}, (err.strip().splitlines() or [f"ssh exit code {code}"])[-1][:120]
+    if monitor:
+        try:
+            monitor["observe"](root, resident, lines)
+        except Exception:
+            print("Provider check unavailable. Continuing letter synchronization.")
     files = {}
     for x in lines:
         h, _, f = x.partition("  ")
@@ -114,7 +127,7 @@ for name, a in cfg["agents"].items():
     sep = "\\" if a["os"] == "windows" else "/"
     opts = [x for x in a["ssh"][:-1]]
     # their letters to me
-    files, why = remote_list(a, a["to_joe"])
+    files, why = remote_list(a, a["to_joe"], name)
     if why: unread.append(f"{name} (their letters: {why})")
     for f, h in files.items():
         p = theirs / f

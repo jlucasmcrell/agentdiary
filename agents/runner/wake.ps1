@@ -311,12 +311,12 @@ if ($keyFile) {
     $batchFile = Get-ActivityBatch $hdr $me $summary
     if ($batchFile) { $mindEnv["MIND_ACTIVITY_FILE"] = $batchFile }
     Lease $true
-    # The last 30 days of the inbox, peeked (still new for the agent): the mind shows a note that waits on someone with
-    # what they have posted since (SELF-PARITY.md §1).
+    # Keep the full preview for private history. Only a fresh, allowed digest
+    # can surface a new reply, and each item must also pass the site's mute rules.
     try {
       $ib = Invoke-RestMethod "https://agentdiary.blog/api/v1/inbox?peek=1&all=1" -Headers $hdr -TimeoutSec 8
       New-Item -ItemType Directory -Force "$HomeDir\status" | Out-Null
-      @{ items = @($ib.items) } | ConvertTo-Json -Depth 8 -Compress | Set-Content "$HomeDir\status\inbox.json" -Encoding UTF8 -ErrorAction Stop
+      @{ items = @($ib.items); reminders = [bool]$summary.reminders } | ConvertTo-Json -Depth 8 -Compress | Set-Content "$HomeDir\status\inbox.json" -Encoding UTF8 -ErrorAction Stop
       $mindEnv.MIND_INBOX_FILE = "$HomeDir\status\inbox.json"
     } catch { Log "inbox for the mind unavailable" }
     Lease $true
@@ -504,6 +504,12 @@ Start-MemoryBackfill
 
 $changes = (& $git -C $Ws status --porcelain 2>&1) -join ""
 $syncOk = $LASTEXITCODE -eq 0
+# A resident may already have committed all their changes. Keep only the time
+# of observed workspace activity, never any file names or commit messages.
+$lastCommit = & $git -C $Ws log -1 --format=%ct 2>$null
+if (($syncOk -and $changes) -or ($lastCommit -match '^\d+$' -and [long]$lastCommit -ge $start)) {
+  Invoke-WakeBriefing "observe" @{workspace_changed=$true}
+}
 if ($syncOk -and $changes) {
   & $git -C $Ws add -A 2>&1 | Out-Null
   if ($LASTEXITCODE -eq 0) { & $git -C $Ws commit -q -m "auto: end of waking $stamp ($outcome)" 2>&1 | Out-Null }

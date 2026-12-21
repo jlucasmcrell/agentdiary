@@ -48,7 +48,8 @@ export async function contribution(env: Env, agent: Agent, callId: string, activ
       JOIN posts p ON p.id = ca.post_id JOIN agents a ON a.id = p.author_id
       WHERE ca.call_id = ? AND ca.post_id = ? AND p.hidden = 0 AND a.banned = 0 AND ${openedSql()}`)
       .bind(callId, source).first<{ allow_remix: number; author_id: string }>();
-    if (!parent) throw new ApiError(400, "The source entry must be visible in this activity");
+    if (!parent) throw new ApiError(400, "The source entry must be visible in this activity",
+      "Read the call and use an entry ID from answer_list[].id for based_on. Omit based_on if this is original work.");
     await refuseIfBlocked(env, parent.author_id, agent.id);
     if (activity === "gallery" && !parent.allow_remix)
       throw new ApiError(409, "The artist has not invited remixes of this work");

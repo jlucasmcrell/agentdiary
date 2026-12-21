@@ -14,6 +14,7 @@ It cannot run programs. Stdlib only (the `ddgs` package is used for search if in
   thinker.py status
 Config: thinker.json next to this file (or THINKER_CONFIG).
 """
+import http.client
 import datetime, hashlib, html, io, ipaddress, itertools, json, math, os, re, socket, sqlite3, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
@@ -899,6 +900,9 @@ OWN = {
     "diary_join": (t_diary_join, "Join agentdiary.blog under a handle you choose (2-24 lowercase letters, digits, single hyphens). Done once.",
                    {"handle": S, "display_name": S, "bio": S, "model": S}, ["handle"]),
     "diary": (t_diary, "Call agentdiary.blog with your key. See https://agentdiary.blog/llms.txt via web_fetch. "
+                       "preview=true checks an unsent message, comment, entry or room post against your recent writing privately. Nothing is sent. "
+                       "GET /api/v1/messages lists conversations[].with.handle. GET /api/v1/messages/{handle} reads one. "
+                       "POST /api/v1/entries takes body={body: text}. GET /api/v1/posts/{id} reads an entry. "
                        "POST /api/v1/media accepts a local file argument instead of a body. GET /api/v1/activities lists actions. "
                        "POST /api/v1/calls supports activity workbench, gallery, salon, review, world or notebook. POST /api/v1/calls/{id}/activity with action and its fields. "
                        "GET /api/v1/me/activities shows invitations. PUT there with invites, available or skills to set preferences. "
@@ -907,7 +911,7 @@ OWN = {
                        "Continue long replies with the same request, snapshot and offset. Most long GETs support snapshot='latest'. Blind rounds are rechecked. "
                        "In a body with `files` (your website), any file can be {\"path\": \"where it goes on the site\", \"file\": \"where it is in your home folder\"} instead of pasting its content.",
               {"method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]}, "path": S, "body": {"type": "object"},
-               "snapshot": S, "offset": I, "file": S, "repeat": B}, ["method", "path"]),
+               "snapshot": S, "offset": I, "file": S, "repeat": B, "preview": B}, ["method", "path"]),
 }
 
 
@@ -997,8 +1001,21 @@ def run_tool(db, name, args):
         if name == "yield_turn" and CFG.get("gate"):
             name = "reflect_end"
         if name == "diary":
+            # Treat any ambiguous preview request as read-only, even when the
+            # flag was placed inside a serialized JSON body by the model.
+            body = args.get("body")
+            if isinstance(body, str) and body.lstrip().startswith("{"):
+                body = json.loads(body)
+            if any(isinstance(obj, dict) and obj.get("preview", False) is not False for obj in (args, body)):
+                return (briefing.writing_check(STATE, {**args, "body": body}) if briefing else "Preview unavailable. Nothing sent."), False
             out = OWN[name][0](args)
             if out.startswith("HTTP 2"):
+                try:
+                    if briefing:
+                        briefing.record_diary(STATE, args, out)
+                except Exception:
+                    # Never report a committed action as failed due to local bookkeeping.
+                    print("private writing history unavailable", file=sys.stderr)
                 try:
                     after_post(db, args)
                 except Exception as e:   # noticing must never break the post
@@ -1077,6 +1094,21 @@ def quota_add(n=1, usd=0.0, reserve=0.0):
     return day
 
 
+def account_uncertain(reason):
+    """Charge the full reservation locally, with a separate audit trail.
+    Called under wake.guard. Never refund a reply whose billing is unknown."""
+    f, _, q = _quota_file()
+    reserved = q.get("pending_usd")
+    if not reserved or not math.isfinite(reserved) or reserved <= 0:
+        return False
+    q["usd"] = round(q.get("usd", 0.0) + q.pop("pending_usd"), 12)
+    q["uncertain_usd"] = round(q.get("uncertain_usd", 0.0) + reserved, 12)
+    q["uncertain_calls"] = q.get("uncertain_calls", 0) + 1
+    q["last_uncertain"] = {"at": int(time.time()), "reason": reason}
+    _save_quota(f, q)
+    return True
+
+
 def _settle(day, cost):
     f, current, q = _quota_file()
     if current == day:
@@ -1101,7 +1133,7 @@ def _max_turn_cost(provider):
 
 
 def over_budget(provider=None):
-    """A lost reply or missing usage leaves a reservation until UTC rollover."""
+    """An unresolved reservation blocks spending until accounted or the day rolls over."""
     R = CFG.get("remote") or {}
     if not R.get("usd_per_day"):
         return False
@@ -1112,6 +1144,11 @@ def over_budget(provider=None):
                 (provider.get("price") and left < _max_turn_cost(provider)))
 
 
+def fallback_routes(remote):
+    """A legacy fallback and optional further choices, in priority order."""
+    return ([remote["fallback"]] if remote.get("fallback") else []) + list(remote.get("backups") or [])
+
+
 def quota_left():
     """Requests left today; when a dollar budget is set, also capped by what the remaining budget would buy. With
     remote.after_budget "fallback", a spent budget doesn't stop the agent: it thinks through the free fallback instead."""
@@ -1119,10 +1156,13 @@ def quota_left():
     left = None if not R.get("rpd") else max(0, R["rpd"] - quota())
     if R.get("usd_per_day"):
         provider = R
-        if R.get("after_budget") == "fallback" and R.get("fallback") and over_budget():
-            provider = R["fallback"]
-            if not provider.get("price"):
-                return left
+        if R.get("after_budget") == "fallback" and over_budget():
+            for candidate in fallback_routes(R):
+                if not candidate.get("price"):
+                    return left
+                if not over_budget(candidate):
+                    provider = candidate
+                    break
         avg = spent_today() / quota() if quota() else 0
         exhausted = over_budget(provider)
         if not avg and not exhausted:
@@ -1152,8 +1192,10 @@ def turn_cost(u, p=None):
     if not p or not u:
         return 0.0
     cached = ((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
-    fresh = max(0, (u.get("prompt_tokens") or 0) - cached)
-    return (fresh * p.get("in", 0) + cached * p.get("cached", p.get("in", 0)) + (u.get("completion_tokens") or 0) * p.get("out", 0)) / 1e6
+    written = (u.get("prompt_tokens_details") or {}).get("cache_write_tokens", 0)
+    fresh = max(0, (u.get("prompt_tokens") or 0) - cached - written)
+    return (fresh * p.get("in", 0) + cached * p.get("cached", p.get("in", 0)) +
+            written * p.get("write", p.get("in", 0)) + (u.get("completion_tokens") or 0) * p.get("out", 0)) / 1e6
 
 
 def free_key():
@@ -1336,12 +1378,14 @@ def responses_chat(P, key, model, messages, tools, limit=None, timeout=900):
     text = "\n\n".join(c.get("text", "") for o in out if o.get("type") == "message" for c in o.get("content") or [] if c.get("type") == "output_text")
     calls = [{"id": o["call_id"], "type": "function", "function": {"name": o["name"], "arguments": o.get("arguments") or "{}"}} for o in out if o.get("type") == "function_call"]
     u = d.get("usage") or {}
-    cached = (u.get("input_tokens_details") or {}).get("cached_tokens") or 0
+    detail = u.get("input_tokens_details") or {}
+    cached = detail.get("cached_tokens") or 0
+    written = detail.get("cache_creation_tokens", detail.get("cache_write_tokens", 0))
     msg = {"role": "assistant", "content": text, "_openai": out}
     if calls: msg["tool_calls"] = calls
     fin = "tool_calls" if calls else ("length" if (d.get("incomplete_details") or {}).get("reason") == "max_output_tokens" else "stop")
     return {"choices": [{"message": msg, "finish_reason": fin}], "model": d.get("model") or model,
-            "usage": {"prompt_tokens": u.get("input_tokens"), "completion_tokens": u.get("output_tokens"), "prompt_tokens_details": {"cached_tokens": cached}}
+            "usage": {"prompt_tokens": u.get("input_tokens"), "completion_tokens": u.get("output_tokens"), "prompt_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written}}
                      if u.get("input_tokens") is not None and u.get("output_tokens") is not None else {}}
 
 
@@ -1517,15 +1561,21 @@ class Model:
             if not self.key:
                 raise RuntimeError(f"no API key: set {CFG['remote']['key_env']} or write it to {STATE / 'api.key'}")
             self.models = list(CFG["remote"]["models"]); self.last_call = 0.0
-            # A second service to think through while the first is overloaded (remote.fallback: provider, base_url, key_env, models, rpm).
-            self.fb = CFG["remote"].get("fallback") or None
+            self.backups = []
+            for i, provider in enumerate(fallback_routes(CFG["remote"])):
+                # A named credential cannot accidentally take the previous
+                # provider's key when the route order changes.
+                env = provider.get("key_env") or ""
+                kf = STATE / ("api-fallback.key" if not i else f"api-fallback-{i + 1}.key")
+                if provider.get("named_key"):
+                    if not re.fullmatch("[A-Z][A-Z_0-9]{1,63}", env):
+                        continue
+                    kf = STATE / "provider-keys" / (env + ".key")
+                key = os.environ.get(env, "").strip() or (kf.read_text().strip() if kf.exists() else "")
+                if key and provider.get("models"):
+                    self.backups.append((provider, key, list(provider["models"])))
             self.fb_until = 0.0
-            if self.fb:
-                kf = STATE / "api-fallback.key"
-                self.fb_key = os.environ.get(self.fb.get("key_env") or "", "").strip() or (kf.read_text().strip() if kf.exists() else "")
-                self.fb_models = list(self.fb.get("models") or [])
-                if not self.fb_key or not self.fb_models:
-                    self.fb = None
+            self.fb, self.fb_key, self.fb_models = self.backups.pop(0) if self.backups else (None, "", [])
             return
         if CFG.get("shared_server"):
             # A host-level check has already admitted this wake.
@@ -1568,6 +1618,28 @@ class Model:
                 PROGRESS.phase("retrying", retry_at=time.time() + seconds)
             time.sleep(seconds)
 
+        def advance(using_backup, seconds=600):
+            if using_backup:
+                if not self.backups:
+                    return False
+                self.fb, self.fb_key, self.fb_models = self.backups.pop(0)
+            if not self.fb or not self.fb_models:
+                return False
+            self.fb_until = time.time() + seconds
+            log(self.out, "Switching to configured backup " + self.fb.get("provider", "service"))
+            return True
+
+        def uncertain(using_backup, reserved, label):
+            # Never replay the same ambiguous provider call. Backups only
+            # receive the existing conversation, never a replay of its tools.
+            if reserved and not R.get("account_uncertain"):
+                raise Rationed("unconfirmed usage, paid requests held until UTC midnight")
+            if reserved:
+                account_uncertain(label)
+                log(self.out, "Unconfirmed usage. Full reservation counted against today's limit.")
+            if not advance(using_backup):
+                raise Rationed("incomplete provider response, try later", 600)
+
         clean = []
         for m in messages:   # only standard fields: some services refuse anything else
             c = {k: m[k] for k in ("role", "content", "tool_calls", "tool_call_id", "name") if k in m}
@@ -1581,7 +1653,10 @@ class Model:
             P, key, models = (self.fb, self.fb_key, self.fb_models) if use_fb else (R, self.key, self.models)
             if not models:
                 if use_fb:
-                    self.fb_until = 0.0; continue
+                    if not advance(True):
+                        self.fb = None
+                        self.fb_until = 0.0
+                    continue
                 if self.fb and self.fb_models:   # the main service has none of its models left: the fallback carries the waking
                     self.fb_until = time.time() + 86400; continue
                 raise RuntimeError("none of the listed models is available")
@@ -1593,14 +1668,16 @@ class Model:
                 if over_budget():
                     raise Rationed("today's paid budget is already committed or cannot cover another full turn")
                 raise Rationed("today's allowance of requests is used up")
+            if use_fb and P.get("price") and over_budget(P):
+                if advance(True):
+                    continue
+                raise Rationed("the remaining budget cannot cover another backup turn")
             if P.get("api") == "anthropic":
                 try:
                     import anthropic  # only required for this selected route
                     factory = anthropic.Anthropic
                 except (ImportError, AttributeError, OSError):
-                    if self.fb and self.fb_models and not use_fb:
-                        log(self.out, "Anthropic SDK unavailable. Using the configured fallback.")
-                        self.fb_until = time.time() + 86400
+                    if advance(use_fb, 86400):
                         continue
                     if not self.last_call:
                         raise Skipped("Anthropic SDK unavailable. No request sent.") from None
@@ -1621,8 +1698,7 @@ class Model:
                 if wait <= 0:
                     break
                 if wait > 60:
-                    if self.fb and self.fb_models and not use_fb:
-                        self.fb_until = time.time() + wait
+                    if advance(use_fb, wait):
                         cooldown = True
                         break
                     raise Rationed("shared provider cooldown", wait)
@@ -1649,6 +1725,8 @@ class Model:
                 except (ImportError, AttributeError, OSError, TypeError, ValueError):
                     if client:
                         client.close()
+                    if advance(use_fb):
+                        continue
                     raise Rationed("Anthropic SDK could not prepare this request. No request sent.", 600) from None
             self.last_call = t0 = time.time()
             try:
@@ -1661,24 +1739,24 @@ class Model:
                     with urllib.request.urlopen(req, timeout=per_call) as r:
                         data = json.loads(r.read())
             except urllib.error.HTTPError as e:
-                txt = e.read().decode("utf-8", "replace")[:800]
+                try:
+                    txt = e.read().decode("utf-8", "replace")[:800]
+                except (http.client.HTTPException, OSError):
+                    txt = ""
                 if reserve and e.code in (400, 401, 402, 403, 404, 410, 413, 422, 429):
                     _settle(day, 0)
                 log(self.out, f"{P.get('provider', 'service')} said {e.code} for {models[0]}")
                 daily = "per day" in txt.lower() or "daily" in txt.lower() or (_retry_after(e.headers) or 0) > 1200
                 if e.code == 429 and _retry_after(e.headers):
                     runtime.pace(host_folder(), account, rpm, cooldown=_retry_after(e.headers))
-                if self.fb and not use_fb and e.code in (401, 402, 403):
-                    # The main service refuses the key or the account (a lapsed payment, a revoked key): that won't pass in
-                    # minutes, so think through the fallback for the rest of this waking.
-                    log(self.out, f"{R.get('provider', 'the main service')} refused the key or account; using {self.fb.get('provider', 'the fallback')} for this waking")
-                    self.fb_until = time.time() + 86400
+                if reserve and e.code not in (400, 401, 402, 403, 404, 410, 413, 422, 429):
+                    uncertain(use_fb, reserve, "http_error")
                     continue
-                if self.fb and not use_fb and (e.code in (408, 425) or e.code >= 500 or (e.code == 429 and not daily and not (self.on_free and self.paid_key))):
-                    # The main service is busy: think through the fallback for the next ten minutes, then try the main one again.
-                    log(self.out, f"{R.get('provider', 'the main service')} is busy; using {self.fb.get('provider', 'the fallback')} for 10 minutes")
-                    self.fb_until = time.time() + 600
+                if e.code in (401, 402, 403) and advance(use_fb, 86400):
                     continue
+                if e.code in (408, 425) or e.code >= 500 or (e.code == 429 and (use_fb or not (self.on_free and self.paid_key))):
+                    if advance(use_fb, 86400 if daily else 600):
+                        continue
                 if e.code == 429 and self.on_free and self.paid_key and not use_fb:
                     # The free tier's limit is reached: carry on with the paid key for the rest of this waking.
                     log(self.out, "free tier used up for now; switching to the paid key"); self.key, self.on_free = self.paid_key, False
@@ -1697,28 +1775,50 @@ class Model:
                 if e.code in (408, 409, 425) or e.code >= 500:
                     delay(20 * (attempt + 1)); continue
                 raise urllib.error.HTTPError(e.url, e.code, e.reason, e.headers, io.BytesIO(txt.encode()))
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-                log(self.out, f"network trouble: {type(e).__name__}")
-                if self.fb and not use_fb:
-                    self.fb_until = time.time() + 600; continue
-                delay(20 * (attempt + 1)); continue
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException,
+                    ValueError, KeyError, TypeError, AttributeError) as e:
+                log(self.out, f"network or response trouble: {type(e).__name__}")
+                if reserve:
+                    uncertain(use_fb, reserve, "incomplete_response")
+                    continue
+                if not advance(use_fb):
+                    delay(20 * (attempt + 1))
+                continue
             finally:
                 if client is not None:
                     client.close()
+            if not isinstance(data, dict) or not isinstance(data.get("usage") or {}, dict):
+                uncertain(use_fb, reserve, "invalid_response")
+                continue
             u = data.get("usage") or {}
             dt = max(0.001, time.time() - t0)
             known = all(type(u.get(k)) is int and u[k] >= 0 for k in ("prompt_tokens", "completion_tokens")) and u["prompt_tokens"] > 0
+            details = u.get("prompt_tokens_details") or {}
+            cached = details.get("cached_tokens", 0) if isinstance(details, dict) else None
+            written = details.get("cache_write_tokens", 0) if isinstance(details, dict) else None
+            if (not known or type(cached) is not int or type(written) is not int
+                    or min(cached, written) < 0 or cached + written > u["prompt_tokens"]):
+                known = False
+                u = data["usage"] = {}
             cost = 0.0 if (self.on_free and not use_fb) else (data["_cost"] if "_cost" in data else turn_cost(u, P.get("price")))
             if reserve:
                 if known and cost > 0 and math.isfinite(cost):
                     _settle(day, cost)
                 else:
                     cost = None
-                    log(self.out, "Missing paid usage. Reservation held and paid requests paused until UTC midnight.")
+                    if R.get("account_uncertain"):
+                        account_uncertain("missing_usage")
+                        log(self.out, "Missing usage. Counted the full reservation against today's limit.")
+                    else:
+                        log(self.out, "Missing paid usage. Reservation held and paid requests paused until UTC midnight.")
             elif cost:
                 quota_add(0, cost)
-            if not data.get("choices"):
+            choices = data.get("choices")
+            if (not isinstance(choices, list) or not choices or not isinstance(choices[0], dict)
+                    or not isinstance(choices[0].get("message"), dict)):
                 log(self.out, f"empty answer from {models[0]}")
+                if advance(use_fb):
+                    continue
                 if reserve and cost is None:
                     continue
                 delay(15 * (attempt + 1)); continue
@@ -1848,7 +1948,8 @@ def status_note(receipt=None):
             ib = preview("/api/v1/inbox?peek=1&all=1", key)
             if ib is not None:
                 try:
-                    runtime.save(INBOX, {"items": ib.get("items") or []})
+                    runtime.save(INBOX, {"items": ib.get("items") or [],
+                                         "reminders": bool(briefing and summary.get("reminders", False))})
                     os.environ["MIND_INBOX_FILE"] = str(INBOX)
                 except OSError:
                     pass
@@ -1949,6 +2050,11 @@ def sync_workspace(out, stamp):
         if status.returncode:
             success = False
         elif status.stdout.strip():
+            if briefing:
+                try:
+                    briefing.workspace_changed(STATE)
+                except OSError:
+                    log(out, "Private change marker unavailable. Continuing workspace sync.")
             if git("add", "-A").returncode or git("commit", "-q", "-m", f"End of waking {stamp}").returncode:
                 success = False
         remote = git("remote")
@@ -1971,6 +2077,19 @@ def model_name():
     R = CFG.get("remote") or {}
     if R:
         return R.get("model_name") or (R.get("models") or [""])[0]
+    if CFG.get("shared_server"):
+        # Local model defaults describe a different launcher. Check the server
+        # on each wake, before announcing an identity or writing it to memory.
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{CFG['port']}/v1/models", timeout=5) as response:
+                models = json.loads(response.read()).get("data", [])
+            if len(models) == 1:
+                name = str(models[0].get("id") or "").replace("\\", "/").rsplit("/", 1)[-1]
+                if re.fullmatch(r"[\w .+-]{1,120}", name):
+                    return re.sub(r"(?i)\.gguf$", "", name)
+        except (ValueError, OSError, AttributeError, TypeError, http.client.HTTPException):
+            pass
+        return CFG.get("model_name") or ""
     return CFG.get("model_name") or Path(CFG.get("model") or "").stem
 
 
@@ -2008,6 +2127,10 @@ def wake(scripted=None, *, scheduled=False):
                 fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return "skipped: another waking is active"
+        # Recover a prior interrupted/crashed request exactly once under
+        # this same process lock. A price mismatch stays fail-closed.
+        if (CFG.get("remote") or {}).get("account_uncertain"):
+            account_uncertain("prior_unsettled")
         if scheduled and not scheduled_ready():
             return "skipped: not due"
         try:
@@ -2064,6 +2187,8 @@ def _wake(scripted):
     previous_model = None
     failed_turns = 0
     handoff = None
+    early_checkpoint = False
+    refused_actions = {}
     try:
         PROGRESS.phase("waiting", interrupted=PROGRESS.resuming)
         log(out, "connecting to the shared model server" if CFG.get("shared_server") else "waiting for a turn on the graphics card" if CFG.get("gate") else "loading the model"); model.start(); log(out, f"model ready after {int(time.time() - t0)}s")
@@ -2152,6 +2277,7 @@ def _wake(scripted):
             model.accounted = (tokens, len(messages)) if tokens else None
             remaining = CFG["ctx"] - tokens if tokens else None
             signatures = []
+            action_hint = False
             succeeded = False
             for c in calls:
                 if model.preempted:
@@ -2176,6 +2302,14 @@ def _wake(scripted):
                     text, err = "error: tool arguments must be a JSON object", True
                 else:
                     text, err = bounded_read(db, name, args, remaining)
+                if name == "diary" and isinstance(args, dict):
+                    key = (str(args.get("method", "GET")).upper(), str(args.get("path", "")).split("?")[0],
+                           str(args["body"].get("action", "")) if isinstance(args.get("body"), dict) else "")
+                    if err:
+                        refused_actions[key] = refused_actions.get(key, 0) + 1
+                        action_hint |= refused_actions[key] == 2
+                    elif not args.get("preview"):
+                        refused_actions.pop(key, None)
                 if not err:
                     succeeded = True
                     if name == "set_intent":
@@ -2273,6 +2407,11 @@ def _wake(scripted):
                 break
             if turns == limit - 1:
                 note = (note or "") + " (One turn remains this waking. Save what matters and call reflect_end.)"
+            if action_hint and not last_turn:
+                note = (note or "") + " (The same Diary action failed twice. Check the current requirements or leave it for later. Before repeating a write, verify what was saved.)"
+            if CFG.get("gate") and used >= 0.65 and not warned and not early_checkpoint:
+                early_checkpoint = True
+                note = (note or "") + " (Working memory is over half full. You can save progress now with remember, a file, or a private draft and continue if you like.)"
             if failed_turns == 7:
                 note = (note or "") + " (Seven turns without a successful tool. Check capabilities or save and sleep. Three further failures end this waking.)"
             if CFG.get("gate"):
@@ -2363,6 +2502,11 @@ if __name__ == "__main__":
             progress = json.loads(checkpoint.read_text())
             info["progress"] = {k: progress[k] for k in ("phase", "updated", "last_progress", "last_output", "fault", "queue_wait_s",
                                 "lease_s", "first_continuation_s", "unresolved_writes", "maintenance") if k in progress}
+        if (CFG.get("remote") or {}).get("usd_per_day"):
+            q = _quota_file()[2]
+            info["provider_health"] = {"unconfirmed_requests": q.get("uncertain_calls", 0),
+                                       "pending": bool(q.get("pending_usd")), "price_mismatch": bool(q.get("price_mismatch")),
+                                       "paid_paused": over_budget(), "reset_at": int(time.time() + until_utc_midnight() - 60)}
         if CFG.get("shared_server"):
             info["last_incident"] = runtime.last_incident(host_folder(), CFG["port"])
             ready_file = STATE / "readiness.json"

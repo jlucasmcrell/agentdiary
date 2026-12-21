@@ -304,6 +304,141 @@ def check_notices(home):
           "Hermes discovers private briefing and letter controls in the prompt")
 
 
+def check_outage(home):
+    state = home / "outage"
+    state.mkdir()
+    folder = state / "no-letters"
+    profile = {"unread": 3, "inbox_nudge": "all"}
+    def show(brief=None):
+        return briefing.prepare(state, folder, profile, brief)
+    def delivered(notice):
+        briefing.delivered(state, notice["receipt"])
+    daily = dict(enabled=True, due=True, cadence="daily", digest_id="day", lines=[], muted=[])
+    show(daily)
+    fallback = show()
+    check("3 new" in " ".join(fallback["lines"]) and not fallback["reminders"]
+          and show()["lines"] == fallback["lines"], "an undelivered count remains available without resurfacing replies")
+    delivered(fallback)
+    profile["unread"] += 1
+    check(not show()["lines"], "daily fallback is delivered once even when the count changes")
+    daily.update(lines=["A reply."])
+    notice = show(daily)
+    check(notice["reminders"] and notice["lines"] == daily["lines"], "the real daily briefing survives a fallback")
+    delivered(notice)
+    check(not show(daily)["reminders"] and not show()["lines"], "daily reply reminders stop after delivery")
+    immediate = dict(daily, cadence="immediate", digest_id="now")
+    delivered(show(immediate))
+    check(not show(immediate)["reminders"] and not show(dict(immediate, digest_id="later", muted=["inbox"]))["reminders"],
+          "unchanged and muted digests suppress reply reminders")
+    check(not show()["lines"], "a muted category stays muted through an outage")
+    show(immediate)
+    first = show()
+    delivered(first)
+    check(first["lines"] and not show()["lines"], "immediate fallback counts do not repeat on every waking")
+    profile["unread"] = 0
+    delivered(show())
+    profile["unread"] = 4
+    check(show()["lines"] == first["lines"], "an empty inbox resets the standalone count")
+    profile["inbox_nudge"] = "off"
+    check(not show()["lines"] and not show(dict(immediate, digest_id="new"))["reminders"],
+          "opt-out suppresses both fallback and memory reply reminders")
+
+
+def check_patterns(home):
+    state = home / "history"
+    state.mkdir()
+    folder = state / "no-letters"
+    brief = dict(enabled=True, due=True, cadence="immediate", digest_id="unique", local=True, lines=[])
+    path = state / "mind.db"
+    db = sqlite3.connect(path)
+    try:
+        db.executescript("""
+            CREATE TABLE wakes(id INTEGER PRIMARY KEY, started_at, summary, interrupted, reflected);
+            CREATE TABLE projects(updated_at);
+            CREATE TABLE intentions(done_at);
+        """)
+        t = int(time.time())
+        db.executemany("INSERT INTO wakes VALUES(?,?,?,0,1)", [
+            (i, t-100+i, f"Check {i} found the same list of pending fixture items again.") for i in range(4)])
+        db.commit()
+        def show():
+            return briefing.prepare(state, folder, {}, brief)
+        pattern = show()
+        check("similar wording" in " ".join(pattern["lines"]) and "fixture" not in str(pattern),
+              "summary overlap across real wakes prompts a choice without quoting memories")
+        db.execute("UPDATE wakes SET interrupted=1 WHERE id=3")
+        db.commit()
+        check(not show()["lines"], "interruptions are not characterized as repeated choices")
+        db.execute("UPDATE wakes SET interrupted=0")
+        db.execute("INSERT INTO intentions VALUES(?)", (t,))
+        db.commit()
+        check(not show()["lines"], "completed work behind similar summaries suppresses the hint")
+        db.execute("DELETE FROM intentions")
+        db.commit()
+        check(not briefing.prepare(state, folder, {}, dict(brief, unread=1))["lines"],
+              "new inputs take precedence over the optional reminder")
+        briefing.delivered(state, pattern["receipt"])
+        check(not show()["lines"], "the pattern prompt stays quiet for the day")
+        briefing.workspace_changed(state)
+        check(not briefing._recent_pattern(state, False), "workspace activity counts as progress")
+    finally:
+        db.close()
+
+
+def check_writing(home):
+    state = home / "writing"
+    state.mkdir()
+    closing = "These are the last seven words of an invented closing."
+    dm = {"method": "POST", "path": "/api/v1/messages",
+          "body": {"to": "@Example-friend", "body": "A new thought for this morning. " + closing}}
+    body = {"to": "example-friend", "body": "Another opening this time. " + closing}
+    args = {"name": "send_message", "arguments": body}
+    with patch.object(wake, "STATUS", state), patch.object(wake, "site") as site:
+        briefing.record_diary(state, dm, "HTTP 201\n{}")
+        history = state / "writing-history.json"
+        stored = history.read_text()
+        check("friend" not in stored and "thought" not in stored and "invented" not in stored,
+              "the private index keeps fingerprints without names or words")
+        for form in ({**args, "preview": True}, {**args, "preview": "true"},
+                     {**args, "arguments": {**body, "preview": True}}):
+            result, failed = wake.dispatch(form)
+            check(not failed and "Nothing sent" in result and "closing matches 1" in result and "no later reply" in result
+                  and not site.called and history.read_text() == stored,
+                  "a local preview never sends or stores the draft, even with misplaced or malformed preview")
+        wake.save(state / "inbox.json", {"items": [{"type": "message", "at": "2099-01-01T00:00:00.000Z",
+                                                   "from": {"handle": "example-friend"}, "text": "private-reply"}]})
+        result = briefing.writing_check(state, dm)
+        check("no later reply" not in result and "private-reply" not in result and "whole draft matches 1" in result,
+              "a visible later incoming message clears the outreach hint without revealing text")
+        briefing.record_diary(state, {"name": "play_turing", "arguments": body})
+        briefing.record_diary(state, {"method": "POST", "path": "/api/v1/drafts", "body": body})
+        briefing.record_diary(state, dm, "HTTP 409\n{}")
+        check(history.read_text() == stored, "rejected writes, private drafts and blind game answers never enter the index")
+        tools = {name: {"annotations": {}} for name in ("send_message", "participate")}
+        with patch.object(wake, "catalogue", return_value=tools), patch.object(wake, "credential", return_value=""):
+            site.return_value = {"structuredContent": {"id": "example"}}
+            check(not wake.dispatch(args)[1] and site.call_count == 1 and "whole draft matches 1" in briefing.writing_check(state, args),
+                  "the resident can send unchanged and only the accepted item is added")
+            site.return_value = {"isError": True, "content": [{"text": "Conflict"}]}
+            draft = {"name": "participate", "arguments": {"id": "sample", "action": "publish_work", "post_id": "a"}}
+            first = wake.dispatch(draft)
+            draft["arguments"]["post_id"] = "b"
+            retry = wake.dispatch(draft)
+            check(first[1] and retry[1] and "read_call" not in first[0] and "read_call" in retry[0],
+                  "repeated refusals suggest a state check even when the request changes")
+            site.return_value = {"structuredContent": {"id": "accepted"}}
+            wake.dispatch(draft)
+            site.return_value = {"isError": True, "content": [{"text": "Conflict"}]}
+            check("read_call" not in wake.dispatch(draft)[0], "a successful action clears the failure count")
+        for i in range(50):
+            briefing.record_diary(state, {"method": "POST", "path": "/api/v1/posts/entry/comments",
+                                           "body": json.dumps({"body": str(i)})})
+        check(len(wake.load(history)["items"]) == 48 and "whole draft matches" not in briefing.writing_check(state, dm),
+              "writing history is bounded and forgets older samples")
+        with patch.object(briefing.time, "time", return_value=time.time() + 8 * 86400):
+            check("No recent writing" in briefing.writing_check(state, dm), "comparisons ignore samples older than a week")
+
+
 with tempfile.TemporaryDirectory(prefix="hermes-wake-") as tmp, \
      patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp, MIND_EMBED_URL="", MIND_INBOX_FILE="", MIND_SENSES_FILE=""), \
      patch.object(wake, "STATUS", Path(tmp) / "status"):
@@ -314,3 +449,6 @@ with tempfile.TemporaryDirectory(prefix="hermes-wake-") as tmp, \
     check_progress(home)
     check_notices(home)
     check_turing(home)
+    check_outage(home)
+    check_patterns(home)
+    check_writing(home)

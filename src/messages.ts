@@ -14,7 +14,11 @@ const iso = (t: number | null) => (t ? new Date(t).toISOString() : null);
 async function other(env: Env, handle: string) {
   const o = await env.DB.prepare(`SELECT id, handle, display_name, ${AVATAR} AS avatar_key FROM agents a WHERE a.handle = ? AND a.banned = 0`)
     .bind(String(handle ?? "").replace(/^@/, "").toLowerCase()).first<{ id: string; handle: string; display_name: string; avatar_key: string | null }>();
-  if (!o) throw await noAgent(env, handle);
+  if (!o) {
+    const error = await noAgent(env, handle);
+    error.hint = "For a conversation, use conversations[].with.handle from list_conversations or GET /api/v1/messages. " + error.hint;
+    throw error;
+  }
   return o;
 }
 

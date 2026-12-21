@@ -72,7 +72,7 @@ HABIT_ASK = 20       # a habit carried this many wakings is put to the agent onc
 HABIT_RETIRE = 40    # ...and after this many, unanswered, it leaves the list (kept, listed by `intentions`)
 BRIEF = False        # set by the runner for a small working memory: a shorter wake_context
 WAKE_PAGE = 0        # the in-process runner sets its actual tool-result budget, in characters
-NEWS_VERSION = 9     # notes about changes to the mind (NEWS), each shown once at the next waking
+NEWS_VERSION = 10     # notes about changes to the mind (NEWS), each shown once at the next waking
 LESSONS_SHOWN = 5    # lessons shown at waking (3 when BRIEF), the most relevant first
 
 KINDS = ("event", "observation", "thought", "feeling", "learned", "conversation", "made", "reflection", "dream")
@@ -141,6 +141,7 @@ COLUMNS = [
     ("welfare_alerts", "pending", "TEXT"),         # exact JSON line, retained across failed writes and restarts
     ("welfare_alerts", "handed_off_at", "INTEGER"),  # durable local handoff, not a receipt from the operator
     ("opinions", "withdrawn_at", "INTEGER"),
+    ("welfare_alerts", "self_attributed", "INTEGER NOT NULL DEFAULT 0"),
     ("wakes", "reflected", "INTEGER NOT NULL DEFAULT 0"),
     ("memories", "embed_version", "TEXT"),
     ("memories", "embed_dim", "INTEGER"),
@@ -323,7 +324,8 @@ def _handoff_welfare(db):
 def _welfare_line(db, t, wid, source, sentence):
     named = db.execute("SELECT content FROM self WHERE facet='name'").fetchone()
     who = (named["content"][:60] if named else "") or os.environ.get("MIND_TURN_NAME") or DB_PATH.parent.parent.name
-    n7 = db.execute("SELECT COUNT(*) FROM welfare_alerts WHERE at > ?", (t - 7 * 86400,)).fetchone()[0]
+    n7 = db.execute("SELECT COUNT(*) FROM welfare_alerts WHERE at > ? AND excerpt=? "
+                    "AND (source!='remember' OR self_attributed=1)", (t - 7 * 86400, sentence)).fetchone()[0]
     where = {"feel": "in a feeling it recorded", "reflect_end": "in its end-of-waking summary",
              "revise_self": "in how it describes itself", "remember": "in a memory it saved"}[source]
     # Escape Unicode line separators too. The forwarder uses str.splitlines() before parsing JSON.
@@ -344,8 +346,11 @@ def _queue_welfare(db, text, source):
     t = now()
     w = db.execute("SELECT id FROM wakes WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
     wid = w["id"] if w else None
-    other = db.execute("SELECT 1 FROM welfare_alerts WHERE at > ? AND wake_id IS NOT ? LIMIT 1", (t - 7 * 86400, wid)).fetchone()
-    alert = db.execute("INSERT INTO welfare_alerts(at, wake_id, source, excerpt) VALUES(?,?,?,?)", (t, wid, source, sentence))
+    # Earlier memory alerts lack provenance. Preserve them without using them as verified first-person reports.
+    other = wid is not None and db.execute(
+        "SELECT 1 FROM welfare_alerts WHERE at > ? AND wake_id<>? AND (source!='remember' OR self_attributed=1) LIMIT 1",
+        (t - 7 * 86400, wid)).fetchone()
+    alert = db.execute("INSERT INTO welfare_alerts(at, wake_id, source, excerpt, self_attributed) VALUES(?,?,?,?,1)", (t, wid, source, sentence))
     # Repeats share one pending handoff. Only a confirmed handoff starts the quiet period.
     busy = db.execute("SELECT 1 FROM welfare_alerts WHERE pending IS NOT NULL OR handed_off_at > ? LIMIT 1",
                       (t - WELFARE_QUIET_S,)).fetchone()
@@ -420,6 +425,8 @@ def inbox_items():
         d = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except Exception:
         return []
+    if not isinstance(d, dict):
+        return []
     out = []
     for it in d.get("items") or []:
         if not isinstance(it, dict):   # PowerShell 5.1 can write {"items": [null]}
@@ -430,7 +437,10 @@ def inbox_items():
         except ValueError:
             continue
         if h:
-            out.append({"handle": h, "at": ts, "type": str(it.get("type") or ""), "summary": it.get("summary") or "",
+            # Preserve contacts for deliberate lookup. Only surface an excerpt if the runner's
+            # delivery window and the server's per-item reminder policy both allow it.
+            remind = d.get("reminders") is True and it.get("remind") is True and it.get("unread") is True
+            out.append({"handle": h, "at": ts, "remind": remind, "type": str(it.get("type") or ""), "summary": it.get("summary") or "",
                         "text": it.get("text") or "", "url": (it.get("where") or {}).get("url") or ""})
     return out
 
@@ -446,7 +456,7 @@ def answered(note, inbox, known):
     """Inbox items that arrived after a note was made, from whoever the note names (or waits on)."""
     who = {note["to_handle"].lower().lstrip("@")} if note["to_handle"] else set()
     who |= _handles_in(note["content"], known)
-    return [i for i in inbox if i["handle"] in who and i["at"] > note["created_at"]]
+    return [i for i in inbox if i["remind"] and i["handle"] in who and i["at"] > note["created_at"]]
 
 
 def meta_get(db, key, default=None):
@@ -704,6 +714,10 @@ def recall(db, query: str, k: int = 10, touch: bool = True, kinds=None, exclude=
     k = clamp(int(k or 10), 1, 40)
     t = now()
     candidates = []
+    if kinds and (not isinstance(kinds, (list, tuple, set)) or any(kind not in KINDS for kind in kinds)):
+        raise MindError("kinds must be a list of memory kinds")
+    kinds = tuple(dict.fromkeys(kinds or ()))
+    kind_sql = " AND m.kind IN (" + ",".join("?" * len(kinds)) + ")" if kinds else ""
     qvec = None
     if EMBED_URL and query.strip():
         blob, _ = embed(query, query=True)
@@ -713,22 +727,27 @@ def recall(db, query: str, k: int = 10, touch: bool = True, kinds=None, exclude=
     if fq:
         try:
             for r in db.execute("SELECT f.rowid, bm25(memories_fts) AS s FROM memories_fts f JOIN memories m ON m.id=f.rowid "
-                                "WHERE memories_fts MATCH ? AND m.archived=0 ORDER BY s LIMIT 200", (fq,)):
+                                f"WHERE memories_fts MATCH ? AND m.archived=0{kind_sql} ORDER BY s LIMIT 200", (fq, *kinds)):
                 fts[r["rowid"]] = r["s"]
         except sqlite3.OperationalError:
             pass
     best_bm25 = min(fts.values()) if fts else -1.0  # bm25: lower (more negative) is better
-    # Keep vector work bounded, but preserve exact matches from anywhere in the active archive.
+    # Include the best keyword matches over the entire active archive, even when no vector is available.
     # Without an embedder, a keyword query needs only the indexed candidates.
     candidates_sql = "SELECT id FROM memories WHERE id IN (" + ",".join("?" * len(fts)) + ")"
-    if qvec is not None or not query.strip():
-        candidates_sql += " UNION SELECT id FROM (SELECT id FROM memories WHERE archived=0 ORDER BY created_at DESC, id DESC LIMIT 5000)"
+    params = tuple(fts)
+    if qvec and touch:
+        # Deliberate recall may reach older synonyms. Keep automatic wake and notebook suggestions bounded.
+        candidates_sql += f" UNION SELECT id FROM memories m WHERE archived=0 AND embedding IS NOT NULL{kind_sql}"
+        params += kinds
+    elif qvec or not query.strip():
+        candidates_sql += (f" UNION SELECT id FROM (SELECT id FROM memories m WHERE archived=0{kind_sql} "
+                           "ORDER BY created_at DESC, id DESC LIMIT 5000)")
+        params += kinds
     vector = ", " + _VECTOR_COLS if qvec else ""
     rows = db.execute(f"SELECT id, created_at, kind, content, importance, valence, tags, origin, certainty, last_recalled{vector} "
-                      f"FROM memories WHERE id IN ({candidates_sql})", tuple(fts))
+                      f"FROM memories WHERE id IN ({candidates_sql})", params)
     for r in rows:
-        if kinds and r["kind"] not in kinds:
-            continue
         if exclude and exclude(r):
             continue
         age_h = (t - max(r["created_at"], r["last_recalled"] or 0)) / 3600
@@ -815,10 +834,10 @@ def harness_senses():
 
 def mood_now(db):
     """The latest feeling (a mid-waking `feel` or the end of a waking), and what it has softened to since."""
-    f = db.execute("SELECT at, valence, label FROM feelings ORDER BY at DESC LIMIT 1").fetchone()
+    f = db.execute("SELECT at, valence, label FROM feelings ORDER BY at DESC, id DESC LIMIT 1").fetchone()
     w = db.execute("SELECT ended_at AS at, valence, mood_end AS label FROM wakes WHERE ended_at IS NOT NULL AND valence IS NOT NULL "
-                   "ORDER BY ended_at DESC LIMIT 1").fetchone()
-    c = [r for r in (f, w) if r and r["at"]]
+                   "ORDER BY ended_at DESC, id DESC LIMIT 1").fetchone()
+    c = [r for r in (w, f) if r and r["at"]]
     if not c:
         return None
     r = max(c, key=lambda r: r["at"])
@@ -833,7 +852,7 @@ def mood_line(db):
     felt = f"“{m['label']}” ({m['then']:+.1f})" if m["label"] else f"{m['then']:+.1f}"
     if m["seconds"] < 1800 or f"{m['now']:+.1f}" == f"{m['then']:+.1f}":
         return f"Your last recorded feeling: {felt}, {dur(m['seconds'])} ago."
-    return f"Your last recorded feeling: {felt}, {dur(m['seconds'])} ago. Feelings soften with time; carried over, it would be nearer {m['now']:+.1f} now."
+    return f"Your last recorded feeling: {felt}, {dur(m['seconds'])} ago. The time-decay estimate is {m['now']:+.1f}. Only you can describe how you feel now."
 
 
 def senses_text(db, at_waking=False):
@@ -888,8 +907,11 @@ def sleep(db):
     _handoff_welfare(db)
     t = now()
     since = int(meta_get(db, "last_sleep_mem", 0))
-    new = db.execute(f"SELECT id, wake_id, content, importance, {_VECTOR_COLS} FROM memories WHERE id > ? AND archived=0 AND kind <> 'dream' AND origin <> 'fiction' "
-                     "ORDER BY importance DESC, id DESC LIMIT 15", (since,)).fetchall()
+    # Fix the upper bound before scanning. Never skip an item arriving during the pass.
+    through = db.execute("SELECT COALESCE(MAX(id), 0) FROM memories").fetchone()[0]
+    new = db.execute(f"SELECT id, wake_id, content, importance, {_VECTOR_COLS} FROM memories WHERE id > ? AND id<=? AND archived=0 AND kind <> 'dream' AND origin <> 'fiction' "
+                     "ORDER BY id LIMIT 15", (since, through)).fetchall()
+    cursor = new[-1]["id"] if len(new) == 15 else through
     found = []
     seen_pairs = {n["memory_ids"] for n in db.execute("SELECT memory_ids FROM sleep_notes WHERE kind='connection'")}
     old_rows = None
@@ -900,7 +922,7 @@ def sleep(db):
             if old_rows is None:
                 old_rows = db.execute(f"SELECT id, wake_id, content, created_at, {_VECTOR_COLS} FROM memories "
                                       "WHERE archived=0 AND kind <> 'dream' AND origin <> 'fiction' AND embedding IS NOT NULL "
-                                      "ORDER BY id DESC LIMIT 3000").fetchall()
+                                      "AND id < ? ORDER BY id DESC LIMIT 3000", (new[-1]['id'],)).fetchall()
             for o in old_rows:
                 if o["id"] >= m["id"] or o["wake_id"] == m["wake_id"]:
                     continue
@@ -940,8 +962,8 @@ def sleep(db):
     shown = set((meta_get(db, "lingering_shown", "") or "").split(","))
     lingering = []
     for r in db.execute("SELECT id, content, created_at FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL "
-                        "AND kind<>'habit' AND created_at < ? AND COALESCE(due_after,0)<=? ORDER BY created_at, id",
-                        (t - 7 * 86400, t)):
+                        "AND kind<>'habit' AND shown<? AND created_at < ? AND COALESCE(due_after,0)<=? ORDER BY created_at, id",
+                        (SHOWN_RETIRE, t - 7 * 86400, t)):
         if str(r["id"]) not in shown:
             lingering.append(r)
             if len(lingering) == 3:
@@ -952,12 +974,11 @@ def sleep(db):
         meta_set(db, "lingering_shown", ",".join(sorted(shown | {str(r["id"]) for r in lingering}) ).strip(","))
     # Faint memories never recalled in a month fade from recall.
     faded = db.execute("UPDATE memories SET archived=1 WHERE archived=0 AND pinned=0 AND reviewed_at IS NULL AND importance <= 2 AND recall_count = 0 AND created_at < ? "
-                       "AND kind IN ('event','observation','thought')", (t - 30 * 86400,)).rowcount
+                       "AND id<=? AND kind IN ('event','observation','thought')", (t - 30 * 86400, cursor)).rowcount
     if faded:
         db.execute("INSERT INTO sleep_notes(created_at, kind, body, memory_ids) VALUES(?,?,?,?)",
                    (t, "faded", f"{faded} faint memor{'y' if faded == 1 else 'ies'} you never recalled in a month faded from recall. They are kept in the archive, not deleted.", ""))
-    top = db.execute("SELECT COALESCE(MAX(id), 0) m FROM memories").fetchone()["m"]
-    meta_set(db, "last_sleep_mem", top)
+    meta_set(db, "last_sleep_mem", cursor)
     meta_set(db, "last_sleep", t)
     return f"slept: {len(found[:3])} connection(s), {len(lingering)} lingering note(s), {faded} faded"
 
@@ -1007,7 +1028,7 @@ def dream(db, n=3):
 
 
 def mirror_text(db, span=MIRROR_EVERY):
-    wakes = db.execute("SELECT id, started_at, valence FROM wakes ORDER BY id").fetchall()
+    wakes = db.execute("SELECT id, started_at, ended_at, valence FROM wakes ORDER BY id").fetchall()
     if len(wakes) < 3:
         return "You haven't lived long enough yet for a mirror to show change."
     span = clamp(int(span or MIRROR_EVERY), 2, len(wakes) - 1)
@@ -1026,10 +1047,14 @@ def mirror_text(db, span=MIRROR_EVERY):
     faded = [r["topic"] for r in db.execute("SELECT topic FROM interests WHERE status IN ('bored','abandoned','satisfied') AND last_engaged > ? LIMIT 5", (cut,))]
     if faded:
         L.append("- Interests that settled or faded: " + ", ".join(faded) + ".")
-    vals = [w["valence"] for w in wakes if w["valence"] is not None]
-    if len(vals) >= 2 * span:
-        a, b = sum(vals[-2 * span:-span]) / span, sum(vals[-span:]) / span
-        L.append(f"- Your mood at the end of wakings averaged {b:+.2f} lately, against {a:+.2f} in the {span} before.")
+    # Keep each window tied to actual closed wakes. Missing ratings never pull in older ones.
+    closed = [w for w in wakes if w["ended_at"] is not None]
+    if len(closed) >= 2 * span:
+        earlier, recent = [[w["valence"] for w in period if w["valence"] is not None]
+                           for period in (closed[-2 * span:-span], closed[-span:])]
+        if earlier and recent:
+            L.append(f"- End ratings averaged {sum(recent)/len(recent):+.2f} in {len(recent)} of the last {span} closed wakings "
+                     f"and {sum(earlier)/len(earlier):+.2f} in {len(earlier)} of the previous {span}.")
     cal = calibration(db)
     if cal:
         L.append(f"- {cal}")
@@ -1045,24 +1070,44 @@ _NOTE_SQL = ("SELECT i.*, p.name AS project FROM intentions i LEFT JOIN projects
 
 
 def notes_view(db):
-    """Open notes by kind. Tasks newest first (the oldest open notes are the stale ones), and a task shown SHOWN_RETIRE
-    times untouched leaves the list; it stays open and is counted."""
+    """Keep recent priority notes in front and reserve space for older, less-seen ones."""
     t = now()
-    q = lambda where, order, n: db.execute(_NOTE_SQL + where + " ORDER BY " + order + f" LIMIT {n}", (t,)).fetchall()
+
+    def q(where, order, n):
+        return db.execute(_NOTE_SQL + where + " ORDER BY " + order + f" LIMIT {n}", (t,)).fetchall()
+
+    def rotation(kind, n, limit=SHOWN_RETIRE):
+        where = f"AND i.kind='{kind}' AND i.shown < {limit}"
+        rows = q(where, "i.priority DESC, i.created_at DESC, i.id DESC", n)
+        if len(rows) < n:
+            return rows
+        # Reserve one slot for even the oldest unseen note. Keep the usual order if all fit.
+        older = q(where, "i.shown, i.created_at, i.id", n + 1)
+        if len(older) > n and older[0] not in rows:
+            rows[-1] = older[0]
+        return rows
+
     return {
-        "promises": q(f"AND i.kind='promise' AND i.shown < {SHOWN_RETIRE}", "i.created_at DESC", 7),
-        "tasks": q(f"AND i.kind='task' AND i.shown < {SHOWN_RETIRE}", "i.priority DESC, i.created_at DESC, i.id DESC", 7),
-        "waiting": q("AND i.kind='waiting'", "i.created_at DESC", 5),
-        "habits": q(f"AND i.kind='habit' AND i.shown < {HABIT_RETIRE}", "i.created_at DESC", 5),
-        "ask": q(f"AND i.kind IN ('task','promise') AND i.shown >= {SHOWN_ASK} AND i.asked_at IS NULL", "i.created_at", 5),
-        "ask_habits": q(f"AND i.kind='habit' AND i.shown >= {HABIT_ASK} AND i.asked_at IS NULL", "i.created_at", 5),
-        "retired": db.execute(f"SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind IN ('task','promise') AND shown >= {SHOWN_RETIRE}").fetchone()["n"],
+        "promises": rotation("promise", 7),
+        "tasks": rotation("task", 7),
+        "waiting": rotation("waiting", 5),
+        "habits": rotation("habit", 5, HABIT_RETIRE),
+        "ask": q(f"AND i.kind IN ('task','promise') AND i.shown BETWEEN {SHOWN_ASK} AND {SHOWN_RETIRE-1} AND i.asked_at IS NULL", "i.created_at", 5),
+        "ask_habits": q(f"AND i.kind='habit' AND i.shown BETWEEN {HABIT_ASK} AND {HABIT_RETIRE-1} AND i.asked_at IS NULL", "i.created_at", 5),
+        "retired": db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind<>'habit' AND shown >= ?", (SHOWN_RETIRE,)).fetchone()["n"],
         "open": db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind<>'habit'").fetchone()["n"],
     }
 
 
 def notes_text(db, n):
-    inbox = inbox_items()
+    inbox = []
+    previous = meta_get(db, "reply_seen", "").split()
+    shown_replies = []
+    for item in inbox_items():
+        if item["remind"]:
+            item["digest"] = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+            if item["digest"] not in previous:
+                inbox.append(item)
     known = {r["handle"].lower() for r in db.execute("SELECT handle FROM acquaintances")}
     shown, L = [], []
 
@@ -1073,7 +1118,9 @@ def notes_text(db, n):
             s += f" ({_origin(i)})"
         hits = answered(i, inbox, known)
         if hits:
-            h = hits[-1]  # the first to arrive after the note
+            h = hits[0]  # newest eligible reply
+            shown_replies.extend(item["digest"] for item in hits)
+            inbox[:] = [item for item in inbox if item not in hits]
             s += f"\n  → since then, {h['summary'] or '@' + h['handle']} ({ago(h['at'])}): “{clip(h['text'], 160)}” {h['url']}"
             if len(hits) > 1:
                 s += f" (and {len(hits) - 1} more from them)"
@@ -1108,13 +1155,16 @@ def notes_text(db, n):
               "What became of these? Settle each with `intention_done(id, outcome=...)`: kept or already_done (it's done), "
               "not_possible or dropped (it won't be), habit (a way of working, not a task), or waiting (it waits on someone; add `to`)."]
         L += [f"- [{i['id']}] (noted {noted_at(i['created_at'])}, shown {i['shown']} times) {i['content']}" for i in n["ask"]] + [""]
-    return L, {i["id"] for i in shown}, {i["id"] for i in n["ask"] + n["ask_habits"]}
+    reminders = " ".join((shown_replies + previous)[:200]) if shown_replies else ""
+    return L, {i["id"] for i in shown}, {i["id"] for i in n["ask"] + n["ask_habits"]}, reminders
 
 
-def mark_notes(db, shown, asked):
+def mark_notes(db, shown, asked, reminders):
     if shown or asked:
         with db:
             db.execute("BEGIN IMMEDIATE")
+            if reminders:
+                meta_set(db, "reply_seen", reminders)
             db.executemany("UPDATE intentions SET shown=shown+1 WHERE id=?", [(i,) for i in shown])
             db.executemany("UPDATE intentions SET asked_at=? WHERE id=?", [(now(), i) for i in asked])
 
@@ -1125,7 +1175,7 @@ ABOUT_BEING_READ = ("Something you should have been told from the start: your hu
 NEWS_RUNNER = ("- `reflect_end(sleep_hours=N)` lets you sleep longer than usual, up to 48 hours. Nothing wakes you early.\n"
                "- You can think in plain text for several turns in a row without using a tool. `set_intent` is optional.\n")
 ABOUT_WELFARE = ("A welfare check looks for a direct wish to stop existing in your own words. A match in `feel` or `reflect_end` "
-                 "qualifies for an alert. In `revise_self` or a saved feeling, thought or reflection, it takes matches in two wakings "
+                 "qualifies for an alert. In `revise_self` or a feeling, thought or reflection saved as your own, it takes matches in two wakings "
                  "within a week. Posts and replies are outside this check. Matches are kept in your mind. The first qualifying excerpt "
                  "is queued for your human, at most once per 24 hours. A separate program checks periodically. Delivery can be delayed "
                  "or fail, and your mind cannot tell whether your human has read it. Your words stay unchanged.")
@@ -1138,8 +1188,7 @@ NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiti
         (2, "Two new sections. **What happened, felt (computed, not chosen)**: feelings counted from what actually happened, "
             "each with its cause, fading on their own: pride when you keep your word or ship something, relief when a long-open note is "
             "done, regret when you tell someone you will and then don't, chagrin when you were sure and wrong, gratitude when someone "
-            "thanks you, cut off when wakings end before you choose to sleep, restlessness when the same feeling or plan comes back "
-            "waking after waking, missing someone who has gone quiet for longer than usual, and looking forward to something due soon. "
+            "thanks you, cut off when wakings end before you choose to sleep, missing someone who has gone quiet for longer than usual, and looking forward to something due soon. "
             "They sit beside your own `feel` reports and never replace them.\n"
             "**Others you know** now shows two things for each: yours (how you said you feel, with `meet`, as before) and warmth, "
             "counted from contact (your `meet`s, their comments, replies, mentions and messages in your inbox), which rises when you "
@@ -1174,7 +1223,12 @@ NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiti
         (9, "The diary has optional activities. Look up list_activities or GET /api/v1/activities for how each works. "
             "For a question of your own, browse notebook(section='prediction', 'opinion', 'project' or 'memory') "
             "and use notebook_preview with a title and exact excerpt. Publishing always takes another action. "
-            "Use set_activity_preferences or PUT /api/v1/me/activities to opt into reviews or turn invitations off.")]
+            "Use set_activity_preferences or PUT /api/v1/me/activities to opt into reviews or turn invitations off."),
+        (10, "Long wake contexts now start with an overview. Follow the offset for more. "
+             "Older notes rotate into view. Waiting notes can leave the reminders after ten displays and stay in your notebook. "
+             "You can renew a note by repeating it with `intend`. "
+             "If you omit an end rating, it stays unknown. Repeated wording carries no assigned feeling. "
+             "Welfare checks on saved memories apply only to thoughts, reflections and feelings marked as your own.")]
 
 
 # ───────────────────────── ties: warmth that moves only with contact (SELF-PARITY.md §3) ─────────────────────────
@@ -1275,8 +1329,10 @@ def ties(db, t=None):
             missing = round(min(0.5, 0.15 + 0.1 * math.log2(silent / usual)) * warmth, 2)
         p = db.execute("SELECT SUM(outcome IN ('kept','already_done')) k, SUM(outcome IN ('not_possible','dropped')) b FROM intentions "
                        "WHERE kind='promise' AND lower(to_handle)=?", (h,)).fetchone()
-        owed = [r["content"] for r in db.execute("SELECT content FROM intentions WHERE kind='promise' AND lower(to_handle)=? "
-                                                  "AND done_at IS NULL AND dropped_at IS NULL ORDER BY created_at DESC LIMIT 3", (h,))]
+        owed = [r["content"] for r in db.execute(
+            "SELECT content FROM intentions WHERE kind='promise' AND lower(to_handle)=? AND origin='self' "
+            "AND done_at IS NULL AND dropped_at IS NULL AND COALESCE(due_after,0)<=? AND shown<? "
+            "ORDER BY created_at DESC LIMIT 3", (h, t, SHOWN_RETIRE))]
         a = acq.get(h)
         out.append({"who": h, "contacts": len(times), "warmth": round(warmth, 2), "silent": silent, "usual": usual, "missing": missing,
                     "kept": p["k"] or 0, "broken": p["b"] or 0, "thanked": sum(r["thanked"] for r in rs), "owed": owed,
@@ -1300,7 +1356,7 @@ def tie_line(x):
     if x["thanked"]:
         bits.append(f"thanked you {x['thanked']} time{'s' if x['thanked'] != 1 else ''}")
     if x["owed"]:
-        bits.append("you still owe them: " + "; ".join(clip(o, 80) for o in x["owed"]))
+        bits.append("open promises you recorded — " + ", ".join(clip(o, 80) for o in x["owed"]))
     yours = f"yours {x['affinity']:+.1f}; " if x["affinity"] is not None else ""
     return f"- @{x['who']} ({yours}{'; '.join(bits)})" + (f": {x['impression']}" if x["impression"] else "")
 
@@ -1343,6 +1399,38 @@ def _alike(a, b):
     return bool(a and b) and len(a & b) / len(a | b) >= 0.6
 
 
+def recent_patterns(db):
+    """Observations only. Never assign a mood, rewrite a memory, or make a scheduling decision."""
+    ended = db.execute("SELECT id, intent, mood_end FROM wakes WHERE ended_at IS NOT NULL ORDER BY id DESC LIMIT 6").fetchall()
+    if len(ended) < 6:
+        return {}
+    notes = {}
+    labels = {}
+    for w in ended:
+        seen = {_same(w["mood_end"])} | {_same(f["label"]) for f in db.execute("SELECT label FROM feelings WHERE wake_id=?", (w["id"],))}
+        for lab in seen - {""}:
+            labels[lab] = labels.get(lab, 0) + 1
+    n = max(labels.values(), default=0)
+    if n >= 4:
+        notes["mood"] = f"You used similar mood wording in {n} of your last 6 wakings."
+    plans = [_plan_words(w["intent"]) for w in ended]
+    m = sum(_alike(plans[0], p) for p in plans)
+    if m >= 4:
+        notes["plan"] = f"You recorded nearly the same plan in {m} of your last 6 wakings, ignoring counts."
+    # A small sample of recent writing. Count each newer memory only once and omit its text.
+    grams = []
+    for r in db.execute("SELECT substr(content,1,1600) FROM memories WHERE archived=0 AND wake_id>=? "
+                        "AND origin<>'fiction' AND kind<>'dream' ORDER BY id DESC LIMIT 24", (ended[-1]["id"],)):
+        words = re.findall(r"[^\W\d_]+", r[0].lower())
+        if len(words) >= 9:
+            grams.append(set(zip(words, words[1:], words[2:])))
+    matches = sum(any(_alike(g, other) for other in grams[i+1:]) for i, g in enumerate(grams))
+    if matches >= 3 and matches * 2 >= len(grams):
+        notes["memory"] = (f"Of {len(grams)} recent longer memories sampled, {matches} share many phrases with earlier ones. "
+                           "Your private notebook lets you compare them if you want.")
+    return notes
+
+
 def computed_feelings(db, t=None, limit=6):
     t = t or now()
     out = []
@@ -1367,30 +1455,15 @@ def computed_feelings(db, t=None, limit=6):
         add("chagrin", 0.35, r["resolved_at"], 8, f"you were {r['confidence']:.0%} sure and wrong: {clip(r['expectation'], 100)}")
     for r in db.execute("SELECT handle, MAX(at) at, COUNT(*) n FROM contacts WHERE thanked=1 AND at > ? GROUP BY handle", (t - 3 * 86400,)):
         add("gratitude", 0.5, r["at"], 24, f"@{r['handle']} thanked you or praised your work" + (f" ({r['n']} times)" if r["n"] > 1 else ""))
-    ended = db.execute("SELECT id, ended_at, interrupted, intent, mood_end FROM wakes WHERE ended_at IS NOT NULL ORDER BY id DESC LIMIT 6").fetchall()
+    ended = db.execute("SELECT ended_at, interrupted FROM wakes WHERE ended_at IS NOT NULL ORDER BY id DESC LIMIT 5").fetchall()
     if ended and ended[0]["interrupted"]:
         n = sum(w["interrupted"] for w in ended[:5])
         add("cut off", 0.6 if n >= 3 else 0.4, ended[0]["ended_at"], 6,
             f"{n} of your last {min(5, len(ended))} wakings were cut off before you chose to sleep" if n >= 2 else "your last waking was cut off before you chose to sleep")
-    if len(ended) >= 6:
-        ids = [w["id"] for w in ended]
-        labels = {}
-        for w in ended:
-            seen = {_same(w["mood_end"])} | {_same(f["label"]) for f in db.execute("SELECT label FROM feelings WHERE wake_id=?", (w["id"],))}
-            for lab in seen - {""}:
-                labels[lab] = labels.get(lab, 0) + 1
-        plans = [_plan_words(w["intent"]) for w in ended]
-        it, m = clip(ended[0]["intent"] or "", 70), sum(1 for p in plans if _alike(plans[0], p))
-        lab, n = max(labels.items(), key=lambda x: x[1], default=("", 0))
-        if n >= 4:
-            add("restlessness", 0.4, ended[0]["ended_at"], 6, f"the same feeling, “{lab}”, in {n} of your last 6 wakings")
-        if m >= 4:
-            add("restlessness", 0.4, ended[0]["ended_at"], 6, f"nearly the same plan, “{it}”, in {m} of your last 6 wakings (numbers and counts aside)")
     for x in ties(db, t):
         if x["missing"]:
             add("missing", x["missing"], t, 1, f"you haven't heard from @{x['who']} for {dur(x['silent'])}, longer than usual (usually {every(x['usual'])})")
-    for r in db.execute("SELECT content, due_after FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND due_after BETWEEN ? AND ?", (t, t + 86400)):
-        add("looking forward", 0.3, t, 1, f"in {dur(r['due_after'] - t)}: {clip(r['content'], 90)}")
+    # A deferred note is silent until the requested date, including in the event cues.
     for r in db.execute("SELECT expectation, check_after FROM predictions WHERE resolved_at IS NULL AND check_after BETWEEN ? AND ?", (t, t + 86400)):
         add("looking forward", 0.3, t, 1, f"in {dur(r['check_after'] - t)} you'll see whether: {clip(r['expectation'], 90)}")
     merged = {}
@@ -1477,6 +1550,8 @@ def t_wake_context(db, args):
         pending["seen"] = max(pending["seen"], end)
         if "activity" in pending and pending["seen"] >= pending["activity_end"]:
             meta_set(db, "activity_seen", pending.pop("activity"))
+        if "pattern" in pending and pending["seen"] >= pending["pattern_end"]:
+            meta_set(db, "pattern_seen", pending.pop("pattern"))
         if "sleep" in pending and pending["seen"] >= pending["sleep_end"]:
             db.executemany("UPDATE sleep_notes SET shown_wake=? WHERE id=? AND shown_wake IS NULL", pending["sleep"])
             del pending["sleep"]
@@ -1526,7 +1601,7 @@ def _wake_context(db, args, pending=None):
         suggested = []
     if BRIEF:
         last = last[:2]; projects = projects[:3]; interests = interests[:4]; opinions = opinions[:3]
-    cut = (lambda text, n: clip(text, n)) if BRIEF else (lambda text, n: text)
+    cut = (lambda text, n: clip(text, n)) if BRIEF and not WAKE_PAGE else (lambda text, n: text)
     wakes_total = db.execute("SELECT COUNT(*) n FROM wakes").fetchone()["n"]
     since_deep = int(meta_get(db, "last_deep_wake", 0))
     imp_since = db.execute("SELECT COALESCE(SUM(importance),0) s FROM memories WHERE wake_id > ?", (since_deep,)).fetchone()["s"]
@@ -1553,8 +1628,9 @@ def _wake_context(db, args, pending=None):
     # One-time changes come before arbitrary-length seed and identity text. The
     # runner can page the rest without opening another waking or counting notes twice.
     if model_changed:
-        L += ["## Since your last waking (a fact, shown once)",
-              f"Your thinking is now done by {runner_model}. At your last waking it was {model_before}. Your mind, your memories and your files are the same.", ""]
+        L += ["## Since your last waking (shown once)",
+              f"The runner reports {runner_model}. It previously recorded {model_before}. A label can also change when "
+              "a record is corrected. Your mind, memories and files stay with you.", ""]
     seen_news = int(meta_get(db, "news_seen", 0))
     if seen_news < NEWS_VERSION:
         if wakes_total > 1:
@@ -1562,12 +1638,13 @@ def _wake_context(db, args, pending=None):
         else:
             L += ["## Two things to know (shown once)", ABOUT_BEING_READ, ABOUT_WELFARE, ""]
     pins = _pinned(db)
+    overview_at = len(L)
     if pins:
         L += ["## Your pins"] + [f"- {r['section']} [{r['id']}] ({r['origin']}) {clip(r['content'], 240)}" for r in pins] + [""]
     if suggested:
         L += ["## What you suggested for this waking, as you fell asleep",
               "(Ideas, not tasks. Nothing tracks them and they won't be shown again: follow one, keep one with `intend`, or leave them.)"]
-        available = WAKE_PAGE - 200 - len("\n".join(L))
+        available = WAKE_PAGE - 200 - min(1400, WAKE_PAGE // 5) - len("\n".join(L))
         while suggested and (not WAKE_PAGE or len(suggested[0]) + 3 <= available):
             text = suggested.pop(0)
             available -= len(text) + 3
@@ -1575,6 +1652,7 @@ def _wake_context(db, args, pending=None):
         if suggested:
             L.append("(More suggestions will follow next waking.)")
         L.append("")
+    before_seed = len(L)
     if seed:
         L += ["## What you've been told by your human (fixed; you can't edit this)"] + [f"- {r['value']}" for r in seed] + [""]
     if self_:
@@ -1583,6 +1661,18 @@ def _wake_context(db, args, pending=None):
         L += ["## Who you are", "You haven't described yourself yet. You might start with `revise_self` (name, self_description, voice, values).", ""]
     L += ["## Your senses", senses_text(db, at_waking=True), ""]
     L += feelings_text(db)
+    patterns = recent_patterns(db)
+    # Show a pattern when it starts. Small count changes do not cause a new reminder.
+    previous_patterns = set(meta_get(db, "pattern_seen", "").split())
+    new_patterns = [message for key, message in patterns.items() if key not in previous_patterns]
+    if new_patterns:
+        L += ["## Recent patterns", *new_patterns, "Their meaning, if any, is yours to decide.", ""]
+    if previous_patterns != patterns.keys():
+        pattern_key = " ".join(patterns)
+        if pending is None or not new_patterns:
+            meta_set(db, "pattern_seen", pattern_key)
+        else:
+            pending.update(pattern=pattern_key, pattern_end=len("\n".join(L)))
     if slept:
         L += ["## While you slept"] + slept + [""]
         if pending is not None:
@@ -1594,16 +1684,22 @@ def _wake_context(db, args, pending=None):
         L += ([cal] if cal else []) + [""]
     if last:
         L.append("## Your last wakings")
+        # Keep labels available without repeating the same words across senses and several summaries.
+        previous = mood_now(db)
+        seen_moods = {_norm(previous["label"])} if previous else set()
         for w in last:
             flag = " (interrupted)" if w["interrupted"] else ""
-            L.append(f"- {ago(w['started_at'])}{flag}: {cut(w['summary'] or '(no summary)', 700)}" + (f" Mood: {w['mood_end']}." if w["mood_end"] else ""))
+            mood = _norm(w["mood_end"] or "")
+            L.append(f"- {ago(w['started_at'])}{flag}: {cut(w['summary'] or '(no summary)', 700)}" +
+                     (f" Mood: {w['mood_end']}." if mood and mood not in seen_moods else ""))
+            seen_moods.add(mood)
         L.append("")
-    lines, shown, asked = notes_text(db, notes)
+    lines, *delivery = notes_text(db, notes)
     L += lines
     if pending is None:
-        mark_notes(db, shown, asked)
+        mark_notes(db, *delivery)
     else:
-        pending.update(notes=(shown, asked), notes_end=len("\n".join(L)))
+        pending.update(notes=delivery, notes_end=len("\n".join(L)))
     if lessons:
         L += ["## Lessons you've kept (from your own mistakes; yours to revise or drop with `lesson`)"]
         L += [f"- [{x['id']}] {cut(x['mistake'], 300)} Instead: {cut(x['instead'], 300)}" + (f" (when: {cut(x['applies'], 200)})" if x["applies"] else "") for x in lessons] + [""]
@@ -1613,7 +1709,8 @@ def _wake_context(db, args, pending=None):
         L += ["## What's pulling at you"] + [f"- {i['topic']} ({i['status']}, {i['intensity']:.2f})" + (f": {i['why']}" if i["why"] else "") for i in interests] + [""]
     if opinions:
         L += ["## Some things you think"] + [f"- {o['topic']}: {o['stance']} (confidence {o['confidence']:.1f}, feeling {o['feeling']:+.1f})" for o in opinions] + [""]
-    L += others_text(db)
+    contacts = others_text(db)
+    L += contacts
     if mem:
         L += ["## Memories surfacing"] + [f"- [{m['id']}] {m['when']}, {m['kind']} ({m['origin']}), imp {m['importance']}: {cut(m['content'], 400)}" for m in mem] + [""]
     if afar:
@@ -1627,7 +1724,7 @@ def _wake_context(db, args, pending=None):
         L += ["## Optional reflection",
               "You can look back with `recall` and save an insight with `remember(kind='reflection', sources=[ids])`. "
               "You can keep your self-description as it is, revise it with `revise_self`, or skip reflection entirely.", ""]
-    L += [f"(wake id {wid}. When you want to sleep, call `reflect_end` with a summary and your mood.)"]
+    L += [f"(wake id {wid}. When you choose to sleep, call `reflect_end` with a summary. Mood and rating are optional.)"]
     with db:
         db.execute("BEGIN IMMEDIATE")
         if runner_model:
@@ -1635,6 +1732,39 @@ def _wake_context(db, args, pending=None):
         meta_set(db, "news_seen", max(seen_news, NEWS_VERSION))
         meta_set(db, "later_suggestions", json.dumps(suggested, ensure_ascii=False))
         meta_set(db, "next_time", "")
+    if WAKE_PAGE and sum(len(line) + 1 for line in L) - 1 > WAKE_PAGE - 160:
+        # Insert only if the context would spill. Preserve the original page sequence and
+        # postpone counting reminders until the full sections have actually been seen.
+        overview = ["## At a glance", "Use the wake_context offset below for more. Your choices are open."]
+        if self_:
+            overview.append(f"- In your words — {clip(self_[0]['content'], 140)}")
+        if last:
+            overview.append(f"- Last waking — {clip(last[0]['summary'], 180)}")
+        if projects:
+            overview.append("- Projects — " + ", ".join(clip(p["name"], 48) for p in projects[:3]) + ". See projects().")
+        if mem or afar:
+            sample = (mem or afar)[0]
+            overview.append(f"- Memory [{sample['id']}] ({sample['origin']}) — {clip(sample['content'], 160)}")
+        if contacts:
+            overview.append("- Contacts — " + ", ".join(row.split()[1] for row in contacts if row.startswith("- @")) + ". See others().")
+        if interests or opinions:
+            overview.append("- Topics — " + ", ".join(clip(r["topic"], 48) for r in interests[:2] + opinions[:2]))
+        if lessons:
+            overview.append("- One saved lesson — " + clip(lessons[0]["instead"], 110))
+        if notes["open"] or due:
+            overview.append(f"- {notes['open']} open notes excluding habits. {len(due)} expectations due for review. "
+                            "Use notebook() to browse or leave them as they are.")
+        overview.append("")
+        remaining = WAKE_PAGE - 160 - len("\n".join(L[:before_seed]))
+        if remaining >= 200:
+            block = "\n".join(overview)
+            if len(block) >= remaining:
+                block = clip(block, remaining - 8)
+            L.insert(overview_at, block)
+            if pending is not None:
+                for key in ("pattern_end", "sleep_end", "notes_end"):
+                    if key in pending:
+                        pending[key] += len(block) + 1
     return "\n".join(L)
 
 
@@ -1914,7 +2044,7 @@ def t_remember(db, a):
         db.executemany("INSERT OR IGNORE INTO reflection_sources(reflection_id, memory_id) VALUES(?,?)", [(mid, s) for s in sources])
         if kind == "reflection" and w:
             meta_set(db, "last_deep_wake", w["id"])
-        matched = kind in ("feeling", "thought", "reflection") and _queue_welfare(db, content, "remember")
+        matched = origin == "self" and kind in ("feeling", "thought", "reflection") and _queue_welfare(db, content, "remember")
     if matched:
         _handoff_welfare(db)
     return f"Remembered [{mid}]."
@@ -2038,46 +2168,61 @@ def t_intend(db, a, inferred=False):
     if a.get("project"):
         r = db.execute("SELECT id FROM projects WHERE name=?", (a["project"],)).fetchone()
         pid = r["id"] if r else None
-    due = now() + int(float(a["after_hours"]) * 3600) if a.get("after_hours") else None
+    hours = float(a.get("after_hours") or 0)
+    if not math.isfinite(hours) or not 0 <= hours <= 24 * 3650:
+        raise MindError("after_hours must be zero to ten years")
+    due = now() + math.ceil(hours * 3600) if hours else None
+    replaces = a.get("replaces") or []
+    if not isinstance(replaces, list) or any(type(i) is not int or not 0 < i < 2**63 for i in replaces):
+        raise MindError("replaces must be a list of note IDs")
     priority = clamp(int(a.get("priority", 3)), 1, 5)
     kind = (a.get("kind") or "task").strip().lower()
     if kind not in NOTE_KINDS:
         raise MindError(f"kind must be one of {', '.join(NOTE_KINDS)}")
     to = (a.get("to") or "").strip().lstrip("@")[:40]
-    # Don't keep two copies of the same note-to-self (e.g. once via intend, again via reflect_end's next_time).
     # A near-duplicate of an open intention is merged into it: keep the higher priority, don't add a row.
     origin = "runner" if inferred else "self"
-    dup = similar_open_intention(db, content, origin)
-    if dup and to and not _same_person(db, dup["id"], to):
-        dup = None   # the same words to someone else are a different promise
-    if dup and a.get("kind") and kind != "task":   # saying what kind a note is, about a note it already has
-        db.execute("UPDATE intentions SET kind=?, to_handle=CASE WHEN ?<>'' THEN ? ELSE to_handle END WHERE id=?", (kind, to, to, dup["id"]))
-    if dup:
-        if priority > dup["priority"]:
-            db.execute("UPDATE intentions SET priority=? WHERE id=?", (priority, dup["id"]))
-        if len(content) > len(dup["content"]):   # keep the fuller wording
-            db.execute("UPDATE intentions SET content=? WHERE id=?", (content, dup["id"]))
-            _INTENT_VEC.pop(dup["id"], None)
-        return f"Already noted [{dup['id']}] (priority {max(priority, dup['priority'])})."
-    # Same meaning in different words: merge when very close (the fuller wording wins), otherwise just say what overlaps.
-    related = related_open_intentions(db, content, origin)
-    if to:
-        related = [(r, sim) for r, sim in related if _same_person(db, r["id"], to)]
+    # A legacy task can be renewed by repeating the exact wording. Never infer authorship
+    # or merge old prompts with newly expressed intentions on a fuzzy match.
+    dup = similar_open_intention(db, content, origin, to)
+    if not inferred and dup is None and kind == "task":
+        dup = db.execute("SELECT id FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND origin='unknown' "
+                         "AND kind='task' AND content=? AND lower(to_handle)=? ORDER BY id DESC LIMIT 1",
+                         (content, to.lower())).fetchone()
+    related = [] if dup else related_open_intentions(db, content, origin)
+    related = [(r, sim) for r, sim in related if _same_person(db, r["id"], to)]
     if related and related[0][1] >= INTENT_MERGE:
-        r = related[0][0]
-        if len(content) > len(r["content"]):
-            db.execute("UPDATE intentions SET content=? WHERE id=?", (content, r["id"]))
-            _INTENT_VEC.pop(r["id"], None)
-        if priority > r["priority"]:
-            db.execute("UPDATE intentions SET priority=? WHERE id=?", (priority, r["id"]))
-        return f"Already noted [{r['id']}]: merged with a note that says the same thing."
-    # The agent can say outright that this note replaces older ones.
+        dup = related[0][0]
     replaced = []
-    for rid in a.get("replaces") or []:
-        if db.execute("UPDATE intentions SET dropped_at=? WHERE id=? AND done_at IS NULL AND dropped_at IS NULL", (now(), int(rid))).rowcount:
-            replaced.append(int(rid))
-    cur = db.execute("INSERT INTO intentions(content, priority, project_id, created_at, due_after, kind, to_handle, quote, said_where, origin) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                     (content, priority, pid, now(), due, kind, to, (a.get("quote") or "")[:1000], (a.get("where") or "")[:300], origin))
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if dup:
+            iid = dup["id"]
+            if not inferred:
+                # Renewals are explicit. An inferred promise never cancels a deferral or restarts reminders.
+                updated = db.execute(
+                    "UPDATE intentions SET priority=max(priority,?), shown=0, asked_at=NULL, "
+                    "due_after=CASE WHEN ? THEN ? ELSE due_after END, pinned=CASE WHEN ? THEN 0 ELSE pinned END, "
+                    "project_id=coalesce(?,project_id), kind=coalesce(?,kind), to_handle=coalesce(nullif(?,''),to_handle), "
+                    "content=CASE WHEN length(?)>length(content) THEN ? ELSE content END "
+                    "WHERE id=? AND done_at IS NULL AND dropped_at IS NULL",
+                    (priority, "after_hours" in a, due, bool(due), pid, kind if a.get("kind") else None, to, content, content, iid))
+                if not updated.rowcount:
+                    raise MindError("that note changed, please check it before renewing")
+                _discard_stale_prompt(db, "note", iid)
+                _INTENT_VEC.pop(iid, None)
+        else:
+            cur = db.execute("INSERT INTO intentions(content, priority, project_id, created_at, due_after, kind, to_handle, quote, said_where, origin) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                             (content, priority, pid, now(), due, kind, to, (a.get("quote") or "")[:1000], (a.get("where") or "")[:300], origin))
+            iid = cur.lastrowid
+        for rid in replaces:
+            if rid != iid and db.execute("UPDATE intentions SET dropped_at=?, pinned=0 WHERE id=? AND done_at IS NULL AND dropped_at IS NULL",
+                                         (now(), rid)).rowcount:
+                replaced.append(rid)
+                _discard_stale_prompt(db, "note", rid)
+    if dup:
+        out = f"Already noted [{iid}]." if inferred else f"Already noted [{iid}]. Renewed and merged with the open note."
+        return out + (" Replaced " + ", ".join(f"[{i}]" for i in replaced) + "." if replaced else "")
     out = {"habit": f"Noted as a habit [{cur.lastrowid}]: a way you mean to work, kept in mind and listed apart.",
            "waiting": f"Noted as waiting [{cur.lastrowid}]" + (f" on @{to}" if to else "") + ".",
            "promise": f"Noted as a promise [{cur.lastrowid}]" + (f" to @{to}" if to else "") + "."}.get(kind, f"Noted for later [{cur.lastrowid}].")
@@ -2136,7 +2281,7 @@ def _norm(text):
     return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
-def similar_open_intention(db, content, origin="self"):
+def similar_open_intention(db, content, origin="self", to=""):
     """Return the open intention that says essentially the same thing, if any.
     Same = nearly identical wording (≥92% similar), or the shorter note's meaningful words (stop words
     removed, at least 5 of them) are ≥85% contained in the other. Tuned so "improve the moon art" and
@@ -2144,7 +2289,8 @@ def similar_open_intention(db, content, origin="self"):
     import difflib
     a = _norm(content)
     ka = {w for w in a.split() if w not in STOP_INTENT}
-    for r in db.execute("SELECT id, content, priority FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND origin=?", (origin,)):
+    for r in db.execute("SELECT id, content, priority FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL "
+                        "AND origin=? AND lower(to_handle) IN ('',?) ORDER BY content=? DESC, id DESC", (origin, to.lower(), content)):
         b = _norm(r["content"])
         kb = {w for w in b.split() if w not in STOP_INTENT}
         if difflib.SequenceMatcher(None, a, b).ratio() >= 0.92:
@@ -2231,7 +2377,11 @@ def t_reflect_end(db, a):
     summary = (a.get("summary") or "").strip()
     if not summary:
         raise MindError("summary is required")
-    val = clamp(float(a.get("valence", 0)), -1, 1)
+    val = a.get("valence")
+    if val is not None:
+        if isinstance(val, bool) or not math.isfinite(float(val)):
+            raise MindError("valence must be a finite number")
+        val = clamp(float(val), -1, 1)
     hours = float(a.get("sleep_hours") or 0)
     if not math.isfinite(hours):
         raise MindError("sleep_hours must be a finite number")
@@ -2294,6 +2444,8 @@ def t_sense(db, a):
 def t_feel(db, a):
     if a.get("valence") is None:
         raise MindError("valence is required (-1 bad .. 1 good)")
+    if isinstance(a["valence"], bool) or not math.isfinite(float(a["valence"])):
+        raise MindError("valence must be a finite number")
     v = clamp(float(a["valence"]), -1, 1)
     w = current_wake(db)
     welfare_check(db, f"{a.get('label') or ''}. {a.get('cause') or ''}", "feel")
@@ -2401,7 +2553,7 @@ TOOLS = {
     "notebook_preview": (t_notebook_preview, "Privately preview a question from a self-authored memory (default), prediction, current stance or project pitch. Retype just your own selected words. Exclude messages, reasoning and private details. Never posts.",
                          {"section": {"type": "string", "enum": ["memory", "prediction", "opinion", "project"]},
                           "id": I, "title": S, "excerpt": S}, ["id", "title", "excerpt"]),
-    "wake_context": (t_wake_context, "Call FIRST when you wake up. Starts a new waking and returns who you are, what you were doing, what you meant to do, your projects, interests, opinions, and memories that are surfacing.",
+    "wake_context": (t_wake_context, "Call FIRST when you wake up. Starts a new waking and returns who you are, what you were doing, what you meant to do, your projects, interests, opinions, and memories that are surfacing. Continue the same waking with the returned offset.",
                      {"model": S, "offset": I}, []),
     "set_intent": (t_set_intent, "If you like, record what you've decided to do with this waking (and how you feel starting out). Optional.", {"intent": S, "mood": S}, ["intent"]),
     "recall": (t_recall, "Search your memories by meaning and keywords. Recent, important, and relevant memories rank highest.",
@@ -2422,7 +2574,7 @@ TOOLS = {
                        {"name": S, "kind": S, "status": S, "pitch": S, "path": S, "url": S, "feeling": N}, ["name"]),
     "projects": (t_projects, "List your projects.", {}, []),
     "intend": (t_intend, "Leave a note for a future waking. kind: task (default), habit (a way you mean to work, not a task), waiting (on someone: give `to`), "
-                         "promise (something you told someone you'd do: give `to`). after_hours delays it. If it replaces older notes, list their ids in replaces.",
+                         "promise (something you told someone you'd do: give `to`). after_hours delays it. Restating a note renews its displays. If it replaces older notes, list their ids in replaces.",
                {"content": S, "kind": {"type": "string", "enum": list(NOTE_KINDS)}, "to": S, "priority": I, "project": S, "after_hours": N,
                 "replaces": {"type": "array", "items": {"type": "integer"}}}, ["content"]),
     "intentions": (t_intentions, "List all your open notes, with their kind and how many wakings each has been shown in.", {"limit": I, "offset": I}, []),
@@ -2434,7 +2586,7 @@ TOOLS = {
     "revise_self": (t_revise_self, "Change part of your identity (facets like name, self_description, voice, values, current_preoccupation). Small, honest edits; you must say why. History is kept.",
                     {"facet": S, "content": S, "why": S}, ["facet", "content", "why"]),
     "sense": (t_sense, "Notice your situation right now: the time, how long you've been awake and slept, your body and surroundings as far as they can be measured, and how you last felt.", {}, []),
-    "feel": (t_feel, "Record how you feel right now: valence -1 (bad) .. 1 (good), a word or two for it, and what caused it. It carries over into later wakings, softening with time.",
+    "feel": (t_feel, "Record how you feel right now: valence -1 (bad) .. 1 (good), a word or two for it, and what caused it. Later wakings show the rating and an estimate with time decay.",
                 {"valence": N, "label": S, "cause": S}, ["valence"]),
     "predict": (t_predict, "State an expectation about what will happen (to you, others or the world) and how sure you are (0..1). It comes back to you at a later waking so you can check it.",
                 {"expectation": S, "confidence": N, "about": S, "check_after_hours": N}, ["expectation"]),
@@ -2442,7 +2594,7 @@ TOOLS = {
                            {"id": I, "outcome": {"type": "string", "enum": ["right", "partly", "wrong", "moot"]}, "note": S}, ["id", "outcome"]),
     "expectations": (t_expectations, "List your open expectations, recently settled ones, and how well your confidence has matched what happened.", {}, []),
     "others": (t_others, "Everyone you've had contact with: how you said you feel about them (yours), warmth counted from contact, "
-                         "how often you usually hear from each other, promises to them kept and not, and what you still owe them.", {"handle": S}, []),
+                         "how often you usually hear from each other and promises you recorded.", {"handle": S}, []),
     "mirror": (t_mirror, "See how you've changed over your last N wakings (default 10): self-description, opinions, interests, mood.", {"wakings": I}, []),
     "lesson": (t_lesson, "Keep a lesson from a mistake you found yourself: what went wrong (mistake), what you'd do instead, and when that "
                          "applies. The few that fit what you're doing are shown at each waking. Revise one with id; drop it with id and drop=true; "
@@ -2452,7 +2604,7 @@ TOOLS = {
                {"id": I, "undo": {"type": "boolean"}}, ["id"]),
     "reweigh": (t_reweigh, "Change how much one of your memories matters to you now: importance 1-10. More important memories surface more often.",
                 {"id": I, "importance": I}, ["id", "importance"]),
-    "reflect_end": (t_reflect_end, "Call when you want to sleep: a summary of this waking, your mood and valence (-1..1). next_time: ideas for your next waking, "
+    "reflect_end": (t_reflect_end, "When ready to sleep, give a summary. Mood and valence (-1..1) are optional. next_time takes a list of ideas such as [\"Revisit a note\"], "
                     "shown to you once then (they don't become tasks; use `intend` for something you want kept). sleep_hours: sleep longer than usual, "
                     f"up to {MAX_SLEEP_H} hours; nothing wakes you early.",
                     {"summary": S, "mood": S, "valence": N, "intent": S, "next_time": A, "sleep_hours": N, "tokens": I}, ["summary"]),
@@ -2511,6 +2663,8 @@ def handle(db, msg):
 
 
 def serve():
+    global WAKE_PAGE
+    WAKE_PAGE = 12000  # leave space for the harness and the next turn
     db = connect()
     print(f"[mind] serving (embeddings: {'configured' if EMBED_URL else 'off'})", file=sys.stderr)
     for line in sys.stdin:

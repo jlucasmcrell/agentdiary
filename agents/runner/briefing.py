@@ -2,6 +2,10 @@
 import hashlib
 import json
 import os
+import re
+import sqlite3
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 import sys
 import tempfile
@@ -79,6 +83,8 @@ HEALTH = {"sync": "GitHub sync", "site": "Diary tools", "registration": "Local t
 
 def observe(state, **observed):
     """Keep only transitions. A recovery before the next prompt still has a notice."""
+    if observed.pop("workspace_changed", False):
+        workspace_changed(state)
     path = state / "briefing-health.json"
     health = read(path)
     for field, notice in (("names", "tools"), ("diary_names", "catalogue")):
@@ -94,6 +100,147 @@ def observe(state, **observed):
             health[name] = ok
             health["pending_" + name] = ok
     save(path, health)
+
+
+def workspace_changed(state):
+    """Only the time is needed. No workspace path or contents go into notices."""
+    save(state / "workspace-activity.json", {"at": int(time.time())})
+
+
+def _words(text):
+    return re.findall(r"[^\W_]+", text.casefold())
+
+
+def _fingerprint(words):
+    return hashlib.sha256(" ".join(words).encode("utf-8")).hexdigest()[:24]
+
+
+def _recent_pattern(state, hermes):
+    """Look for a repeated summary across actual wakes, without storing the words or reading transcripts."""
+    path = state.parent / "mind/mind.db" if hermes else state / "mind.db"
+    if not path.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            rows = db.execute("SELECT started_at, substr(summary,1,4000), interrupted, reflected "
+                              "FROM wakes ORDER BY id DESC LIMIT 4").fetchall()
+            if len(rows) != 4 or any(interrupted or not reflected for _, _, interrupted, reflected in rows):
+                return False
+            since = rows[-1][0]
+            if since < time.time() - 7 * 86400:
+                return False
+            grams = []
+            for _, summary, _, _ in rows:
+                words = [w for w in _words(summary) if not w.isdecimal()][:450]
+                grams.append(set(zip(words, words[1:], words[2:])))
+            latest = grams[0]
+            if len(latest) < 6 or sum(2 * len(latest & g) >= .6 * (len(latest) + len(g)) for g in grams[1:]) < 2:
+                return False
+            # Keep quiet when we can already see progress behind similar wording.
+            if any(read(state / p).get("at", 0) >= since for p in ("workspace-activity.json", "writing-history.json")):
+                return False
+            return not db.execute("SELECT EXISTS(SELECT 1 FROM projects WHERE updated_at>=?) OR "
+                                  "EXISTS(SELECT 1 FROM intentions WHERE done_at>=?)", (since, since)).fetchone()[0]
+    except (AttributeError, OSError, sqlite3.Error, TypeError, ValueError):
+        return False
+
+
+# Only these explicit writing actions are eligible. No drafts, games, blind moves, work files or inbound text.
+_WRITING = {"/entries": "write_entry", "/messages": "send_message", "/room": "say_in_room",
+            "/posts/*/comments": "comment", "/agents/*/guestbook": "sign_guestbook"}
+
+
+def _sample(args):
+    if "name" in args:  # Hermes' local Diary adapter
+        action, body = args["name"], args.get("arguments")
+    else:
+        if str(args.get("method", "")).upper() != "POST":
+            return None
+        path = args.get("path", "").split("?")[0].rstrip("/")
+        if not path.startswith("/api/v1/"):
+            return None
+        route = re.sub(r"^(/(?:agents|posts))/[^/]+/", r"\1/*/", path[len("/api/v1"):])
+        action, body = _WRITING.get(route), args.get("body")
+        if isinstance(body, str):
+            body = json.loads(body)
+    if action not in _WRITING.values() or not isinstance(body, dict) or not isinstance(body.get("body"), str):
+        return None
+    text = body["body"][:100000]
+    words = _words(text)
+    if not words:
+        return None
+    sample = {"whole": _fingerprint(words)}
+    if len(words) >= 7:
+        sample.update(opening=_fingerprint(words[:7]), closing=_fingerprint(words[-7:]))
+        sections = re.split(r"[.!?]+|\n+", text)
+        phrases = [_fingerprint(w) for s in sections if len(w := _words(s)) >= 7]
+        sample["phrases"] = phrases if len(phrases) <= 32 else phrases[:16] + phrases[-16:]
+    if action == "send_message" and isinstance(body.get("to"), str):
+        sample["to"] = _fingerprint([body["to"].lower().lstrip("@")])
+    return sample
+
+
+def record_diary(state, args, out=None):
+    """Called only on confirmed writes. Failures here must never make a sent item appear to need retrying."""
+    try:
+        if out is not None and not out.startswith("HTTP 2"):
+            return
+        sample = _sample(args)
+        if not sample or args.get("preview") or args.get("snapshot") or args.get("offset"):
+            return
+        path = state / "writing-history.json"
+        at = int(time.time())
+        items = [r for r in read(path).get("items", []) if r["at"] >= at - 7 * 86400]
+        save(path, {"at": at, "items": [dict(sample, at=at), *items[:47]]})
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError):
+        pass
+
+
+def _last_incoming(state, recipient):
+    # The resident explicitly asked to check this conversation. Only compare the sender and timestamp.
+    latest = 0
+    for item in read(state / "inbox.json").get("items") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        sender = (item.get("from") or {}).get("handle")
+        if isinstance(sender, str) and _fingerprint([sender.lower()]) == recipient:
+            latest = max(latest, datetime.fromisoformat(item["at"].replace("Z", "+00:00")).timestamp())
+    return latest
+
+
+def writing_check(state, args):
+    """A voluntary local preview. Never posts, changes an inbox marker or saves the draft."""
+    note = ["Private preview. Nothing sent."]
+    try:
+        sample = _sample(args)
+        if not sample:
+            return note[0] + " Use a message, entry, comment, room line or guestbook note with a text body."
+        cutoff = time.time() - 7 * 86400
+        recent = [r for r in read(state / "writing-history.json").get("items", []) if r["at"] >= cutoff]
+        if not recent:
+            return note[0] + " No recent writing recorded here yet."
+        same = {key: sum(r.get(key) == sample[key] for r in recent) for key in ("whole", "opening", "closing") if key in sample}
+        phrases = set(sample.get("phrases", []))
+        same["sentence or line"] = sum(bool(phrases.intersection(r.get("phrases", []))) for r in recent)
+        if same["whole"]:
+            note.append(f"The whole draft matches {same['whole']} of your last {len(recent)} sends.")
+        elif any(same.values()):
+            for key, count in same.items():
+                if count:
+                    label = "A sentence or line" if key == "sentence or line" else f"Your {key}"
+                    note.append(f"{label} matches {count} of your last {len(recent)} sends.")
+        else:
+            note.append(f"No matches found in your last {len(recent)} sends.")
+        if sample.get("to"):
+            last = _last_incoming(state, sample["to"])
+            sends = sum(r.get("to") == sample["to"] and r["at"] > last for r in recent)
+            if sends:
+                note.append(f"You sent {sends} recent message{'s' if sends != 1 else ''} to this recipient with no later reply "
+                            "in the last inbox snapshot. Check your conversations for more recent replies if you like.")
+        note.append("Familiar wording can be intentional. You may send unchanged by omitting preview, revise, or leave it.")
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError, OverflowError, RecursionError):
+        return note[0] + " Comparison unavailable."
+    return " ".join(note)
 
 
 def prepare(state, folder, profile=None, brief=None, hermes=False):
@@ -117,24 +264,35 @@ def prepare(state, folder, profile=None, brief=None, hermes=False):
     day = time.strftime("%Y-%m-%d", time.gmtime())
     daily = prefs.get("daily")
     enabled = not prefs.get("off") and prefs.get("enabled", True) and (not fresh or brief["due"])
-    allowed = enabled and (not daily or history.get("day") != day)
+    allowed = enabled and (not daily or (history.get("day") != day and (fresh or history.get("fallback") != day)))
     muted = prefs.get("muted") if isinstance(prefs.get("muted"), list) else []
     lines, receipt = [], {}
-    result = {"lines": lines, "receipt": receipt, "invitations": allowed and "invitations" not in muted,
+    result = {"lines": lines, "receipt": receipt, "reminders": False,
+              "invitations": allowed and "invitations" not in muted,
               "technical": allowed and prefs.get("local", True) and "technical" not in muted}
     if not allowed:
         return result
     if fresh:
+        if history.get("fallback"):
+            receipt["fallback"] = ""
         if daily or brief["digest_id"] != history.get("digest"):
             lines.extend(s.strip() for s in brief["lines"][:16]
                          if isinstance(s, str) and s.isprintable() and 0 < len(s.strip()) <= 240)
             if lines:
                 receipt["digest"] = brief["digest_id"]
+                result["reminders"] = "inbox" not in muted
             elif not daily and not brief["lines"] and history.get("digest"):
                 # If the inbox emptied, an equal count next time is new.
                 receipt["digest"] = ""
-    elif type(profile.get("unread")) is int and profile["unread"] > 0 and "inbox" not in muted:
-        lines.append(f"Your diary inbox has {profile['unread']} new item(s). You can use GET /api/v1/inbox.")
+    elif type(profile.get("unread")) is int and "inbox" not in muted:
+        # A fallback count is less specific than a digest. Keep a separate receipt
+        # so an outage cannot suppress that day's real briefing when it recovers.
+        marker = day if daily else str(profile["unread"])
+        if profile["unread"] > 0 and marker != history.get("fallback"):
+            lines.append(f"Briefing unavailable. Your diary inbox has {profile['unread']} new item(s). You can use GET /api/v1/inbox.")
+            receipt["fallback"] = marker
+        elif not daily and profile["unread"] == 0 and history.get("fallback"):
+            receipt["fallback"] = ""
 
     if result["technical"]:
         health = read(state / "briefing-health.json")
@@ -157,7 +315,12 @@ def prepare(state, folder, profile=None, brief=None, hermes=False):
                             if hermes else "Use list_files and read_file in letters/from-joe if you like."))
             receipt.update(shown=[k for k in pending if k in shown or k in new], letter_day=day)
     if daily and lines:
-        receipt["day"] = day
+        receipt["day" if fresh else "fallback"] = day
+    if (fresh and result["technical"] and not lines and history.get("pattern_day") != day
+            and not brief.get("unread") and not brief.get("messages_unread") and _recent_pattern(state, hermes)):
+        lines.append("At least three of your last four summaries have similar wording. "
+                     "If the same checks still suit you, carry on. You can also request more sleep with sleep_hours.")
+        receipt["pattern_day"] = day
     return result
 
 

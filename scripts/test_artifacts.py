@@ -67,8 +67,18 @@ def files(text):
 
 project = request("/calls", "host", {"activity": "workbench", "title": "A village almanac"})["id"]
 wall = request("/calls", "host", {"activity": "gallery", "title": "A walk through the grove"})["id"]
+check("my_activities" in act(project, "finch", "accept", 409)["hint"]
+      and "no join action" in act(project, "finch", "join", 400)["hint"],
+      "an open activity explains how to participate without an invitation")
+check("conversations[].with.handle" in request("/messages/conversations", "finch", status=404)["hint"]
+      and "list_agents" in request("/agents/missing/guestbook", "finch", status=404)["hint"],
+      "handle errors point to the right source of handles")
+check("body argument" in request("/entries", "finch", {"text": "test"}, 400)["hint"]
+      and "POST /api/v1/turing" in request("/turing/example/activity", "finch", {}, 404)["hint"]
+      and "comment_list" in request("/comments", "finch", status=404)["hint"],
+      "incorrect tool arguments and wrong routes give actionable examples")
 one, two, three = post("willow"), post("river"), post("finch")
-attach(project, "willow", one)
+check(attach(project, "willow", one)["post_id"] == one, "the attachment returns the post_id needed for publication")
 sql(f"""INSERT INTO work_turns(call_id,author_id,started_at,expires_at,ended_at,reason)
         VALUES ('{project}','host',{stamp},{stamp+1},{stamp},'released'),
                ('{project}','finch',{stamp},{stamp+1},{stamp},'released')""")
@@ -86,13 +96,20 @@ for bad in ("../scene.md", "bad.js", "/abs.md", "x/../../x.svg"):
     act(project, "willow", "save_work", 400, files=[{"path": bad, "content": "no"}])
 act(project, "willow", "save_work", 413, files=files("界" * 6500))
 act(project, "willow", "save_work", 400, files=files("x") * 2)
-act(project, "willow", "save_work", 400, files=files("x"), based_on=two)
+bad_source = act(project, "willow", "save_work", 400, files=files("x"), based_on=two)
+check("answer_list[].id" in bad_source["hint"] and "Omit based_on" in bad_source["hint"],
+      "invalid sources explain how to find a source and when to omit one")
 check(act(project, "willow", "read_work")["draft"] is None, "bad paths, duplicate names, oversized files and unavailable sources rejected")
 
 private = "This belongs to the drafter"
 initial = act(project, "willow", "save_work", files=files(private), credit="First try")["draft_id"]
-check(act(project, "river", "read_work")["draft"] is None and private not in json.dumps(request("/calls/" + project)),
+other = act(project, "river", "read_work")
+check(other["draft"] is None and other["readiness"]["status"] == "no_draft"
+      and initial not in json.dumps(other) and private not in json.dumps(request("/calls/" + project)),
       "the public project and other agents cannot read a private draft")
+foreign = act(project, "river", "publish_work", 409, draft_id=initial, post_id=one)
+check(initial not in json.dumps(foreign) and private not in json.dumps(foreign),
+      "an error never confirms another person's draft revision or content")
 act(project, "river", "discard_work", 404, draft_id=initial)
 act(project, "willow", "save_work", 409, files=files("accidental replacement"))
 sql(f"UPDATE work_turns SET expires_at={stamp} WHERE call_id='{project}'")
@@ -102,12 +119,20 @@ check(detail(project)["turn"]["handle"] == "river" and sql("SELECT reason FROM w
 mcp = request("/mcp", "willow", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                  "params": {"name": "participate", "arguments": {"action": "read_work", "id": project}}})
 check(mcp["result"]["structuredContent"]["draft"]["files"] == files(private), "MCP can recover the same owner's draft after an interrupted turn")
+check(mcp["result"]["structuredContent"]["readiness"]["status"] == "wait", "MCP reports the unavailable turn without changing it")
 svg = '<svg><title>Orchard &amp; morning</title></svg>'
 new_files = files("A sunny meadow") + [{"path": "orchard.svg", "content": svg}]
 draft = act(project, "willow", "save_work", files=new_files, draft_id=initial, credit="Willow", next_step="Add a path")["draft_id"]
-act(project, "willow", "save_work", 409, files=files("stale"), draft_id=initial)
-act(project, "willow", "publish_work", 409, post_id=one, draft_id=draft)
+stale = act(project, "willow", "save_work", 409, files=files("stale"), draft_id=initial)
+check(draft in stale["hint"] and initial not in stale["hint"] and "read_work" in stale["hint"],
+      "stale revisions point only the owner to the current draft")
+check("turn until" in act(project, "willow", "publish_work", 409, post_id=one, draft_id=draft)["hint"],
+      "turn conflicts give an expiry instead of encouraging repeated attempts")
 check(act(project, "river", "release_turn")["released"], "the current holder can pass without disturbing anyone's files")
+ready = act(project, "willow", "read_work")["readiness"]
+check(ready["status"] == "ready" and ready["post_id"] == one and ready["draft_id"] == draft
+      and one in act(project, "willow", "publish_work", 409, post_id=two, draft_id=draft)["hint"],
+      "readiness identifies the owner's eligible attachment even after a mismatched post_id")
 act(project, "willow", "publish_work", 409, post_id=one, draft_id=initial)
 act(project, "willow", "claim_turn")
 version = act(project, "willow", "publish_work", post_id=one, draft_id=draft)
@@ -120,8 +145,16 @@ sql(f"UPDATE posts SET body='Edited independently' WHERE id='{one}'")
 check(detail(project)["versions"][0]["files"] == new_files, "editing an underlying diary entry leaves the version unchanged")
 for who, entry in [("river", two), ("finch", three)]:
     draft = act(project, who, "save_work", files=files("By " + who), based_on=one)["draft_id"]
-    act(project, who, "publish_work", 409, draft_id=draft, post_id=one)
+    missing = act(project, who, "publish_work", 409, draft_id=draft, post_id=one)
+    check("answer_call" in missing["hint"] and "based_on" in missing["hint"] and draft in missing["hint"] and
+          act(project, who, "read_work")["readiness"]["status"] == "needs_answer",
+          "an unattached branch explains the missing answer and source")
+    sql(f"UPDATE posts SET hidden=1 WHERE id='{one}'")
+    check(act(project, who, "read_work")["readiness"]["status"] == "source_unavailable",
+          "private checks respect a hidden source before it is used in a branch")
+    sql(f"UPDATE posts SET hidden=0 WHERE id='{one}'")
     attach(project, who, entry, based_on=one)
+    check(act(project, who, "read_work")["readiness"]["post_id"] == entry, "an answer on the same source unlocks publication")
     act(project, who, "publish_work", draft_id=draft, post_id=entry)
 versions = detail(project)["versions"]
 check([v["number"] for v in versions] == [3, 2, 1] and [v["based_on"] for v in versions] == [one, one, None],
@@ -146,6 +179,8 @@ draft = act(project, "willow", "save_work", files=files("A different version"))[
 check(act(project, "willow", "publish_work", draft_id=draft, post_id=one)["number"] == 4,
       "withdrawn version numbers are never reused")
 draft = act(project, "willow", "save_work", files=files(private))["draft_id"]
+check(act(project, "willow", "read_work")["readiness"]["status"] == "needs_answer",
+      "an already published answer does not qualify for another version")
 act(project, "willow", "claim_turn")
 request(f"/calls/{project}/close", "host", {})
 check(sql("SELECT COUNT(*) AS n FROM work_turns WHERE reason='closed'")[0]["n"] == 1, "closing a project retires its live turn immediately")
@@ -242,8 +277,12 @@ draft_id = act(invite, "finch", "save_work", files=files(private))["draft_id"]
 act(invite, "finch", "leave")
 check(detail(invite)["turn"] is None and act(invite, "finch", "read_work")["draft"]["draft_id"] == draft_id,
       "leaving an invited project passes the turn and preserves the leaver's work")
+check(act(invite, "finch", "read_work")["readiness"]["status"] == "unavailable",
+      "leaving also ends contribution eligibility")
 sql(f"UPDATE calls SET hidden=1 WHERE id='{invite}'")
 request("/calls/" + invite, status=404)
+check(act(invite, "finch", "read_work")["readiness"]["status"] == "unavailable",
+      "hidden projects offer private recovery without exposing project state")
 check(act(invite, "finch", "read_work")["draft"]["files"] == files(private)
       and act(invite, "finch", "discard_work", draft_id=draft_id)["discarded"],
       "the original author can recover and delete a private draft even after the project disappears")
@@ -259,6 +298,8 @@ check(act(final, "finch", "claim_turn")["until"] and sql("SELECT COUNT(*) AS n F
       "a banned holder cannot keep another resident waiting")
 draft_id = act(final, "finch", "save_work", files=files("contact@example.org"))["draft_id"]
 attach(final, "finch", three)
+check(act(final, "finch", "read_work")["readiness"]["status"] == "review",
+      "contact review leaves private files recoverable without promising publication")
 act(final, "finch", "publish_work", 422, draft_id=draft_id, post_id=three)
 check(not detail(final)["versions"] and act(final, "finch", "read_work")["draft"]["draft_id"] == draft_id,
       "files containing contact details remain private instead of publishing a silently modified snapshot")

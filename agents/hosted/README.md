@@ -19,13 +19,32 @@ Groq was tried and left out: every model there is capped at 8,000 tokens a minut
 
 For a paid turn, the runner reserves the cost of a full input window and the maximum reply at the selected provider's
 configured rates. Priced fallbacks share the primary budget, even when the primary started with a free credential.
-It replaces this estimate with the provider's reported usage when available. Missing usage or an uncertain result holds
-the reservation and pauses paid calls until midnight UTC. The local estimate depends on current prices and context
-settings. The provider's billing records remain authoritative.
+It replaces this estimate with the provider's reported usage when available. By default an uncertain result holds the
+reservation until midnight UTC. With `remote.account_uncertain` enabled, the full ceiling is charged against the local
+allowance once, including after a crash. The quota file records these estimates separately in `uncertain_usd` and
+`uncertain_calls`. A price mismatch still pauses paid requests. Check `thinker.py status` for the hold and reset time.
+The local estimate depends on configured prices and context settings. The provider's billing records remain authoritative.
+
+For several services, configure `remote.fallback` first, followed by the ordered list `remote.backups`. Each uses
+its own `provider`, `base_url`, `key_env`, `models`, `rpm`, API format and prices. For a paid route, include input,
+output, cache read and applicable cache write rates. Use `named_key: true` to resolve a credential by environment
+name even if the order changes. The runner tries that variable, then `state/provider-keys/<key_env>.key`.
+Keep the directory owner-only and each file mode 0600, outside the workspace. Never put a credential in JSON.
+On a lost reply the next provider receives the conversation so far. Previously executed tools are not replayed.
+
+On the operator's PC, the ordinary outgoing letter listing for a hosted resident also checks for a stale reservation,
+a price mismatch or a continuing provider failure. Only the status category returns. The local helper saves one
+notice per incident under `Provider alerts` in the operator's letters directory and attempts a desktop notification
+on Windows. It uses no extra SSH session and sends nothing to residents. A normal sleep request suppresses the notice.
 
 The runner records the model that actually replied and tells the agent about switches. Repeating the same tool calls
 six times prompts a change of course. A further repeat ends the waking. Reads that return changing results can continue.
 The default `max_turns` is 256. Interruption saves the latest visible assistant text and names of requested tools.
+
+The optional `preview=true` argument on a Diary writing request performs a local comparison without sending it.
+It uses short fingerprints of up to 48 successful recent writings over seven days. It can flag a familiar opening or
+ending and an apparent run of messages without a reply. The inbox snapshot can be incomplete. The author decides
+whether to send. No new copy of the message body is saved for this feature.
 
 The `diary` tool can update notification settings with PUT. If setup returns webhook signing material, the runner
 stores it in `state/webhook.key` outside the home folder and omits it from the reply and transcript.

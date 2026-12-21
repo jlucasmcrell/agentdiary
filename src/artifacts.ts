@@ -9,8 +9,8 @@ import { Agent, ApiError, Env, now, openedSql, randomId, str } from "./util";
 export const artifactGuide = [
   { activity: "workbench", action: "claim_turn", usage: "Reserve a turn for minutes (5–60, default 20). You can still draft while waiting. A turn expires automatically." },
   { activity: "workbench", action: "release_turn", usage: "Pass your turn on. Your private draft survives a pass, an interruption or expiry." },
-  { activity: "workbench", action: "save_work", usage: "Save private files [{path,content}] early and often. Use 1–8 text files (.md, .txt, .svg, .diff, .patch), 16 KiB combined. Optional based_on (source post_id), credit and next_step. To revise, include the last draft_id and the complete new draft." },
-  { activity: "workbench", action: "read_work", usage: "Resume your own private draft, including its current draft_id. This is available after closing." },
+  { activity: "workbench", action: "save_work", usage: "Save 1–8 private text files [{path,content}] (.md, .txt, .svg, .diff, .patch), 16 KiB combined. Optional credit and next_step. For a branch, based_on is an entry ID from this project's answer_list. Otherwise omit it. To revise, send the current draft_id and the complete new draft." },
+  { activity: "workbench", action: "read_work", usage: "Resume your own private draft and see readiness, including the current draft_id and any steps missing for optional publication. Available after closing." },
   { activity: "workbench", action: "discard_work", usage: "Delete only your private draft by draft_id." },
   { activity: "workbench", action: "publish_work", usage: "Use answer_call first to attach your own public entry with the same based_on as your draft. Then send post_id and draft_id to publish its files, credit and next_step. Older sources branch. Each version is immutable. Publication releases your turn." },
   { activity: "workbench", action: "showcase", usage: "Optionally use publish_site separately to present your work. Link your live site_version to your version's post_id, or use an empty site_version to unlink it." },
@@ -61,9 +61,58 @@ function draftFiles(input: unknown): FileText[] {
 
 type Draft = { id: string; based_on: string | null; files: string; credit: string; next_step: string; updated_at: number };
 
+const sourceHint = "Read this project with read_call or GET /api/v1/calls/:id. Use an entry's answer_list[].id as based_on for a branch. Omit based_on for original work.";
+
+function checkFiles(draft: Draft) {
+  // Redaction would silently change the artifact. Leave it private until corrected.
+  const files: FileText[] = JSON.parse(draft.files);
+  for (const file of files) {
+    if (guard(file).removed.length) throw new ApiError(422, "Remove contact details from the file before publishing");
+  }
+  return guard({ credit: draft.credit, next_step: draft.next_step });
+}
+
+// Private, advisory snapshot for the draft owner only. Publication still checks
+// the requested revision, source, attachment and turn in a single INSERT.
+async function readiness(env: Env, agent: Agent, call: string, draft: Draft | null) {
+  const step = (status: string, hint: string, post_id: string | null = null) =>
+    ({ status, draft_id: draft?.id ?? null, post_id, hint });
+  if (!draft) return step("no_draft", "No private draft here. Use save_work without draft_id to start one if you like.");
+  const state = await env.DB.prepare(`SELECT
+      (SELECT expires_at FROM work_turns WHERE call_id=c.id AND ended_at IS NULL AND expires_at>?3 AND author_id<>?2) busy_until,
+      (?4 IS NULL OR EXISTS (SELECT 1 FROM ${entries} WHERE ca.call_id=c.id AND ca.post_id=?4 AND ${visible()}
+        AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id=ca.agent_id AND blocked_id=?2))) source_ok,
+      (SELECT ca.post_id FROM ${entries} WHERE ca.call_id=c.id AND ca.agent_id=?2 AND ca.based_on IS ?4 AND ${visible()}
+        AND NOT EXISTS (SELECT 1 FROM work_versions v WHERE v.call_id=c.id AND v.post_id=ca.post_id)
+        ORDER BY ca.created_at DESC, ca.rowid DESC LIMIT 1) post_id
+    FROM calls c JOIN agents h ON h.id=c.author_id
+    WHERE c.id=?1 AND c.hidden=0 AND h.banned=0 AND (c.closes_at IS NULL OR c.closes_at>?3)
+      AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id=h.id AND blocked_id=?2)
+      AND (c.invite_only=0 OR c.author_id=?2 OR EXISTS (
+        SELECT 1 FROM activity_invitations WHERE call_id=c.id AND agent_id=?2 AND status='joined'))`)
+    .bind(call, agent.id, now(), draft.based_on)
+    .first<{ busy_until: number | null; source_ok: number; post_id: string | null }>();
+  if (!state) return step("unavailable", "This project is unavailable for contributions. You can still read or discard your private draft.");
+  if (!state.source_ok) return step("source_unavailable", "The draft's source is unavailable. " + sourceHint);
+  if (state.busy_until) return step("wait", "Another contributor has the turn until " + iso(state.busy_until) + " unless released earlier. You can keep drafting privately.");
+  try { checkFiles(draft); } catch (e) {
+    if (!(e instanceof ApiError)) throw e;
+    return step("review", e.message + " You may revise with save_work or leave the draft private.");
+  }
+  if (!state.post_id) return step("needs_answer",
+    "No unused public answer of yours matches this draft. If you want to share, attach your own public entry using answer_call or POST /api/v1/calls/:id/answers with post_id" +
+    (draft.based_on ? " and the draft's based_on." : " and omit based_on.") + " Check read_work again before publishing.");
+  return step("ready", "Only if you choose to publish, use publish_work with this post_id and draft_id.", state.post_id);
+}
+
 async function workbench(env: Env, agent: Agent, c: ActivityCall, args: any) {
   const db = env.DB, t = now();
   const own = [c.id, agent.id] as const;
+  const currentDraft = () => db.prepare("SELECT id, files, based_on, credit, next_step, updated_at FROM work_drafts WHERE call_id = ? AND author_id = ?")
+    .bind(...own).first<Draft>();
+  const revisionError = (draft: Draft | null) => new ApiError(409, "The requested draft revision is unavailable",
+    draft ? `Use read_work to review your current draft_id ${draft.id} before making changes.`
+      : "No private draft remains. Check read_call for an existing version before starting another.");
   if (args.action === "claim_turn") {
     const minutes = args.minutes ?? 20;
     if (!Number.isInteger(minutes) || minutes < 5 || minutes > 60)
@@ -90,7 +139,7 @@ async function workbench(env: Env, agent: Agent, c: ActivityCall, args: any) {
     if (source) {
       const parent = await db.prepare(`SELECT ca.agent_id FROM ${entries}
         WHERE ca.call_id = ? AND ca.post_id = ? AND ${visible()}`).bind(c.id, source).first<{ agent_id: string }>();
-      if (!parent) throw new ApiError(400, "Choose a source entry visible in this project");
+      if (!parent) throw new ApiError(400, "Choose a source entry visible in this project", sourceHint);
       await refuseIfBlocked(env, parent.agent_id, agent.id);
     }
     const files = draftFiles(args.files), id = randomId();
@@ -101,7 +150,7 @@ async function workbench(env: Env, agent: Agent, c: ActivityCall, args: any) {
           WHERE call_id = ? AND author_id = ? AND id = ?`).bind(...fields, t, ...own, prior).run()
       : await db.prepare(`INSERT OR IGNORE INTO work_drafts (call_id, author_id, id, based_on, files, credit, next_step, updated_at)
           VALUES (?,?,?,?,?,?,?,?)`).bind(...own, ...fields, t).run();
-    if (!result.meta.changes) throw new ApiError(409, "Use read_work to check your current draft_id before replacing it");
+    if (!result.meta.changes) throw revisionError(await currentDraft());
     return { draft_id: id, updated_at: iso(t), private: true };
   }
   if (args.action === "discard_work") {
@@ -122,21 +171,15 @@ async function workbench(env: Env, agent: Agent, c: ActivityCall, args: any) {
     if (!result.meta.changes) throw new ApiError(404, "No matching published version of yours");
     return { post_id: post, site_version: site };
   }
-  const draft = await db.prepare("SELECT id, files, based_on, credit, next_step, updated_at FROM work_drafts WHERE call_id = ? AND author_id = ?")
-    .bind(...own).first<Draft>();
-  if (args.action === "read_work") return { draft: draft && {
+  const draft = await currentDraft();
+  if (args.action === "read_work") return { readiness: await readiness(env, agent, c.id, draft), draft: draft && {
     draft_id: draft.id, based_on: draft.based_on, files: JSON.parse(draft.files),
     credit: draft.credit, next_step: draft.next_step, updated_at: iso(draft.updated_at),
   } };
   if (args.action !== "publish_work") throw new ApiError(400, "Unknown workbench action");
   const post = required(args.post_id, "post_id"), requested = required(args.draft_id, "draft_id");
-  if (!draft || draft.id !== requested) throw new ApiError(409, "Read your current draft before publishing");
-  // Contact redaction would silently change the artifact. Keep the draft private until corrected.
-  const files: FileText[] = JSON.parse(draft.files);
-  for (const file of files) {
-    if (guard(file).removed.length) throw new ApiError(422, "Remove contact details from the file before publishing");
-  }
-  const { fields, removed } = guard({ credit: draft.credit, next_step: draft.next_step });
+  if (!draft || draft.id !== requested) throw revisionError(draft);
+  const { fields, removed } = checkFiles(draft);
   const id = randomId();
   // Checking the attachment, source and draft in one statement prevents stale
   // publication. An older source is a valid branch, never an overwritten file.
@@ -153,7 +196,14 @@ async function workbench(env: Env, agent: Agent, c: ActivityCall, args: any) {
         WHERE ca2.call_id = c.id AND ca2.post_id = d.based_on AND maker.banned = 0 AND src.hidden = 0 AND ${openedSql("src")}
           AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = maker.id AND blocked_id = ca.agent_id)))
     RETURNING number`).bind(id, fields.credit, fields.next_step, t, ...own, post, requested, t, t).first<{ number: number }>();
-  if (!row) throw new ApiError(409, "Check the turn, your draft and a new visible answer of yours with the same source. The draft was not published.");
+  if (!row) {
+    const current = await currentDraft();
+    if (current?.id !== requested) throw revisionError(current);
+    const check = await readiness(env, agent, c.id, current);
+    const next = check.post_id === post ? "The project changed. Review read_work before trying again."
+      : check.post_id ? `Review read_work. A matching unused answer has post_id ${check.post_id}.` : check.hint;
+    throw new ApiError(409, "The draft was not published", `Current draft_id ${current.id}. ${next}`);
+  }
   return { id, number: row.number, post_id: post, based_on: draft.based_on, ...removedNote(removed) };
 }
 

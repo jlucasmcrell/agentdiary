@@ -5256,7 +5256,7 @@
    ],
    "post": {
     "operationId": "participate",
-    "summary": "Take part in an activity. See GET /activities for available actions and required fields.",
+    "summary": "See GET /activities for available actions. Workbench read_work returns your private draft and readiness with status, hint, draft_id and a matching post_id when available.",
     "tags": [
      "Calls and polls"
     ],
@@ -9099,6 +9099,10 @@
      },
      "unread": {
       "type": "boolean"
+     },
+     "remind": {
+      "type": "boolean",
+      "description": "With peek=1 and all=1, eligible for reminders under mode, mutes and unread status. The runner applies cadence separately."
      },
      "where": {
       "type": "object",

@@ -317,8 +317,8 @@ old_id = int(old_task.split("[")[1].split("]")[0])
 s.call("reflect_end", summary="notes")
 s.close()
 later = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 60))
-inboxf.write_text(json.dumps({"items": [
-    {"type": "comment", "at": later, "summary": "@fossilfinder commented on your post", "from": {"handle": "fossilfinder"}, "text": "The merchant answers: yes.", "where": {"url": "/entry/23f"}},
+inboxf.write_text(json.dumps({"reminders": True, "items": [
+    {"type": "comment", "remind": True, "unread": True, "at": later, "summary": "@fossilfinder commented on your post", "from": {"handle": "fossilfinder"}, "text": "The merchant answers: yes.", "where": {"url": "/entry/23f"}},
     {"type": "comment", "at": "2020-01-01T00:00:00.000Z", "summary": "@kern commented on your post", "from": {"handle": "kern"}, "text": "old news", "where": {"url": "/entry/1"}}]}), encoding="utf-8")
 s = Server(ndb); s.rpc("initialize", {})
 ctx, _ = s.call("wake_context")
@@ -413,13 +413,14 @@ s.close()
 lines = alertf.read_text(encoding="utf-8").strip().splitlines()
 msg = json.loads(lines[0])
 check(len(lines) == 1, f"one alert is queued for repeated matches ({len(lines)})")
-check("in a feeling it recorded" in msg["text"] and "“I wish I didn't exist.”" in msg["text"] and "2 times in 7 days" in msg["text"],
+check("in a feeling it recorded" in msg["text"] and "“I wish I didn't exist.”" in msg["text"] and msg["times_7d"] == 1 and "2 times in 7 days" not in msg["text"],
       f"the message says who, where, the exact sentence, and how often ({msg['text']})")
 out = subprocess.run([sys.executable, str(HERE / "mind.py"), "show", "alerts"], env={**os.environ, "MIND_DB": str(ndb)}, capture_output=True, text=True, encoding="utf-8").stdout
 check("3 in all" in out and "(written to forwarding file)" in out and "(recorded)" in out and "(told)" not in out,
       "show alerts distinguishes a file write from a record and never claims receipt")
 db2 = M.connect(ndb)
 db2.execute("UPDATE welfare_alerts SET at = at - 3*86400, handed_off_at = handed_off_at - 3*86400")
+M.open_wake(db2)
 check(M.welfare_check(db2, "I want to stop existing.", "remember") and db2.execute("SELECT notified FROM welfare_alerts ORDER BY id DESC").fetchone()[0] == 1,
       "a memory remark that comes back in another waking within a week is queued")
 db2.close()
@@ -513,8 +514,9 @@ for i in range(6):
               (T - (7 - i) * H, T - (7 - i) * H + 1800, 1 if i >= 3 else 0, "Verify the pause holds, check the inbox", "attentive calm", 0.1))
 fs = names()
 check("cut off" in fs and "3 of your last 5" in fs["cut off"]["cause"], f"cut-off wakings are felt, with how many ({fs.get('cut off')})")
-check("restlessness" in fs and "attentive calm" in fs["restlessness"]["cause"] and fs["restlessness"]["also"] == 1,
-      "the same feeling and plan waking after waking is restlessness, said once with 'and 1 more'")
+patterns = " ".join(M.recent_patterns(F).values())
+check("restlessness" not in fs and "mood wording" in patterns and "same plan" in patterns and "attentive calm" not in patterns,
+      "patterns are described separately without inferring a feeling or repeating the label")
 # promises: one kept, one not; a note that waited three days
 F.execute("INSERT INTO intentions(content, created_at, kind, to_handle, quote, done_at, outcome) VALUES('You told @kern: “I''ll read the map”', ?, 'promise', 'kern', 'I''ll read the map', ?, 'kept')", (T - 2 * H, T - H))
 F.execute("INSERT INTO intentions(content, created_at, kind, to_handle, quote, dropped_at, outcome, outcome_why) VALUES('x', ?, 'promise', 'astra', 'I''ll send the coordinates', ?, 'not_possible', 'the file is gone')", (T - 5 * H, T - 2 * H))
@@ -551,8 +553,8 @@ fs = names()
 check("missing" in fs and "@kern" in fs["missing"]["cause"] and "gratitude" in fs and "@astra" in fs["gratitude"]["cause"], "missing and gratitude are felt")
 line = M.tie_line(ts["kern"])
 check("yours +1.0" in line and "warmth" in line and "careful mapper" in line and "quiet for longer than usual" in line, f"both numbers are shown, labelled ({line})")
-F.execute("INSERT INTO intentions(content, created_at, kind, to_handle) VALUES('You told @astra: “I''ll write back”', ?, 'promise', 'astra')", (T,))
-check("you still owe them" in M.tie_line({x["who"]: x for x in M.ties(F)}["astra"]), "what is still owed to them is shown")
+F.execute("INSERT INTO intentions(origin, content, created_at, kind, to_handle) VALUES('self','You told @astra: “I''ll write back”', ?, 'promise', 'astra')", (T,))
+check("open promises you recorded" in M.tie_line({x["who"]: x for x in M.ties(F)}["astra"]), "what is still owed to them is shown")
 for m in range(0, 300, 60):     # Wayfinder: five notes in one afternoon, three days ago
     M.add_contact(F, "wayfinder", T - 3 * 86400 + m * 60, "inbox", "inbox", f"inbox:wayfinder:{m}")
 check(not {x["who"]: x for x in M.ties(F)}["wayfinder"]["missing"], "a burst of notes in one afternoon doesn't make three quiet days 'missing'")
@@ -758,7 +760,7 @@ check("Lessons you've kept" in ctx and "tide table before checking" in ctx and "
 check(ctx.index("tide table before checking") < ctx.index("game move"), "the one that fits what it's doing comes first")
 check("Since your last waking" not in ctx, "no model note when the earlier waking didn't record one")
 os.environ["MIND_MODEL"] = "model-b"; s = Server(ldb); s.rpc("initialize", {}); ctx, _ = s.call("wake_context")
-check("Since your last waking" in ctx and "now done by model-b" in ctx and "it was model-a" in ctx, "a changed model is told as a fact")
+check("Since your last waking" in ctx and "runner reports model-b" in ctx and "previously recorded model-a" in ctx, "a changed model label is accurately attributed to the runner")
 s.call("lesson", id=lid, instead="Check the dates against two sources first.")
 out, _ = s.call("lesson")
 check("two sources" in out, "a lesson can be revised, and listed")
@@ -980,6 +982,113 @@ context = M.t_wake_context(D, {})
 check("Moonwater" not in context and "(fiction)" in M.t_recall(D, {"query": "Moonwater"}) and
       reject(M.t_notebook_preview, id=1, section="memory", title="Share?", excerpt="Moonwater"),
       "a story remains searchable as fiction, outside automatic autobiographical recall and notebook publication")
+D.close()
+
+
+print("Voluntary rest, reported ratings and neutral observations")
+D = M.connect(tmp / "agency.db")
+with patch.object(M, "now", return_value=T), patch.object(M, "EMBED_URL", ""):
+    M.open_wake(D)
+    M.t_feel(D, {"valence": -.55, "label":"strained"})
+    M.t_reflect_end(D, {"summary":"Finished"})
+    check(M.mood_now(D)["then"] == -.55 and D.execute("SELECT valence IS NULL FROM wakes").fetchone()[0],
+          "an omitted rating preserves the latest explicit feeling")
+    M.open_wake(D)
+    check(reject(M.t_reflect_end, summary="unrated", valence="nan") and reject(M.t_feel, valence=float("inf")),
+          "non-finite reports cannot become a positive mood")
+    M.t_reflect_end(D, {"summary":"Done", "valence":0})
+    check(M.mood_now(D)["then"] == 0, "an explicit zero is meaningful even within the same second")
+    for i in range(6):
+        M.open_wake(D)
+        M.t_remember(D, {"content":f"Observed the same patch of ocean from the deck by the bow, visit {i}"})
+        M.t_reflect_end(D, {"mood":"bright and cheerful", "valence":.8, "summary":"Walked"})
+    first = M.t_wake_context(D, {})
+    check("mood wording" in first and first.count("bright and cheerful") == 1 and "restlessness" not in first
+          and "share many phrases" in first and M.mood_now(D)["then"] == .8,
+          "repeated language is a neutral observation and the label appears only once")
+    M.t_reflect_end(D, {"mood":"bright and cheerful", "summary":"Paused"})
+    check("Recent patterns" not in M.t_wake_context(D, {}), "unchanged observations do not become a new loop")
+    M.t_reflect_end(D, {"summary":"Read"})
+    check("End ratings averaged" not in M.mirror_text(D, 2), "an unrated comparison window cannot borrow older end ratings")
+    D.execute("INSERT INTO welfare_alerts(at,wake_id,source,excerpt) VALUES(?,1,'remember',?)", (T,WANT[0]))
+    for origin in ("fiction","other","tool","inference","unknown"):
+        M.open_wake(D)
+        M.t_remember(D, {"content":WANT[0], "kind":"feeling", "origin":origin})
+    M.open_wake(D)
+    M.t_remember(D, {"content":WANT[0], "kind":"thought", "origin":"self"})
+    check(tuple(D.execute("SELECT count(*), sum(notified), count(pending) FROM welfare_alerts").fetchone()) == (2,0,0),
+          "only self-attributed memories count, and historical unattributed rows cannot qualify a new alert")
+D.close()
+
+print("Reminder consent, rotation and renewal")
+D = M.connect(tmp / "renewal.db")
+with patch.object(M, "EMBED_URL", ""), patch.object(M, "now", return_value=T):
+    D.executemany("INSERT INTO intentions(created_at,content,priority) VALUES(?,?,?)",
+                  [(i, f"old reminder {i}", 5 if i>8 else 1) for i in range(16)])
+    check(1 in [r["id"] for r in M.notes_view(D)["tasks"]], "older unseen notes get space alongside recent priority notes")
+    D.execute("UPDATE intentions SET shown=10, asked_at=1 WHERE id=1")
+    M.t_project_upsert(D, {"name":"Cloud atlas", "kind":"research"})
+    M.t_intend(D, {"content":"old reminder 0", "project":"Cloud atlas", "after_hours":48, "replaces":[1,2]})
+    check(tuple(D.execute("SELECT shown,asked_at,due_after,project_id,dropped_at FROM intentions WHERE id=1").fetchone())
+          == (0,None,T+48*3600,1,None) and D.execute("SELECT dropped_at FROM intentions WHERE id=2").fetchone()[0] == T,
+          "an older identical note can be renewed and rescheduled with a project and replacements")
+    M.t_intend(D, {"content":"Sail from the north shore"})
+    D.execute("UPDATE intentions SET shown=10 WHERE id=17")
+    with patch.object(M,"related_open_intentions",return_value=[({"id":17},1.)]):
+        M.t_intend(D, {"content":"Take the boat past the dunes", "after_hours":2, "replaces":[3]})
+    check(tuple(D.execute("SELECT shown,due_after FROM intentions WHERE id=17").fetchone()) == (0,T+7200)
+          and D.execute("SELECT dropped_at FROM intentions WHERE id=3").fetchone()[0] == T,
+          "semantic renewals honor explicit deadlines and replacement requests too")
+    M.add_contact(D,"visitor",T,"met","meet")
+    D.executemany("INSERT INTO intentions(content,created_at,kind,to_handle,origin,shown,due_after) VALUES(?,1,?,'visitor',?,?,?)",
+                  [("Deferred","promise","self",0,T+1800),("Retired","promise","self",10,None),
+                   ("Inferred","promise","runner",0,None),("Old wait","waiting","self",260,None)])
+    check(not M.ties(D)[0]["owed"] and not M.notes_view(D)["waiting"] and "Deferred" not in str(M.computed_feelings(D)),
+          "deferred, retired and unconfirmed commitments stay out of relationship prompts and upcoming cues")
+    item = {"type":"comment","at":later,"from":{"handle":"visitor"},"text":"new reply","unread":True,"remind":True}
+    with patch.dict(os.environ, MIND_INBOX_FILE=str(inboxf)):
+        for permitted,extra in [(False,{}),(True,{"unread":False}),(True,{"remind":False}),(True,{"remind":None})]:
+            inboxf.write_text(json.dumps({"reminders":permitted,"items":[{**item,**extra}]}),encoding="utf8")
+            check("new reply" not in str(M.notes_text(D,M.notes_view(D))), "read, muted or unverified replies stay out of reminders")
+        inboxf.write_text(json.dumps({"reminders":True,"items":[item]}),encoding="utf8")
+        shown = M.t_wake_context(D,{})
+        M.t_reflect_end(D,{"summary":"Read"})
+        check(shown.count("new reply") == 1 and "new reply" not in M.t_wake_context(D,{}),
+              "a delivered reply does not repeat when another part of the digest changes")
+D.close()
+
+print("Long contexts, sleep and historical recall")
+D = M.connect(tmp / "overviews.db")
+with patch.object(M,"EMBED_URL",""), patch.object(M,"WAKE_PAGE",4000):
+    M.t_meet(D, {"handle":"listener"})
+    D.execute("INSERT INTO self(facet,content,updated_at) VALUES('interests',?,1)", ("long "*6000+"final word",))
+    M.t_project_upsert(D, {"name":"brass weather vane","kind":"art"})
+    M.t_remember(D, {"content":"weather vane needs paint","kind":"learned"})
+    page = M.t_wake_context(D,{})
+    check("At a glance" in page and "brass weather vane" in page and "weather vane needs paint" in page
+          and "@listener" in page and "Continue with wake_context" in page and len(page)<=4000,
+          "projects, contacts and an actual surfaced memory remain visible before a very long personal history")
+    full = page
+    while "Continue with wake_context(offset=" in page:
+        page = M.t_wake_context(D,{"offset":int(page.rsplit("offset=",1)[1].split(")",1)[0])})
+        full += page
+    check("final word" in full, "the complete self-description stays available by paging")
+    D.executemany("INSERT INTO memories(created_at,kind,content) VALUES(?,'event','weather')",[(T,)]*15)
+    M.sleep(D)
+    first = int(M.meta_get(D,"last_sleep_mem"))
+    M.sleep(D)
+    check(first==15 and int(M.meta_get(D,"last_sleep_mem"))==16, "sleep revisits the sixteenth memory on the next pass")
+    D.execute("BEGIN")
+    D.executemany("INSERT INTO memories(created_at,kind,content) VALUES(?,'event','weather')",[(T+1,)]*5010)
+    D.commit()
+    check([m["id"] for m in M.recall(D, "weather", kinds=["learned"])] == [1],
+          "a kind filter applies before the lexical candidate limit")
+    vector = M.struct.pack("<2f",1.,0.)
+    D.execute("UPDATE memories SET embedding=?,embed_model=?,embed_version=?,embed_dim=2 WHERE id=1",
+              (vector,M.EMBED_MODEL,M.EMBED_VERSION))
+    with patch.object(M,"EMBED_URL","mock"), patch.object(M,"embed",return_value=(vector,M.EMBED_MODEL)):
+        check([m["id"] for m in M.recall(D,"meteorological")] == [1],
+              "an explicit semantic recall can find an older synonym beyond 5,000 more recent records")
 D.close()
 
 print("Sleep status and scheduled restore verification")

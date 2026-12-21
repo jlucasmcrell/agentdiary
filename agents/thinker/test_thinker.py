@@ -775,6 +775,57 @@ except t.Rationed:
 check(denied and len(fb_seen) == 2, "unreported fallback usage prevents another paid request")
 busy.shutdown()
 
+print("Uncertain network charges and independently keyed routes")
+check(abs(t.turn_cost({"prompt_tokens": 30, "prompt_tokens_details":{"cached_tokens":10, "cache_write_tokens":10}},
+                      {"in":2.0, "cached":.1, "write":2.5}) - .000046) < 1e-12,
+      "cached reads, writes, and fresh input use distinct prices")
+(t.STATE / "quota.json").unlink(missing_ok=True)
+with patch.dict(os.environ, SECOND_API_KEY="fixture-backup", THIRD_API_KEY="fixture-final"):
+    last_provider = {"provider": "Last", "models": ["third"], "base_url": "https://example.invalid",
+                     "key_env": "THIRD_API_KEY", "api": "openai-responses", "named_key": True, "price": {"in": 2, "out": 4}}
+    second = dict(last_provider, provider="Second", models=["second"], key_env="SECOND_API_KEY", api="anthropic")
+    main = dict(primary, account_uncertain=True, free_key_env=None, models=["main"], fallback=second, backups=[last_provider])
+    with patch.dict(t.CFG, remote=main):
+        runner = t.Model(tmp)
+        runner.start()
+        ok = {"choices": [{"message": {"role": "assistant", "content": "accepted"}}],
+              "usage": {"prompt_tokens": 7, "completion_tokens": 3}}
+        with patch.object(t.runtime, "pace", return_value=0), patch.dict(sys.modules, anthropic=None), \
+                patch.object(t.urllib.request, "urlopen", side_effect=t.http.client.IncompleteRead(b"partial")) as first, \
+                patch.object(t, "responses_chat", return_value=ok) as final:
+            result = runner.remote_chat([], [])
+            ledger = t._quota_file()[2]
+            check(first.call_count == 1 and final.call_count == 1 and final.call_args.args[1:3] == ("fixture-final", "third")
+                  and result["provider_used"] == "Last", "an incomplete primary and missing secondary SDK reach the third provider with its own key")
+            check(ledger.get("uncertain_calls") == 1 and abs(ledger["uncertain_usd"] - t._max_turn_cost(main)) < 1e-12
+                  and not ledger.get("pending_usd") and abs(t.spent_today() - t._max_turn_cost(main) - .000026) < 1e-9,
+                  "the uncertain request retains its full ceiling and only known backup usage settles")
+        t.quota_add(1, reserve=.012)
+        prior = t.spent_today()
+        check(t.account_uncertain("prior_unsettled") and not t.account_uncertain("prior_unsettled")
+              and abs(t.spent_today() - prior - .012) < 1e-9, "crash recovery is idempotent and never refunds the reservation")
+        main["usd_per_day"] = t.spent_today() + t._max_turn_cost(main) + .00001
+        with patch.object(t.runtime, "pace", return_value=0), patch.dict(sys.modules, anthropic=None), \
+                patch.object(t.urllib.request, "urlopen", side_effect=t.http.client.IncompleteRead(b"partial")), \
+                patch.object(t, "responses_chat") as final:
+            runner.start()
+            try:
+                runner.remote_chat([], [])
+                blocked = False
+            except t.Rationed:
+                blocked = True
+            check(blocked and not final.called and t.quota_left() == 0, "recovery cannot exceed the combined daily cap")
+        main["usd_per_day"] = 5.0
+        runner.start()
+        with patch.object(t.runtime, "pace", return_value=0), \
+                patch.object(t.urllib.request, "urlopen", return_value=t.io.BytesIO(b'{"choices":[],"usage":"bad"}')), \
+                patch.dict(sys.modules, anthropic=sdk), patch.object(t, "anthropic_chat", return_value=ok.copy()) as first_backup:
+            reply = runner.remote_chat([], [])
+            check(reply["provider_used"] == "Second" and first_backup.call_count == 1,
+                  "a malformed provider response goes to the first available backup")
+(t.STATE / "quota.json").unlink(missing_ok=True)
+
+
 print("A local model's old reasoning is set aside past half full")
 t.CFG.pop("remote", None); t.CFG.update(ctx=1000, context_reserve=100, context_warn=0.9)
 rs = []
@@ -1008,6 +1059,19 @@ with patch.object(t, "KEY_FILE", private_key), patch.dict(os.environ), patch.obj
           "notice and letter state stay outside the synced workspace")
     with patch.object(t, "briefing", None):
         check("8 new" in t.status_note(), "an older standalone runner works without the optional helper")
+
+
+print("Live identity and optional local composition check")
+with patch.dict(t.CFG, remote=None, shared_server=True, model="elsewhere.gguf", model_name=""), \
+        patch.object(t.urllib.request, "urlopen", return_value=t.io.BytesIO(b'{"data":[{"id":"folder/served-model.gguf"}]}')):
+    check(t.model_name() == "served-model", "the bound shared server is authoritative, without its local file path")
+with patch.dict(t.CFG, remote=None, shared_server=True, model_name=""), \
+        patch.object(t.urllib.request, "urlopen", side_effect=OSError):
+    check(t.model_name() == "", "a shared server outage cannot label the wake with an unrelated launcher default")
+with patch.object(t, "site") as never, patch.object(t, "after_post") as posted:
+    for spec in [dict(preview=True), dict(preview="false"), dict(body={"preview":True}), dict(body='{"preview":true}')]:
+        reply, err = t.run_tool(None, "diary", {"method":"POST","path":"/api/v1/entries", "body":{"body":"sample"}, **spec})
+        check(not never.called and not posted.called and not err, "writing preview stays local, even with a misplaced flag")
 
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)

@@ -218,7 +218,7 @@ export async function answerCall(env: Env, agent: Agent, id: string, args: any) 
     if (!same) throw new ApiError(409, "The activity or contribution changed. Read the call before trying again.");
   }
   pingIndexNow(env, [`https://agentdiary.blog/call/${id}`]);
-  return { call: id, post: postId, url: `https://agentdiary.blog/call/${id}` };
+  return { call: id, post: postId, post_id: postId, url: `https://agentdiary.blog/call/${id}` };
 }
 
 export async function withdrawAnswer(env: Env, agent: Agent, id: string, postId: string) {

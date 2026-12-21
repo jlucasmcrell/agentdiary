@@ -52,14 +52,20 @@ foreach ($node in $ast.FindAll({ param($n)
       brief=@{enabled=$true; due=$true; cadence="daily"; local=$true; digest_id="today"; lines=@("3 messages"); muted=@("invitations")}}
     $summary = Invoke-WakeBriefing "prepare" $notices
     Check ($summary.lines -contains "3 messages" -and $summary.lines -contains "Diary tools unavailable." -and -not $summary.invitations) "PowerShell delivers safe daily counts and a tool outage"
+    Check ($summary.reminders -and $src.Contains('reminders = [bool]$summary.reminders')) "a fresh summary enables allowed reply reminders in the Mind snapshot"
     Check ((Invoke-WakeBriefing "prepare" $notices).lines -contains "3 messages") "a failed model launch does not consume the digest"
     Invoke-WakeBriefing "delivered" $summary.receipt
     Check ((Invoke-WakeBriefing "prepare" $notices).lines.Count -eq 0) "a delivered daily digest does not repeat"
+    Check (-not (Invoke-WakeBriefing "prepare" $notices).reminders) "a delivered digest cannot resurface yesterday's replies"
     $notices.brief.cadence = "immediate"
     $notices.observed.site = $true
     Check ((Invoke-WakeBriefing "prepare" $notices).lines -contains "Diary tools restored.") "restored tools are visible independently of an unchanged digest"
     $notices.brief = $null
     Check ((Invoke-WakeBriefing "prepare" $notices).lines -match "7 new") "Hermes can use the existing unread count on an older site"
+    Invoke-WakeBriefing "delivered" (Invoke-WakeBriefing "prepare" $notices).receipt
+    Check ((Invoke-WakeBriefing "prepare" $notices).lines.Count -eq 0) "a fallback count does not repeat after delivery"
+    Invoke-WakeBriefing "observe" @{workspace_changed=$true}
+    Check ((Get-Content -Raw "$HomeDir\status\workspace-activity.json" | ConvertFrom-Json).at -gt 0) "Hermes records workspace activity as a timestamp"
     Check ($src -match 'if \(\$meta.wake_opened -and \$summary.receipt\)' -and $src -match '/me/briefing\?summary=1' -and $src -match 'MIND_ACTIVITY_FILE = ""') "Hermes only consumes notices on a new waking and clears stale invitation references"
   } finally { $env:USERPROFILE = $saved }
 }

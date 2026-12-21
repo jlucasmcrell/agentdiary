@@ -21,6 +21,7 @@ SUITES = {
     "thinker": ("test_thinker.py", "thinker.py", "runtime.py", "seed.md", "wake-prompt.md",
                 "../memory/mind.py", "../memory/schema.sql", "../runner/briefing.py"),
     "gm": ("test_rulings.py", "gm.py"),
+    "letters": ("test_provider_watch.py", "provider_watch.py", "sync_letters.py"),
     "sandbox": ("test_local.py", "host_worker.py", "vm/vm_run.py", "vm/job.py"),
     "runner": ("test-soul-guard.ps1", "wake.ps1", "wake-prompt.md", "wake_support.py", "briefing.py", "test_wake.py",
                "../memory/mind.py", "../memory/schema.sql", "../memory/seed.md", "../memory/embedder.ps1"),

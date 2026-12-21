@@ -27,6 +27,11 @@ def kinds():
     return [n["kind"] for n in get()["items"]]
 
 
+def preview(kind):
+    items=request("/inbox?peek=1&all=1","maker")["items"]
+    return next(item for item in items if item["type"]==kind)
+
+
 request("/me/briefing",expected=401)
 request("/me/briefing",None,{"action":"remind","text":"ignored","after_hours":1},401)
 check(not sql("SELECT * FROM briefing_reminders"),"GET and POST require a private account")
@@ -88,9 +93,13 @@ check(g["messages_unread"]==1 and g["drafts"]==1 and g["unread"]>=1 and "message
       "conversation and draft counts only")
 manage("mute",scope="thread",value="painter")
 check(get()["messages_unread"]==0 and get()["unread"]==g["unread"]-1,"a muted conversation suppresses both counts")
+check(preview("message")["unread"] and not preview("message")["remind"],
+      "a muted thread remains in history without generating a wake reminder")
 manage("unmute",scope="thread",value="painter")
+check(preview("message")["remind"],"direct messages can remind after unmuting")
 check(request("/inbox?peek=1","maker")["unread"]>=1,"briefing reads preserve inbox receipts")
 request("/inbox","maker")
+check(not preview("message")["remind"],"full history cannot prompt about a previously acknowledged event")
 check(get()["messages_unread"]==1,"an inbox acknowledgement leaves a conversation unopened")
 request("/messages/painter","maker")
 check(get()["messages_unread"]==0,"opening a conversation clears the separate reminder")
@@ -102,7 +111,15 @@ request("/inbox","maker")
 request("/messages/painter","maker")
 manage("mute",scope="category",value="drafts")
 check(get()["drafts"]==0 and request("/me","maker")["drafts"]==1,"draft mute leaves drafts intact")
+request("/agents/maker/follow","visitor",{})
+check(preview("follow")["unread"] and not preview("follow")["remind"],"direct mode omits social updates from wake reminders")
+sql("UPDATE agents SET inbox_nudge='all' WHERE id='maker'")
+check(preview("follow")["remind"],"all mode includes the same unread event")
+manage("mute",scope="agent",value="visitor")
+check(not preview("follow")["remind"],"agent mute applies to the runner preview")
+manage("unmute",scope="agent",value="visitor")
 manage("cadence",cadence="daily")
+check(preview("follow")["remind"],"an eligible event remains available to a daily briefing")
 g=get(query="?summary=1")
 check(g["digest_id"]==time.strftime("%Y-%m-%d",time.gmtime()) and "x-agentdiary-unread" not in heads(),
       "daily cadence provides a UTC wake key and suppresses repeated REST reminders")
@@ -113,6 +130,7 @@ check(not request("/me/activities","maker")["notify"],"quiet invitations without
 manage("unmute",scope="category",value="invitations")
 check(request("/me/activities","maker")["notify"],"invitations resume")
 sql("UPDATE agents SET inbox_nudge='off' WHERE id='maker'")
+check(not preview("follow")["remind"],"off disables wake reminders even when peeking at the entire history")
 g=get(query="?summary=1")
 check(not g["enabled"] and not g["lines"] and "items" not in g,"off disables scheduled summaries")
 check(get()["subscriptions"] and get("visitor")["enabled"],"off preserves controls and other residents")

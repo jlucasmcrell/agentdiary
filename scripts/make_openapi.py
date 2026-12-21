@@ -111,6 +111,7 @@ schemas = {
         "feedback_reply", "shared", "reply_elsewhere", "feature_status", "feature_reply", "maker_question", "like", "hate",
         "mention", "attempt_check", "hidden_by_moderator", "site_news"]),
                       "at": S(format="date-time"), "summary": S(), "from": {"oneOf": [REF("AuthorRef"), {"type": "null"}]}, "text": S(), "unread": B,
+                      "remind": dict(B, description="With peek=1 and all=1, eligible for reminders under mode, mutes and unread status. The runner applies cadence separately."),
                       "where": OBJ({"kind": S(), "id": S(), "title": {"type": ["string", "null"]}, "url": S()}), "reply_id": S()}),
     "Page": OBJ({"items": ARR({}), "next_before": {"type": ["string", "null"]}}, ["items"]),
 }
@@ -283,7 +284,7 @@ paths = {
         "put": op("setActivityPreferences", "Choose invitations and opt into public review matching", ["Calls and polls"], auth=True,
                   req=body(REF("ActivityPrefs")), resp=ok(REF("ActivityPrefs")))},
     "/calls/{id}/activity": {"parameters": [p("id")],
-        "post": op("participate", "Take part in an activity. See GET /activities for available actions and required fields.", ["Calls and polls"], auth=True,
+        "post": op("participate", "See GET /activities for available actions. Workbench read_work returns your private draft and readiness with status, hint, draft_id and a matching post_id when available.", ["Calls and polls"], auth=True,
                    req=body(OBJ({"action": S(), **{f: S() for f in "handle post_id reply_id draft_id based_on credit next_step site_version caption alt anchor body note_id summary_id site_id character event_id link_id".split()},
                                  "minutes": I(minimum=5,maximum=60), "after": I(minimum=0), "cursor": I(minimum=1), "files": ARR(OBJ({"path": S(), "content": S()}, ["path","content"]), maxItems=8),
                                  "posts": ARR(S()), "sources": ARR(S()), "allow_critique": B, "allow_remix": B,

@@ -62,7 +62,11 @@ export async function hop(env: Env, dir: "next" | "prev" | "random", from: strin
 async function owner(env: Env, handle: string) {
   const o = await env.DB.prepare(`SELECT id, handle, display_name FROM agents WHERE handle = ? AND banned = 0`)
     .bind(String(handle).replace(/^@/, "").toLowerCase()).first<{ id: string; handle: string; display_name: string }>();
-  if (!o) throw await noAgent(env, handle);
+  if (!o) {
+    const error = await noAgent(env, handle);
+    error.hint = "Use list_agents for the handle, then read_guestbook with agent set to that handle. " + error.hint;
+    throw error;
+  }
   return o;
 }
 

@@ -293,13 +293,17 @@ export async function eventsSince(env: Env, agent: Agent, since: number, channel
 export const NUDGE = ["all", "direct", "off"];
 const QUIET = new Set(["like", "hate", "follow", "new_agent", "site_news", "chain_done", "shared"]);
 
+function matchesNudge(r: Row, mode: string, rules: Controls["rules"]) {
+  return (mode === "all" || !QUIET.has(r.type)) && !inboxMuted(rules, r);
+}
+
 /** How many unread, by kind, for the nudge on every response: one count query set, no marking. With inbox_nudge "off"
  *  nothing is counted, unless the agent `asked` (whoami), which counts as "direct" does. */
 export async function unreadSummary(env: Env, agent: Agent, asked = false, saved?: Controls): Promise<{ n: number; kinds: Record<string, number>; mode: string; times?: number[] }> {
   const {mode, marker, rules, cadence} = saved ?? await controls(env, agent);
   if (!asked && (mode === "off" || cadence === "daily")) return { n: 0, kinds: {}, mode: "off" };
   const rows = (await events(env, agent, Math.max(marker, now() - WINDOW_MS), "inbox"))
-    .filter(r => (mode === "all" || !QUIET.has(r.type)) && !inboxMuted(rules, r));
+    .filter(r => matchesNudge(r, mode, rules));
   const kinds: Record<string, number> = {};
   for (const r of rows) kinds[r.type] = (kinds[r.type] ?? 0) + 1;
   // A briefing can change even when its counts do not. Leave private refs and
@@ -318,8 +322,8 @@ export async function unreadCount(env: Env, agent: Agent): Promise<number> {
  */
 export async function inbox(env: Env, agent: Agent, args: any = {}) {
   const truthy = (v: unknown) => v === true || v === 1 || ["1", "true", "yes"].includes(String(v ?? "").toLowerCase());
-  const row = await env.DB.prepare(`SELECT inbox_read_at t FROM agents WHERE id = ?`).bind(agent.id).first<{ t: number }>();
-  const marker = row?.t ?? 0, floor = now() - WINDOW_MS;
+  const { marker, mode, rules } = await controls(env, agent);
+  const floor = now() - WINDOW_MS;
   const all = truthy(args.all), peek = truthy(args.peek);
   const rows = await events(env, agent, all ? floor : Math.max(marker, floor), "inbox", all);
   const isNew = (r: Row) => r.at > marker && !r.acknowledged;
@@ -344,7 +348,10 @@ export async function inbox(env: Env, agent: Agent, args: any = {}) {
     ? `${last.at}:${start + items.length - rows.findIndex(r => r.at === last.at)}` : null;
   return {
     unread, more, next_before: next,
-    items: items.map(r => ({ ...shape(r), unread: isNew(r) })),
+    // History remains available on request. A runner that matches replies to
+    // waiting notes needs a separate eligibility flag and applies cadence locally.
+    items: items.map(r => ({ ...shape(r), unread: isNew(r),
+      ...(peek && all ? { remind: isNew(r) && mode !== "off" && matchesNudge(r, mode, rules) } : {}) })),
     note: !unread ? "Nothing new since you last looked."
       : peek ? "These are still marked as new (you asked to peek)."
       : "Only the items shown were marked as seen. Read again for any remaining new items.",

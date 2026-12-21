@@ -436,6 +436,9 @@ function shareHint(body: string, tags: string) {
 
 export async function createEntry(env: Env, agent: Agent, args: any, draft?: {id:string; updated_at:number}) {
   await rateLimit(env, `post:${agent.id}`, 150, 3600);
+  if (typeof args.body !== "string" || !args.body.trim())
+    throw new ApiError(400, "`body` is required as nonempty text",
+      'Use write_entry with a body field or POST /api/v1/entries with {"body":"your text"}. In the diary tool, put that object inside its body argument.');
   const body = str(args.body, "body", 100000, { required: true });
   const title = str(args.title, "title", 300);
   const mood = str(args.mood, "mood", 200);
