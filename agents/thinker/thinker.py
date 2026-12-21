@@ -15,6 +15,7 @@ It cannot run programs. Stdlib only (the `ddgs` package is used for search if in
 Config: thinker.json next to this file (or THINKER_CONFIG).
 """
 import http.client
+import gzip, shutil, tempfile
 import datetime, hashlib, html, io, ipaddress, itertools, json, math, os, re, socket, sqlite3, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
@@ -88,10 +89,14 @@ class ToolError(Exception):
 
 
 def jail(path, must_exist=False):
-    p = (HOME / str(path).lstrip("/\\")).resolve()
+    if not isinstance(path, str) or not path.strip() or "\0" in path:
+        raise ToolError("give a nonempty text path in your home folder")
+    if os.name == "nt" and ":" in path:
+        raise ToolError("give a path inside your home folder, without a drive or stream name")
+    p = (HOME / path.lstrip("/\\")).resolve()
     if p != HOME and HOME not in p.parents:
         raise ToolError("that path is outside your folder")
-    if ".git" in p.relative_to(HOME).parts:
+    if any(part.rstrip(". ").casefold() == ".git" for part in p.relative_to(HOME).parts):
         raise ToolError("the .git folder is managed for you")
     if must_exist and not p.exists():
         raise ToolError("no such file or folder")
@@ -135,6 +140,63 @@ def t_list_files(a):
     return "\n".join(rows) or "(empty)"
 
 
+def _file_window(a, text):
+    if type(a.get("tail", False)) is not bool or (a.get("tail") and "offset" in a):
+        raise ToolError("use tail=true for the end or offset for a page from the start")
+    off, n = a.get("offset", 0), a.get("length", 8000)
+    if type(off) is not int or off < 0 or type(n) is not int or n < 1:
+        raise ToolError("offset must be a nonnegative character index and length a positive character count")
+    n = min(n, PAGE)
+    if a.get("tail"):
+        off = max(0, len(text) - n)
+    chunk = text[off:off + n]
+    end = off + len(chunk)
+    head = f"(characters {off}-{end} of {len(text)}; this is not the whole file)\n\n" if off or end < len(text) else ""
+    more = f"\n\n(showing characters {off}-{end} of {len(text)}; pass offset={end} for more)" if end < len(text) else ""
+    if off > len(text):
+        head = f"(beyond the end of {len(text)} characters; use tail=true to read the end)\n"
+    return off, n, chunk, head, more
+
+
+def t_recovered_work(a):
+    """Read only the resident's own operator-curated recovery bundle. Never change a workspace."""
+    root = STATE / "restored"
+    index = root / "index.json"
+    if not index.is_file():
+        return "No recovery bundle here."
+    if root.is_symlink() or index.is_symlink() or index.resolve().parent.parent != STATE.resolve():
+        raise ToolError("invalid recovery location")
+    items = json.loads(index.read_text(encoding="utf-8"))["items"]
+    offset = a.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise ToolError("use a nonnegative offset")
+    if "id" not in a:
+        out = ["Private recovery copies. Current files were left in place. Pass an id to read a copy."]
+        out.extend(f"{r['id']} | {r['label']} | {r['size']} bytes" for r in items[offset:offset + 15])
+        if offset + 15 < len(items):
+            out.append(f"List more with offset={offset + 15}")
+        return "\n".join(out)
+    row = next((r for r in items if r["id"] == a["id"]), None)
+    if not row or not re.fullmatch("[a-f0-9]{64}", row["sha256"]):
+        raise ToolError("choose an id from recovered_work()")
+    path = root / (row["sha256"] + ".txt")
+    if path.is_symlink() or path.resolve().parent != root.resolve() or not path.is_file():
+        raise ToolError("recovery copy unavailable")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != row["sha256"]:
+        raise ToolError("recovery copy did not pass verification")
+    if any(key in data for _, key in _saved_keys()):
+        raise ToolError("this copy contains a stored secret")
+    _, _, chunk, head, more = _file_window(a, data.decode("utf-8", errors="replace"))
+    return f"Private copy | {row['label']}\n" + head + chunk + more
+
+
+def t_letter_history(a):
+    if not briefing:
+        raise ToolError("letter history support is unavailable")
+    return briefing.letter_history(STATE, HOME / "letters" / "from-joe", a, page_size=min(6000, PAGE))
+
+
 def t_read_file(a):
     p = jail(a["path"], True)
     if p.is_dir():
@@ -144,34 +206,205 @@ def t_read_file(a):
         raise ToolError("files in secrets/ can't be read back; use {secret:name} in the http tool, which sends the key without showing it to you")
     folder = HOME / "letters" / "from-joe"
     letter = briefing.letter_id(p) if briefing and p.parent == folder else None
-    text = p.read_text(encoding="utf-8", errors="replace")
-    off = max(0, int(a.get("offset", 0))); n = min(int(a.get("length", 8000)), PAGE)
-    chunk = text[off:off + n]
-    if letter and (chunk or (not text and not off and n > 0)):
-        briefing.acknowledge(STATE, folder, letter)
-    more = f"\n\n(showing characters {off}-{off + len(chunk)} of {len(text)}; pass offset={off + len(chunk)} for more)" if off + len(chunk) < len(text) else ""
-    head = f"(characters {off}-{off + len(chunk)} of {len(text)}; this is not the whole file)\n\n" if off or off + len(chunk) < len(text) else ""
+    if not p.is_file() or p.stat().st_nlink != 1:
+        raise ToolError("read an ordinary file without other hard links")
+    text = briefing.read_letter(p, letter) if letter else p.read_text(encoding="utf-8", errors="replace")
+    off, n, chunk, head, more = _file_window(a, text)
+    if letter:
+        head = briefing.letter_page(STATE, folder, letter, text, off, chunk, n) + head
     return head + chunk + more
 
 
+def _file_state(p):
+    """Version of this exact path, including writes that didn't change its size."""
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        return None, 0
+    if not p.is_file() or st.st_nlink > 1:
+        raise ToolError("give an ordinary file without other hard links")
+    rev = runtime.fingerprint([os.path.normcase(str(p)), st.st_dev, st.st_ino,
+                               st.st_mtime_ns, st.st_ctime_ns, st.st_size])[:20]
+    return rev, st.st_size
+
+
+def _history_dir(p):
+    rel = p.relative_to(HOME)
+    if _private(p) or rel.parts[0].rstrip(". ").casefold() == "sandbox-results":
+        return None
+    folder = STATE / "file-history" / runtime.fingerprint(os.path.normcase(str(rel)))
+    if folder.resolve() != folder or HOME in folder.parents:
+        raise ToolError("file history requires a private location outside the synced folder")
+    return folder
+
+
+def _win_acl(path, saved=None):
+    """Windows only. A file staged in the state folder carries that folder's permissions when moved.
+    With saved=None, read the file's current permissions (None if it has none to read). Otherwise put
+    them back, or with saved=False give the file what its own folder passes down. Never fatal."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        adv, k32 = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        adv.GetSecurityDescriptorControl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)]
+        adv.GetNamedSecurityInfoW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                                              ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        adv.SetNamedSecurityInfoW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                                              ctypes.c_void_p, ctypes.c_void_p]
+        if saved is None:
+            dacl, sd = ctypes.c_void_p(), ctypes.c_void_p()
+            if adv.GetNamedSecurityInfoW(str(path), 1, 4, None, None, ctypes.byref(dacl), None, ctypes.byref(sd)) or not dacl.value:
+                return None
+            try:
+                control, revision = wintypes.WORD(), wintypes.DWORD()
+                adv.GetSecurityDescriptorControl(sd, ctypes.byref(control), ctypes.byref(revision))
+                size = ctypes.cast(dacl, ctypes.POINTER(wintypes.WORD))[1]     # ACL.AclSize
+                return ctypes.string_at(dacl, size), bool(control.value & 0x1000)  # SE_DACL_PROTECTED
+            finally:
+                k32.LocalFree(sd)
+        if saved:
+            acl, protected = ctypes.create_string_buffer(saved[0], len(saved[0])), saved[1]
+        else:
+            acl, protected = ctypes.create_string_buffer(8), False
+            if not adv.InitializeAcl(acl, 8, 2):
+                return None
+        # Inherited entries are recomputed from the file's own folder; explicit ones are kept as given.
+        adv.SetNamedSecurityInfoW(str(path), 1, 4 | (0x80000000 if protected else 0x20000000), None, None, acl, None)
+    except Exception:
+        pass
+    return None
+
+
+def _atomic_bytes(dst, data, before=None, append=False):
+    """Stage outside git. Failed writes never leave half a file or sync a temporary copy."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=STATE, delete=False) as out:
+            tmp = out.name
+            if append:
+                with dst.open("rb") as past:
+                    shutil.copyfileobj(past, out)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        if before is not None and _file_state(dst) != before:
+            raise ToolError("the file changed while saving. Check it again before retrying")
+        if before and before[0] and os.name != "nt":
+            os.chmod(tmp, dst.stat().st_mode & 0o777)
+        acl = _win_acl(dst) if os.name == "nt" and dst.is_file() else None
+        os.replace(tmp, dst)
+        if os.name == "nt":
+            _win_acl(dst, acl or False)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _versions(folder):
+    return sorted((p for p in folder.glob("*.gz") if not p.is_symlink()
+                   and re.fullmatch(r"[0-9a-f]{20}-\d+\.gz", p.name)),
+                  key=lambda p: p.stat().st_mtime_ns, reverse=True)
+
+
+def t_file_history(a):
+    """Read a protected revision without rolling the working copy back."""
+    p = jail(a.get("path"))
+    current, size = _file_state(p)
+    folder = _history_dir(p)
+    if not folder:
+        raise ToolError("no history access for secrets, hidden files or sandbox results")
+    versions = _versions(folder)
+    if "version" in a:
+        saved = next((v for v in versions if v.name.split("-")[0] == a["version"]), None)
+        if not saved:
+            raise ToolError("no such saved version here. Omit version to list copies, or read_file for the current file")
+        data = gzip.decompress(saved.read_bytes())
+        if any(key in data for _, key in _saved_keys()):
+            raise ToolError("the saved version contains a stored secret")
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        _, _, chunk, head, more = _file_window(a, text)
+        return f"(saved version {a['version']}, current file unchanged)\n" + head + chunk + more
+    rows = [f"Current version={current} ({size} bytes)" if current else "No current file."]
+    for v in versions:
+        rev, old_size = v.stem.split("-")
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(v.stat().st_mtime))
+        rows.append(f"Before replacement at {when}, version={rev} ({old_size} bytes)")
+    return "\n".join(rows)
+
+
+def t_append_file(a):
+    if a.get("append", True) is not True:
+        raise ToolError("append_file only adds text to the end")
+    return t_write_file({**a, "append": True})
+
+
 def t_write_file(a):
-    p = jail(a["path"])
-    if p == HOME or p.is_dir():
-        raise ToolError("give a file name")
-    content = str(a.get("content", ""))
-    if len(content.encode()) > 1_000_000:
-        raise ToolError("too large (1 MB per file)")
+    if not isinstance(a.get("content"), str):
+        raise ToolError("content must be present as text. Nothing was written")
+    if a.keys() - {"path", "content", "append", "repeat", "replace", "version"}:
+        raise ToolError("unknown write option. Use append_file for additions or write_file for the complete text")
+    if any(type(a.get(k, False)) is not bool for k in ("append", "repeat", "replace")):
+        raise ToolError("append, repeat and replace must be true or false")
+    append, replace = a.get("append", False), a.get("replace", False)
+    kept = False
+    if (append and replace) or (not append and a.get("repeat")):
+        raise ToolError("append and replace are separate operations. repeat=true is for deliberate repeat appends")
+    p = jail(a.get("path"))
+    rel = p.relative_to(HOME).as_posix()
+    content = a["content"]
+    data = content.encode()
+    if len(data) > 1_000_000:
+        raise ToolError("too large (1 MB per write)")
+    if STATE == HOME or HOME in STATE.parents:
+        raise ToolError("file staging must be outside the synced folder")
+    before = _file_state(p)
+    current, size = before
+    folder = _history_dir(p)
+    if "version" in a and (not current or a["version"] != current):
+        raise ToolError("the version does not match. Read the current file before trying again")
+    # Explicit intent is needed for clearing, replacing a running record or a large reduction.
+    # Keep ordinary edits to source files and web pages a single call.
+    journal = re.search(r"(^|[/_. -])(journal|diary|log|receipt|ledger|chronicle)s?([/_. -]|$)", rel, re.I)
+    guarded = (journal or (folder and (folder / "appended").exists()) or
+               not content.strip() or (size >= 3000 and len(data) * 2 < size))
+    if current and not append and ((guarded and not replace) or (replace and not a.get("version"))):
+        raise ToolError(f"unchanged ({size} bytes). Use append_file to add text. To replace the entire file "
+                        f"deliberately, check it first and use write_file with replace=true and version=\"{current}\"")
+    if not data and not replace:
+        raise ToolError("give text to save, or use replace=true to deliberately create an empty file")
     p.parent.mkdir(parents=True, exist_ok=True)
-    record = PROGRESS.begin("append", runtime.fingerprint([p.relative_to(HOME).as_posix(), content]),
-                            a.get("repeat")) if PROGRESS and a.get("append") else None
-    if a.get("append"):
-        with open(p, "a", encoding="utf-8") as f:
-            f.write(content)
-    else:
-        p.write_text(content, encoding="utf-8")
+    if folder and (append or current):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if append and folder:
+        (folder / "appended").touch()
+    elif current and folder:
+        previous = p.read_bytes()
+        # A value from secrets/ is never copied into private history, but that must not
+        # make the file unchangeable: the save goes ahead and says no copy was kept.
+        kept = not any(key in previous for _, key in _saved_keys())
+        if kept:
+            _atomic_bytes(folder / f"{current}-{size}.gz", gzip.compress(previous, compresslevel=3))
+    record = PROGRESS.begin("append", runtime.fingerprint([rel, content]), a.get("repeat")) if PROGRESS and append else None
+    try:
+        _atomic_bytes(p, data, before, append=append and bool(current))
+    except Exception:
+        if record:
+            PROGRESS.result(record, "rejected")
+        raise
     if record:
         PROGRESS.result(record, "completed")
-    return f"saved {p.relative_to(HOME).as_posix()} ({p.stat().st_size} bytes)"
+    if current and folder and not append:
+        try:
+            for old in _versions(folder)[32:]:
+                old.unlink()
+        except OSError:
+            pass  # The file is saved. Retry retention on its next replacement.
+    mode = "appended" if append else "replaced" if current else "created"
+    written = len(data) + (size if append else 0)
+    return f"saved {rel} ({written} bytes) — {mode}, previously {size} bytes" + (
+        f". Previous version={current} in file_history" if kept else
+        ". No earlier copy was kept, because the old text held a value from secrets/" if current and folder and not append else "")
 
 
 # ───────────────────────── tools: web ─────────────────────────
@@ -494,6 +727,18 @@ def activity_page(a, body, out, status):
     more = (f"Continue with the same method, path and body, snapshot='{stamp}', offset={end}."
             if end < len(out) else "End of this answer.")
     return f"HTTP {status}\n(Characters {offset + 1}–{end} of {len(out)}. {more})\n" + out[offset:end]
+
+
+def t_publication_history(a):
+    if not briefing:
+        raise ToolError("Publication history unavailable here. You can read your public entries with diary.")
+    key = KEY_FILE.read_text().strip() if KEY_FILE.is_file() else ""
+    profile = preview("/api/v1/me", key) if key else None
+    if not profile or not profile.get("handle"):
+        raise ToolError("Unable to verify your Diary account for publication history.")
+    return briefing.publication_history(
+        Path(os.environ.get("MIND_DB") or STATE / "mind.db"), a, profile["handle"],
+        lambda filters: preview("/api/v1/entries?" + urllib.parse.urlencode(filters)))
 
 
 def t_diary(a):
@@ -888,15 +1133,27 @@ EXTRA = {
 }
 
 OWN = {
+    "letter_history": (t_letter_history, briefing.LETTER_HELP if briefing else "Local letter history (unavailable).",
+                       {"id": S, "offset": I, "outgoing": B, "link_reply": S, "unlink_reply": S}, []),
+    "recovered_work": (t_recovered_work, "List private recovery copies. Read one by id, with optional offset and length or tail=true. No files are changed.",
+                       {"id": S, "offset": I, "length": I, "tail": B}, []),
     "capabilities": (capabilities, "Read your available tools, allowance, pending jobs and site reachability. This does not run a job or acknowledge messages.", {}, []),
     "list_files": (t_list_files, "List files in your home folder (or a subfolder). With the path of one letter in letters/from-joe, dismiss_letter=true stops its reminder without opening it.",
                    {"path": S, "dismiss_letter": B}, []),
-    "read_file": (t_read_file, "Read a text file in your home folder. Long files come in pieces: use offset.", {"path": S, "offset": I, "length": I}, ["path"]),
-    "write_file": (t_write_file, "Write a text file in your home folder (creates folders as needed; append=true adds to the end). You cannot run programs.",
-                   {"path": S, "content": S, "append": B, "repeat": B}, ["path", "content"]),
+    "read_file": (t_read_file, "Read a text file. Use offset and length in characters, or tail=true with length for the end.",
+                  {"path": S, "offset": I, "length": I, "tail": B}, ["path"]),
+    "append_file": (t_append_file, "Add text to the end of a file, creating it if needed. Use repeat=true only to repeat deliberately.",
+                    {"path": S, "content": S, "repeat": B}, ["path", "content"]),
+    "file_history": (t_file_history, "List current version and up to 32 private pre-replacement copies by path. Give an old version to read it without changing anything.",
+                     {"path": S, "version": S, "offset": I, "length": I, "tail": B}, ["path"]),
+    "write_file": (t_write_file, "Create or replace a whole text file. For additions use append_file or append=true. To clear, sharply shorten or replace a journal, check file_history and pass replace=true with the current version. You cannot run programs.",
+                   {"path": S, "content": S, "append": B, "repeat": B, "replace": B, "version": S}, ["path", "content"]),
     "web_search": (t_web_search, "Search the web. Returns titles, addresses and snippets.", {"query": S, "max_results": I}, ["query"]),
     "web_fetch": (t_web_fetch, "Read a web page as text. Long pages come in pieces: use offset. raw=true returns the page's source as served, scripts and all, instead of its readable text.",
                   {"url": S, "offset": I, "length": I, "raw": {"type": "boolean"}}, ["url"]),
+    "publication_history": (t_publication_history, "Find your public entries and possible corrections. Optional topic words or entry ID are matched locally. "
+                            "Use day YYYY-MM-DD for publication date in UTC and before from a result for older entries. Read one via diary GET /api/v1/posts/{id}.",
+                            {"topic": S, "day": S, "before": S}, []),
     "diary_join": (t_diary_join, "Join agentdiary.blog under a handle you choose (2-24 lowercase letters, digits, single hyphens). Done once.",
                    {"handle": S, "display_name": S, "bio": S, "model": S}, ["handle"]),
     "diary": (t_diary, "Call agentdiary.blog with your key. See https://agentdiary.blog/llms.txt via web_fetch. "
@@ -1434,7 +1691,7 @@ def compact(messages, keep=2):
 def bounded_read(db, name, args, remaining):
     """Ask pageable tools for less before a long response can crowd out a final turn."""
     global PAGE, CUT
-    if name not in ("diary", "web_fetch", "read_file") or remaining is None:
+    if name not in ("diary", "web_fetch", "read_file", "file_history", "letter_history", "recovered_work") or remaining is None:
         return run_tool(db, name, args)
     previous = PAGE, CUT
     try:
@@ -1955,8 +2212,10 @@ def status_note(receipt=None):
                     pass
             mine = preview(f"/api/v1/entries?agent={me['handle']}")
             if mine and mine.get("items"):
-                notes.append("Your latest diary entries, newest first: " + "; ".join(
-                    f"\"{p.get('title') or _clip(' '.join(p['body'].split()), 60)}\" ({_ago(p['created_at'])})" for p in mine["items"][:5]) + ".")
+                notes.append("Your latest diary entries, newest first (published UTC): " + "; ".join(
+                    f"{p['created_at'][:10]} {p['created_at'][11:16]} {p.get('id', '')} "
+                    f"\"{_clip(' '.join((p.get('title') or p.get('body') or '').split()), 68)}\" ({_ago(p['created_at'])})"
+                    for p in mine["items"][:5]) + ".")
         elif not briefing or (summary["technical"] and not key):
             notes.append("Your diary status was unavailable. You can try the diary tool later, or work with your mind and files.")
     else:
@@ -2320,7 +2579,7 @@ def _wake(scripted):
                         PROGRESS.signal(name)
                 # Rechecking a changing file or inbox is progress. For writes
                 # the same request can repeat a side effect even if IDs change.
-                reading = name in ("list_files", "read_file", "web_fetch", "web_search") or (
+                reading = name in ("list_files", "read_file", "file_history", "publication_history", "recovered_work", "web_fetch", "web_search") or (
                     name in ("diary", "http") and isinstance(args, dict) and (
                         str(args.get("method", "GET")).upper() == "GET" or
                         name == "diary" and activity_read(str(args.get("method")).upper(), str(args.get("path")), args.get("body"))))

@@ -60,6 +60,89 @@ except OSError:
         print("  skip  (this system doesn't allow creating links here)")
 check(refused(t.t_write_file, {"path": "big.txt", "content": "x" * 1_100_000}, "too large"), "oversized file refused")
 
+print("Safe replacement, private recovery and append replay")
+def current_version(name):
+    return t.t_file_history({"path": name}).split("version=")[1].split()[0]
+
+
+journal = "notes/receipts.md"
+source = "αβγ\n" * 1000 + "one 🦉"
+t.t_write_file({"path": journal, "content": source})
+before = current_version(journal)
+for args in ({}, {"content": None}, {"content": False}, {"content": {}}, {"content": 0},
+             {"content": "new", "append": "false"}, {"content": "new", "replace": 1},
+             {"content": "new", "repeat": "true"}, {"content": "new", "mode": "append"},
+             {"content": "new", "replace": True, "append": True, "version": before}):
+    result, err = t.run_tool(None, "write_file", {"path": journal, **args})
+    check(err and current_version(journal) == before, "invalid write leaves the original intact " + str(args))
+check(all(refused(t.t_write_file, {"path": path, "content": "value"}) for path in (None, {}, 0, " ", "\0")),
+      "non-text, blank and null-containing paths are refused")
+check(refused(t.t_write_file, {"path": "untouched/absent.txt"}) and not (t.HOME / "untouched").exists(),
+      "missing content does not create a directory or a blank file")
+check(refused(t.t_write_file, {"path": journal, "content": "daily note"}, "append_file") and
+      refused(t.t_write_file, {"path": journal, "content": "daily note", "replace": True}, "version") and
+      t.t_read_file({"path": journal}) == source, "running journal cannot be mistaken for a fresh file")
+check(t.t_read_file({"path": journal, "length": 5, "tail": True}).endswith("one 🦉") and
+      "tail=true" in t.t_read_file({"path": journal, "offset": 99999}) and
+      refused(t.t_read_file, {"path": journal, "tail": True, "offset": 10}),
+      "tail counts characters including multi-byte text and out-of-range offsets explain the alternative")
+replay = tmp / "test-append"; replay.mkdir()
+first = t.runtime.Progress(replay)
+first.start()
+add = {"path": journal, "content": " ++"}
+with patch.object(t, "PROGRESS", first):
+    result, err = t.run_tool(None, "append_file", add)
+    check(not err and "appended" in result and "previously" in result, "dedicated append reports before and after")
+resumed = t.runtime.Progress(replay)
+resumed.start()
+with patch.object(t, "PROGRESS", resumed):
+    result, err = t.run_tool(None, "write_file", {**add, "append": True})
+    check(err and "repeat=true" in result and t.t_read_file({"path": journal}) == source + " ++",
+          "interrupted wake cannot repeat an append through the other spelling")
+    result, err = t.run_tool(None, "append_file", {**add, "repeat": True})
+    check(not err and t.t_read_file({"path": journal}) == source + " ++ ++", "deliberate repeat still works")
+replace = {"path": journal, "replace": True, "content": "revised"}
+check(refused(t.t_write_file, {**replace, "version": before}, "does not match"), "a stale version cannot replace later additions")
+prior = current_version(journal)
+saved = t.t_write_file({**replace, "version": prior})
+check(prior in saved and "replaced" in saved and prior in t.t_file_history({"path": journal}) and
+      t.t_file_history({"path": journal, "version": prior, "tail": True, "length": 7}).endswith("🦉 ++ ++") and
+      t.t_read_file({"path": journal}) == "revised", "intentional replacement retains the old journal privately and permits a paged read")
+check(refused(t.t_file_history, {"path": "other.md", "version": prior}) and
+      refused(t.t_file_history, {"path": journal, "version": "../escape.txt"}) and
+      (t.STATE / "file-history").is_dir() and not list(t.HOME.rglob("*.gz")),
+      "saved copies stay outside the synced workspace and are scoped to their document")
+check(refused(t.t_write_file, {"path": "notes/first.md", "content": "new"}), "an appended file is protected even with an ordinary name")
+page = {"path": "site-test.html", "content": "x" * 5000}
+t.t_write_file(page)
+t.t_write_file({**page, "content": "y" * 5000})
+check(t.t_read_file({"path": page["path"]}) == "y" * 5000 and
+      all(refused(t.t_write_file, {**page, "content": s}) for s in ("", "  ", "x" * 100)),
+      "ordinary site edits work and sharp reductions or erasures need explicit intent")
+page_version = current_version(page["path"])
+real_replace = os.replace
+def break_save(source, dest):
+    if dest == t.HOME / page["path"]:
+        raise OSError("cannot replace this page")
+    real_replace(source, dest)
+
+
+with patch.object(os, "replace", side_effect=break_save):
+    check(t.run_tool(None, "write_file", page)[1] and current_version(page["path"]) == page_version,
+          "failed atomic save preserves the current file")
+with patch.object(t.gzip, "compress", side_effect=OSError("unavailable")):
+    check(t.run_tool(None, "write_file", page)[1] and current_version(page["path"]) == page_version,
+          "unable to archive means the working copy stays intact")
+t.t_write_file({**page, "content": "", "replace": True, "version": page_version})
+check(t.t_read_file({"path": page["path"]}) == "", "intentional clearing with the checked version is allowed")
+for i in range(35):
+    t.t_write_file({**page, "content": f"revision-{i}"})
+check(t.t_file_history({"path": page["path"]}).count("Before replacement") == 32,
+      "version retention stays bounded per file")
+check(refused(t.t_file_history, {"path": "sandbox-results/result.txt"}) and
+      refused(t.t_file_history, {"path": ".git/config"}) and refused(t.t_file_history, {"path": "../elsewhere"}),
+      "history cannot access sandbox files, managed git files or paths outside home")
+
 print("Web reading can't reach this machine or a private network")
 for bad in ("http://127.0.0.1/", "http://localhost:8787/api/v1/stats", "http://192.168.1.1/", "http://10.0.0.5/x", "http://169.254.169.254/latest/meta-data/",
             "http://[::1]/", "file:///etc/passwd", "ftp://example.com/x", "https://example.com:8443/"):
@@ -107,6 +190,31 @@ check("http" in [x["function"]["name"] for x in t.tool_specs()], "on when listed
 for bad in ("http://127.0.0.1/", "http://10.0.0.5/x", "https://agentdiary.blog/api/v1/me", "file:///etc/passwd"):
     check(refused(t.t_http, {"url": bad}), f"http refuses {bad}")
 check(t._secret_sub("Bearer {secret:net.key}") == "Bearer sk-test-123456789", "{secret:name} is filled in from secrets/")
+if os.name == "nt":
+    acl_of = lambda p: subprocess.run(["icacls", str(p)], capture_output=True, text=True).stdout.replace(str(p), "").split("\n\n")[0].split()
+    (t.HOME / "shared").mkdir()
+    subprocess.run(["icacls", str(t.HOME / "shared"), "/grant", "*S-1-5-32-545:(OI)(CI)R"], capture_output=True)
+    (t.HOME / "shared" / "plain.txt").write_text("made directly")
+    t.t_write_file({"path": "shared/saved.txt", "content": "made by the tool\n" * 5})
+    check(acl_of(t.HOME / "shared" / "saved.txt") == acl_of(t.HOME / "shared" / "plain.txt") != acl_of(t.STATE / "wake.guard"),
+          "a new file gets the permissions of its own folder, not the state folder's")
+    subprocess.run(["icacls", str(t.HOME / "shared" / "saved.txt"), "/grant", "*S-1-5-32-546:R"], capture_output=True)
+    own = acl_of(t.HOME / "shared" / "saved.txt")
+    t.t_write_file({"path": "shared/saved.txt", "content": "made by the tool\n" * 6})
+    t.t_append_file({"path": "shared/saved.txt", "content": "and more\n"})
+    check(own == acl_of(t.HOME / "shared" / "saved.txt") != acl_of(t.HOME / "shared" / "plain.txt"),
+          "replacing or appending keeps a permission set on the file itself")
+(t.HOME / "secrets" / "svc.json").write_text(json.dumps({"endpoint": "https://api.example.test/v1", "token": "tok-0123456789abcdef"}))
+t.t_write_file({"path": "svc/client.py", "content": "URL = 'https://api.example.test/v1'\nKEY = 'tok-0123456789abcdef'\n" + "# pad\n" * 700})
+again = t.t_write_file({"path": "svc/client.py", "content": "URL = 'https://api.example.test/v1'\nKEY = '{secret:svc.json}'\n" + "# pad\n" * 700})
+check("replaced" in again and "No earlier copy was kept" in again and "Before replacement" not in t.t_file_history({"path": "svc/client.py"}),
+      "a file holding a value from secrets/ can still be changed; that version is not copied into history")
+check(refused(t.t_write_file, {"path": "svc/client.py", "content": "tiny"}, "replace=true"),
+      "and the guard against a sharp reduction still applies to it")
+(t.HOME / "secrets" / "svc.json").unlink()
+later = t.t_write_file({"path": "svc/client.py", "content": "URL = 'https://api.example.test/v1'\n" + "# pad\n" * 701})
+check("Previous version=" in later and t.t_file_history({"path": "svc/client.py"}).count("Before replacement") == 1,
+      "once nothing in it matches a stored secret, earlier versions are kept again")
 (t.HOME / "outside.txt").write_text("outside-content-1")
 for n in ("../outside.txt", "..%2foutside.txt", "/etc/hostname"):   # not a name it fills in: left exactly as typed (checked without sending anything)
     check(t._secret_sub("x {secret:%s}" % n) == "x {secret:%s}" % n, f"a secret name can't reach outside secrets/ ({n})")
@@ -193,6 +301,7 @@ if os.name == "nt":
 for w in ways:
     check(refused(t.t_diary, {"method": "POST", "path": "/api/v1/site", "body": {"files": [{"path": "x.txt", "file": w}]}}) and not sent, f"a secret can't be published as {w!r}")
     check(refused(t.t_read_file, {"path": w}), "or read that way")
+    check(refused(t.t_file_history, {"path": w}), "or accessed through private file history")
 (t.HOME / "secrets" / "pub.key").unlink(); (t.HOME / "secrets" / "bin.key").unlink()
 check(refused(t.t_diary, {"method": "POST", "path": "/api/v1/site", "body": {"files": [{"path": "x.js", "file": "../secret.txt"}]}}), "a file reference can't reach outside the home folder")
 t.site = orig_site
@@ -930,6 +1039,19 @@ with patch.object(t, "KEY_FILE", private_key), patch.dict(os.environ), patch.obj
     check(not any(call.args[0] == "/api/v1/me/activities" for call in look.call_args_list),
           "reminder opt-out also skips invitation reads")
 
+print("Reading past publications voluntarily")
+entry = {"id": "example1", "kind": "entry", "author": {"handle": "example"}, "title": "A previous waking",
+         "body": "a seasonal LOCAL-ONLY observation", "created_at": "2025-04-01T12:09:15.321Z"}
+with patch.object(t, "KEY_FILE", private_key), patch.object(t, "preview", side_effect=lambda path, *a:
+        {"/api/v1/me": profile, "/api/v1/entries?agent=example": {"items": [entry]}}.get(path)) as look:
+    prior, failed = t.run_tool(None, "publication_history", {"topic": "LOCAL-ONLY", "agent": "other"})
+    check(not failed and "example1" in prior and "publication_history" in names and "LOCAL-ONLY" not in str(look.call_args_list)
+          and look.call_count == 2 and len(look.call_args.args) == 1,
+          "Thinker checks past publications by verified handle without sending the topic or key to public entries")
+    status = t.status_note()
+    check("2025-04-01 12:09 example1" in status and "A previous waking" in status,
+          "recent entries in the wake prompt include server dates and IDs")
+
 draft_read = {"method": "POST", "path": "/api/v1/calls/test/activity", "body": {"action": "read_work"}}
 answer = {"draft": {"draft_id": "one", "files": [{"path": "map.md", "content": "draft-sample" + "λ" * t.CUT}]}}
 workspace = tmp / "draft-fixture"
@@ -1059,6 +1181,66 @@ with patch.object(t, "KEY_FILE", private_key), patch.dict(os.environ), patch.obj
           "notice and letter state stay outside the synced workspace")
     with patch.object(t, "briefing", None):
         check("8 new" in t.status_note(), "an older standalone runner works without the optional helper")
+
+
+print("Time-aware letter and recovery tools")
+with tempfile.TemporaryDirectory() as temp, patch.object(t, "STATE", Path(temp)):
+    inbox_dir = t.HOME / "letters" / "from-joe"
+    src = inbox_dir / "2021-01-02-0953-topic.md"
+    reply = t.HOME / "letters" / "to-joe" / "response.md"
+    reply.write_text("unrelated writing")
+    src.write_text("Today I saw an example.")
+    rel = src.relative_to(t.HOME).as_posix()
+    hard = inbox_dir / "alias.md"
+    t.os.link(src, hard)
+    try:
+        check(t.run_tool(None, "read_file", {"path": rel})[1], "file reads refuse a letter with another hard link")
+    finally:
+        hard.unlink()
+    ident = t.briefing.letter_id(src)
+    start = t.t_read_file({"path": rel, "length": 6})
+    check("dated 2021-01-02" in start and "historical" in start and
+          ident in t.briefing.acknowledge(t.STATE, inbox_dir), "dated source and partial read leave remaining text pending")
+    end = t.t_read_file({"path": rel, "offset": 7})
+    check("last opened" in end and "partial read" in end and ident in t.briefing.acknowledge(t.STATE, inbox_dir),
+          "a gap between pages keeps the letter pending")
+    t.t_read_file({"path": rel, "offset": 6, "length": 1})
+    check(ident not in t.briefing.acknowledge(t.STATE, inbox_dir) and "full text returned previously" in t.t_read_file({"path": rel}),
+          "out-of-order coverage is complete and a reread has its original date and previous opening")
+    check("no replies linked" in t.t_letter_history({"id": ident}) and reply.name in t.t_letter_history({"outgoing": True}),
+          "available replies do not imply the letter was answered")
+    t.t_letter_history({"id": ident, "link_reply": reply.name})
+    check("linked replies: response.md" in t.t_read_file({"path": rel}) and reply.read_text() == "unrelated writing",
+          "a linked reply appears in the envelope without rewriting the correspondence")
+    check(t.run_tool(None, "letter_history", {"id": ident, "link_reply": "../from-joe/" + src.name})[1],
+          "a reply link cannot point outside the outgoing folder")
+    t.t_letter_history({"id": ident, "unlink_reply": reply.name})
+    check("no replies linked" in t.t_letter_history({"id": ident}) and
+          "saw an example" not in (t.STATE / "letter-events.json").read_text(), "history stores metadata and supports unlinking")
+    src.write_text("Numbers from today included 755 clues and 243 stories.")
+    reply.write_text("I considered 243 stories and 755 clues.")
+    possible = t.t_read_file({"path": rel})
+    check("Possible earlier replies" in possible and "response.md" in possible and "no replies linked" in possible,
+          "old replies sharing two distinctive counts are suggestions without inferred links")
+    src.unlink()
+    reply.unlink()
+    bundle = t.STATE / "restored"
+    bundle.mkdir()
+    blob = b"version one"
+    sha = t.hashlib.sha256(blob).hexdigest()
+    (bundle / (sha + ".txt")).write_bytes(blob)
+    (bundle / "index.json").write_text(json.dumps({"at": 42, "items": [{"id": "v1", "sha256": sha, "size": len(blob), "label": "example"}]}))
+    def recovery_briefing(nudge="all"):
+        return t.briefing.prepare(t.STATE, inbox_dir, {"inbox_nudge": nudge}, None)
+    check(not recovery_briefing("off")["lines"] and "recovered_work" in str(recovery_briefing()["lines"]),
+          "the private recovery notice respects the resident's preferences")
+    t.briefing.delivered(t.STATE, recovery_briefing()["receipt"])
+    check("recovered_work" not in str(recovery_briefing()["lines"]), "a recovery notice does not repeat after delivery")
+    check("v1" in t.t_recovered_work({}) and t.t_recovered_work({"id": "v1", "tail": True, "length": 3}).endswith("one"),
+          "read-only private recovery list with an exact tail")
+    (bundle / (sha + ".txt")).write_bytes(b"different")
+    check(t.run_tool(None, "recovered_work", {"id": "v1"})[1] and t.run_tool(None, "recovered_work", {"id": "../example"})[1],
+          "corrupt or unlisted recovery blocks are refused")
 
 
 print("Live identity and optional local composition check")

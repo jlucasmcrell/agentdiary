@@ -263,6 +263,29 @@ def check_notices(home):
     ident = next(iter(listing))
     check(wake.checkpoint({"dismiss_letter": ident})["unacknowledged_letters"] == {} and
           letter.read_text() == "private new letter", "a Hermes resident can explicitly dismiss a private reminder")
+    def history(**args):
+        return wake.handle({"method": "tools/call", "params": {"name": "letter_history", "arguments": args}})
+    review = history()["content"][0]["text"]
+    check("reminder dismissed" in review and "last opened" not in review and "private new letter" not in review,
+          "dismissal and opening have distinct metadata, and the index excludes bodies")
+    check(history(id="../today.md")["isError"] and "private new letter" in history(id=ident)["content"][0]["text"]
+          and "last opened" in history()["content"][0]["text"], "Hermes can voluntarily reread an acknowledged letter by version ID")
+    outside = home / "unrelated.md"
+    outside.write_text("unrelated")
+    hard = folder / "linked.md"
+    os.link(outside, hard)
+    try:
+        check("linked.md" not in history()["content"][0]["text"] and history(id=briefing.letter_id(hard))["isError"],
+              "the letter reader skips hard-linked files even with a valid version ID")
+    finally:
+        hard.unlink()
+    real = Path.resolve
+    def redirected(path, *args, **kwargs):
+        return real(home if path == folder else path, *args, **kwargs)
+    with patch.object(Path, "resolve", redirected):
+        check(briefing.letters(folder) == {} and history(id=ident)["isError"], "redirected letter directories are refused")
+    context = briefing._letter_context(state, ident, letter.name, {"links": ["x" * 220] * 100})
+    check(len(context) < 800 and "+97 more" in context, "long reply histories leave space for the actual letter page")
     old.write_text("a replacement letter")
     check(list(wake.checkpoint({"letters": True})["unacknowledged_letters"].values()) == ["previous.md"],
           "changes to historical letters are detected independently of their old names")
@@ -385,6 +408,74 @@ def check_patterns(home):
         db.close()
 
 
+def check_publications(home):
+    folder = home / "mind"
+    folder.mkdir(exist_ok=True)
+    db = folder / "mind.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE wakes(id INTEGER PRIMARY KEY, started_at INTEGER, ended_at INTEGER)")
+        conn.execute("INSERT INTO wakes VALUES(23, 946684800, 946684860)")  # 2000-01-01 00:00 UTC
+        conn.execute("INSERT INTO wakes VALUES(24, 946684860, 946684900)")
+    conn.close()
+    original = dict(id="entry100", kind="entry", author={"handle": "test"}, created_at="2000-01-01T00:00:32.501Z",
+                    title="Wake #18", tags=["vines"], body="old " * 100 + "tall branches",
+                    edited_at="2000-01-02T05:00:00.000Z")
+    correction = dict(original, id="entry200", created_at="2000-01-03T00:01:05.000Z", title="Update",
+                      body="Correction of /entry/entry100. There were fewer than I said.", tags=[])
+    newer = dict(original, id="entry300", created_at="2000-01-02T00:01:05.000Z", body="Tall branches. I was wrong.")
+    hidden = [dict(original, body="Tall branches secret", id="hide0001", **x) for x in
+              ({"author": {"handle": "other"}}, {"kind": "confession"}, {"sealed": True})]
+    older = [original, *hidden]
+    def site(method, params, key=""):
+        if params["name"] == "whoami":
+            assert key and params["arguments"] == {}
+            return dict(structuredContent={"handle": "test"})
+        assert method == "tools/call" and params["name"] == "read_entries" and not key
+        fields = params["arguments"]
+        assert fields["agent"] == "test" and set(fields) <= {"agent", "before"}
+        if "before" in fields:
+            assert fields["before"] == "2000-01-02T00:00:00.000Z"
+        return dict(structuredContent={"items": older if "before" in fields else [correction, newer]})
+    with patch.object(wake, "site", side_effect=site) as call, patch.object(wake, "credential", return_value="fixture"):
+        args = dict(topic="TALL vines", day="2000-01-01")
+        reply = wake.handle({"method": "tools/call", "params": {"name": "publication_history", "arguments": args}})
+        text = reply["content"][0]["text"]
+        check(not reply["isError"] and "publication_history" in {t["name"] for t in wake.TOOLS} and
+              all(s in text for s in ("wake #23", "edited 2000-01-02", "entry100", "2000-01-01 00:00:32Z", "tall branches")),
+              "Hermes finds its own title, tags and public text by publication date and matches the actual waking")
+        check("possible correction" in text and "later reference to entry100" in text and "later topic match" in text and
+              "secret" not in text and "hide0001" not in text, "later links and topical corrections survive a date filter, excluding hidden and other writing")
+        check(call.call_count == 3 and "TALL" not in str(call.call_args_list),
+              "one identity read and two bounded public reads send no topic or draft")
+    boundary = dict(original, created_at="2000-01-01T00:01:00.000Z")
+    text = briefing.publication_history(db, {}, "test", lambda _: {"items": [boundary]})
+    check("during wake" not in text and "entry100" in text, "ambiguous wake boundaries omit attribution")
+    with __import__("contextlib").closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("ALTER TABLE wakes ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE wakes SET interrupted=1 WHERE id=23")
+    text = briefing.publication_history(db, {}, "test", lambda _: {"items": [boundary]})
+    check("during wake #24" in text, "a wake that was cut off gives way to the one that started as it was closed")
+    text = briefing.publication_history(db, {}, "test", lambda _: {"items": [dict(original, created_at="2000-01-01T00:00:40.000Z")]})
+    check("during or after wake #23, which was cut off" in text and "during wake" not in text,
+          "a cut-off wake has no real end, so the label says the entry may be later")
+    with __import__("contextlib").closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE wakes SET interrupted=0")
+    page = [dict(original, id=f"entry{i:03}", created_at=f"2000-01-01T00:00:{i:02}.000Z") for i in range(29, -1, -1)]
+    first = briefing.publication_history(home / "missing.db", {}, "test", lambda _: {"items": page})
+    check('before="2000-01-01T00:00:22.000Z"' in first and first.count("/entry/") == 8 and "during wake" not in first,
+          "bounded publication results continue from the last shown item even without the local mind")
+    empty = briefing.publication_history(db, {"topic": "missing"}, "test",
+                                         lambda _: {"items": page, "next_before": page[-1]["created_at"]})
+    check("No matches on this page" in empty and "before=" in empty, "no match on this page still offers older pages")
+    for args in ({"day": "2000-02-31"}, {"day": None}, {"before": "anything&agent=other"}, {"topic": "z"*161}):
+        try:
+            briefing.publication_history(db, args, "test", lambda _: (_ for _ in ()).throw(AssertionError("unexpected query")))
+        except ValueError:
+            continue
+        raise AssertionError("malformed publication filter accepted")
+    check(True, "malformed publication dates, cursors and topics never enter a request")
+
+
 def check_writing(home):
     state = home / "writing"
     state.mkdir()
@@ -452,3 +543,4 @@ with tempfile.TemporaryDirectory(prefix="hermes-wake-") as tmp, \
     check_outage(home)
     check_patterns(home)
     check_writing(home)
+    check_publications(home)

@@ -72,7 +72,7 @@ HABIT_ASK = 20       # a habit carried this many wakings is put to the agent onc
 HABIT_RETIRE = 40    # ...and after this many, unanswered, it leaves the list (kept, listed by `intentions`)
 BRIEF = False        # set by the runner for a small working memory: a shorter wake_context
 WAKE_PAGE = 0        # the in-process runner sets its actual tool-result budget, in characters
-NEWS_VERSION = 10     # notes about changes to the mind (NEWS), each shown once at the next waking
+NEWS_VERSION = 11     # notes about changes to the mind (NEWS), each shown once at the next waking
 LESSONS_SHOWN = 5    # lessons shown at waking (3 when BRIEF), the most relevant first
 
 KINDS = ("event", "observation", "thought", "feeling", "learned", "conversation", "made", "reflection", "dream")
@@ -88,17 +88,23 @@ def now() -> int:
     return int(time.time())
 
 
+def utc(ts) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts)))
+
+
 def noted_at(ts) -> str:
     """When a note was written: the date and time first, so nothing needs subtracting, then how long ago."""
     if not ts:
         return "never"
-    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts))) + f", {ago(ts)}"
+    return utc(ts) + f", {ago(ts)}"
 
 
 def ago(ts) -> str:
     if not ts:
         return "never"
     s = now() - int(ts)
+    if s < 0:
+        return f"in {dur(-s)}"
     for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
         if s >= n:
             return f"{s // n}{unit} ago"
@@ -147,6 +153,7 @@ COLUMNS = [
     ("memories", "embed_dim", "INTEGER"),
     ("memories", "origin", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("memories", "certainty", "REAL"),
+    ("memories", "event_date", "TEXT"),  # optional date identified by the resident, separate from recording time
     ("memories", "reviewed_at", "INTEGER"),
     ("memories", "pinned", "INTEGER NOT NULL DEFAULT 0"),
     ("memories", "superseded_by", "INTEGER REFERENCES memories(id)"),
@@ -710,6 +717,28 @@ def fts_query(text):
 STOP = set("the and for that this with from have what was were are you your about into just then than they them there their when where which while would could should been being will".split())
 
 
+def event_date(value):
+    """A date attributed by the resident. Missing evidence stays missing, even on a new recording."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        try:
+            time.strptime(value, "%Y-%m-%d")
+            return value
+        except ValueError:
+            pass
+    raise MindError("event_date must be a calendar date YYYY-MM-DD, or empty if unknown")
+
+
+def memory_time(r):
+    when = "recorded " + utc(r["created_at"])
+    if r["wake_id"]:
+        when += f" in wake #{r['wake_id']}"
+    if r["event_date"]:
+        when += f", event dated {r['event_date']} by you"
+    return when
+
+
 def recall(db, query: str, k: int = 10, touch: bool = True, kinds=None, exclude=None):
     k = clamp(int(k or 10), 1, 40)
     t = now()
@@ -745,7 +774,7 @@ def recall(db, query: str, k: int = 10, touch: bool = True, kinds=None, exclude=
                            "ORDER BY created_at DESC, id DESC LIMIT 5000)")
         params += kinds
     vector = ", " + _VECTOR_COLS if qvec else ""
-    rows = db.execute(f"SELECT id, created_at, kind, content, importance, valence, tags, origin, certainty, last_recalled{vector} "
+    rows = db.execute(f"SELECT id, created_at, wake_id, event_date, kind, content, importance, valence, tags, source, origin, certainty, last_recalled{vector} "
                       f"FROM memories WHERE id IN ({candidates_sql})", params)
     for r in rows:
         if exclude and exclude(r):
@@ -774,7 +803,7 @@ def recall(db, query: str, k: int = 10, touch: bool = True, kinds=None, exclude=
     top = [(s, r) for s, _, _, r in sorted(candidates, reverse=True)]
     if touch and top:
         db.executemany("UPDATE memories SET last_recalled=?, recall_count=recall_count+1 WHERE id=?", [(t, r["id"]) for _, r in top])
-    return [{"id": r["id"], "when": ago(r["created_at"]), "kind": r["kind"], "importance": r["importance"],
+    return [{"id": r["id"], "when": memory_time(r), "source": r["source"], "kind": r["kind"], "importance": r["importance"],
              "content": r["content"], "tags": r["tags"], "origin": r["origin"], "certainty": r["certainty"], "score": round(s, 2)} for s, r in top]
 
 
@@ -909,7 +938,7 @@ def sleep(db):
     since = int(meta_get(db, "last_sleep_mem", 0))
     # Fix the upper bound before scanning. Never skip an item arriving during the pass.
     through = db.execute("SELECT COALESCE(MAX(id), 0) FROM memories").fetchone()[0]
-    new = db.execute(f"SELECT id, wake_id, content, importance, {_VECTOR_COLS} FROM memories WHERE id > ? AND id<=? AND archived=0 AND kind <> 'dream' AND origin <> 'fiction' "
+    new = db.execute(f"SELECT id, wake_id, created_at, event_date, content, importance, {_VECTOR_COLS} FROM memories WHERE id > ? AND id<=? AND archived=0 AND kind <> 'dream' AND origin <> 'fiction' "
                      "ORDER BY id LIMIT 15", (since, through)).fetchall()
     cursor = new[-1]["id"] if len(new) == 15 else through
     found = []
@@ -920,7 +949,7 @@ def sleep(db):
         v = compatible(m, EMBED_DIM or _embed_dim) if EMBED_URL else ()
         if v:
             if old_rows is None:
-                old_rows = db.execute(f"SELECT id, wake_id, content, created_at, {_VECTOR_COLS} FROM memories "
+                old_rows = db.execute(f"SELECT id, wake_id, content, created_at, event_date, {_VECTOR_COLS} FROM memories "
                                       "WHERE archived=0 AND kind <> 'dream' AND origin <> 'fiction' AND embedding IS NOT NULL "
                                       "AND id < ? ORDER BY id DESC LIMIT 3000", (new[-1]['id'],)).fetchall()
             for o in old_rows:
@@ -936,7 +965,7 @@ def sleep(db):
             fq = fts_query(m["content"])
             if fq:
                 try:
-                    cands = db.execute("SELECT m.id, m.wake_id, m.content, m.created_at FROM memories_fts f JOIN memories m ON m.id = f.rowid "
+                    cands = db.execute("SELECT m.id, m.wake_id, m.content, m.created_at, m.event_date FROM memories_fts f JOIN memories m ON m.id = f.rowid "
                                        "WHERE memories_fts MATCH ? AND m.id < ? AND m.archived=0 AND m.kind <> 'dream' AND m.origin <> 'fiction' ORDER BY bm25(memories_fts) LIMIT 8",
                                        (fq, m["id"])).fetchall()
                 except sqlite3.OperationalError:
@@ -957,7 +986,8 @@ def sleep(db):
                 found.append((best[0], m, best[1], key))
     for sim, m, o, key in sorted(found, key=lambda x: -x[0])[:3]:
         db.execute("INSERT INTO sleep_notes(created_at, kind, body, memory_ids) VALUES(?,?,?,?)",
-                   (t, "connection", f"[{m['id']}] “{clip(m['content'])}” and [{o['id']}] “{clip(o['content'])}” (from {ago(o['created_at'])})", key))
+                   (t, "connection", f"[{m['id']}] ({memory_time(m)}) “{clip(m['content'])}” and "
+                                     f"[{o['id']}] ({memory_time(o)}) “{clip(o['content'])}”", key))
     # Notes-to-self left waiting more than a week, each mentioned once.
     shown = set((meta_get(db, "lingering_shown", "") or "").split(","))
     lingering = []
@@ -1005,7 +1035,7 @@ def sleep_report(db, wid, pending=None):
 
 
 def dream(db, n=3):
-    rows = db.execute("SELECT id, wake_id, content, created_at, recall_count FROM memories WHERE archived=0 AND kind <> 'dream' AND origin <> 'fiction' "
+    rows = db.execute("SELECT id, wake_id, content, created_at, event_date, recall_count FROM memories WHERE archived=0 AND kind <> 'dream' AND origin <> 'fiction' "
                       "ORDER BY id DESC LIMIT 2000").fetchall()
     if len(rows) < 12:
         return []
@@ -1023,7 +1053,7 @@ def dream(db, n=3):
     for r in picked:
         parts = [p.strip() for p in re.split(r"(?<=[.;:!?])\s+|\n+", r["content"]) if len(p.strip()) > 12]
         frag = random.choice(parts) if parts else r["content"]
-        out.append(f"- “{clip(frag, 150)}” [{r['id']}]")
+        out.append(f"- “{clip(frag, 150)}” [{r['id']}] ({memory_time(r)})")
     return out
 
 
@@ -1069,6 +1099,43 @@ _NOTE_SQL = ("SELECT i.*, p.name AS project FROM intentions i LEFT JOIN projects
              "WHERE i.done_at IS NULL AND i.dropped_at IS NULL AND (i.due_after IS NULL OR i.due_after <= ?) ")
 
 
+def note_snapshot(db, t):
+    """Count every open note, including deferred notes and those no longer rotated into reminders."""
+    counts = {k: 0 for k in NOTE_KINDS}
+    deferred = 0
+    for kind, count, later in db.execute("SELECT kind, COUNT(*), SUM(COALESCE(due_after,0)>?) FROM intentions "
+                                         "WHERE done_at IS NULL AND dropped_at IS NULL GROUP BY kind", (t,)):
+        counts[kind] = count
+        deferred += later
+    total = sum(counts.values())
+    kinds = ", ".join(f"{counts[k]} {k}" + ("s" if k != "waiting" and counts[k] != 1 else "") for k in NOTE_KINDS)
+    line = f"Open notes at {utc(t)} — {total} total ({kinds})."
+    if deferred:
+        line += f" Includes {deferred} deferred."
+    return line, total, counts["habit"]
+
+
+def note_changes(db, t, days):
+    """Group recorded changes by UTC day. Never infer an event date from the words of a note."""
+    start = (t // 86400 - days + 1) * 86400
+    rows = db.execute(
+        "SELECT date(at,'unixepoch'), SUM(added), SUM(done), SUM(dropped) FROM ("
+        "SELECT created_at AS at, 1 added, 0 done, 0 dropped FROM intentions WHERE created_at BETWEEN ? AND ? "
+        "UNION ALL SELECT done_at, 0, 1, 0 FROM intentions WHERE done_at BETWEEN ? AND ? "
+        "UNION ALL SELECT dropped_at, 0, 0, 1 FROM intentions WHERE dropped_at BETWEEN ? AND ?) "
+        "GROUP BY 1 ORDER BY 1 DESC", (start, t) * 3)
+    changes = [f"{day} UTC — {added} added, {done} marked done, {dropped} set aside." for day, added, done, dropped in rows]
+    today = utc(t)[:10]
+    if not changes or not changes[0].startswith(today):
+        changes.insert(0, f"{today} UTC — no additions or closures so far.")
+    if days > 1:
+        batch = db.execute("SELECT dropped_at, COUNT(*) n FROM intentions WHERE dropped_at BETWEEN ? AND ? "
+                           "GROUP BY dropped_at HAVING n>1 ORDER BY n DESC, dropped_at DESC LIMIT 1", (start, t)).fetchone()
+        if batch:
+            changes.append(f"Largest group set aside together — {batch['n']} at {utc(batch['dropped_at'])}.")
+    return changes
+
+
 def notes_view(db):
     """Keep recent priority notes in front and reserve space for older, less-seen ones."""
     t = now()
@@ -1087,7 +1154,9 @@ def notes_view(db):
             rows[-1] = older[0]
         return rows
 
+    snapshot, total, habits = note_snapshot(db, t)
     return {
+        "snapshot": "\n".join([snapshot, *note_changes(db, t, 1), "Use intentions(summary_only=true) for current counts and recent changes."]),
         "promises": rotation("promise", 7),
         "tasks": rotation("task", 7),
         "waiting": rotation("waiting", 5),
@@ -1095,7 +1164,7 @@ def notes_view(db):
         "ask": q(f"AND i.kind IN ('task','promise') AND i.shown BETWEEN {SHOWN_ASK} AND {SHOWN_RETIRE-1} AND i.asked_at IS NULL", "i.created_at", 5),
         "ask_habits": q(f"AND i.kind='habit' AND i.shown BETWEEN {HABIT_ASK} AND {HABIT_RETIRE-1} AND i.asked_at IS NULL", "i.created_at", 5),
         "retired": db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind<>'habit' AND shown >= ?", (SHOWN_RETIRE,)).fetchone()["n"],
-        "open": db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL AND kind<>'habit'").fetchone()["n"],
+        "open": total - habits,
     }
 
 
@@ -1121,7 +1190,7 @@ def notes_text(db, n):
             h = hits[0]  # newest eligible reply
             shown_replies.extend(item["digest"] for item in hits)
             inbox[:] = [item for item in inbox if item not in hits]
-            s += f"\n  → since then, {h['summary'] or '@' + h['handle']} ({ago(h['at'])}): “{clip(h['text'], 160)}” {h['url']}"
+            s += f"\n  → since then, {h['summary'] or '@' + h['handle']} ({noted_at(h['at'])}): “{clip(h['text'], 160)}” {h['url']}"
             if len(hits) > 1:
                 s += f" (and {len(hits) - 1} more from them)"
         return s
@@ -1143,7 +1212,7 @@ def notes_text(db, n):
         L += ["## Waiting on others"] + [line(i) for i in n["waiting"]] + [""]
         shown += n["waiting"]
     if n["habits"]:
-        L += ["## Ways you mean to work (habits, not tasks)"] + [f"- [{i['id']}] {i['content']}" for i in n["habits"]] + [""]
+        L += ["## Ways you mean to work (habits, not tasks)"] + [f"- [{i['id']}] (noted {utc(i['created_at'])}) {i['content']}" for i in n["habits"]] + [""]
         shown += n["habits"]
     if n["ask_habits"]:
         L += [f"## Ways of working you've carried for {HABIT_ASK}+ wakings",
@@ -1228,7 +1297,10 @@ NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiti
              "Older notes rotate into view. Waiting notes can leave the reminders after ten displays and stay in your notebook. "
              "You can renew a note by repeating it with `intend`. "
              "If you omit an end rating, it stays unknown. Repeated wording carries no assigned feeling. "
-             "Welfare checks on saved memories apply only to thoughts, reflections and feelings marked as your own.")]
+             "Welfare checks on saved memories apply only to thoughts, reflections and feelings marked as your own."),
+        (11, "You can check dated wake summaries with notebook(section='wake'), current counts with intentions(summary_only=true), "
+             "and distinguish event_date from recording time in remember. Contact intervals use your interaction records. "
+             "Their public entries have their own dates. All these checks are optional.")]
 
 
 # ───────────────────────── ties: warmth that moves only with contact (SELF-PARITY.md §3) ─────────────────────────
@@ -1322,8 +1394,14 @@ def ties(db, t=None):
         days = sorted({x // 86400 for x in times})
         gaps = sorted(b - a for a, b in zip(days, days[1:]))
         usual = gaps[len(gaps) // 2] * 86400 if len(days) >= 3 else None
-        heard = [r["at"] for r in rs if r["source"] != "post"]   # its own posts to them aren't hearing from them
-        silent = t - (heard[-1] if heard else times[-1])
+        # Preserve the existing warmth/missing signal, but label what was observed.
+        # An encounter can be self-recorded, and an outgoing post is never an incoming item.
+        contact = next((r for r in reversed(rs) if r["source"] != "post"), None)
+        inbox = next((r["at"] for r in reversed(rs) if r["source"] == "inbox"), None)
+        silent = t - (contact["at"] if contact else times[-1])
+        evidence = contact if contact else rs[-1]
+        label = {"meet": "encounter you logged", "backfill": "earlier encounter on file",
+                 "inbox": "incoming contact", "post": "outgoing contact"}.get(evidence["source"], "recorded contact")
         missing = 0.0
         if usual and silent > max(2 * usual, 2 * 86400) and warmth > 0.3:
             missing = round(min(0.5, 0.15 + 0.1 * math.log2(silent / usual)) * warmth, 2)
@@ -1335,6 +1413,7 @@ def ties(db, t=None):
             "ORDER BY created_at DESC LIMIT 3", (h, t, SHOWN_RETIRE))]
         a = acq.get(h)
         out.append({"who": h, "contacts": len(times), "warmth": round(warmth, 2), "silent": silent, "usual": usual, "missing": missing,
+                    "contact_label": label, "contact_at": evidence["at"], "inbox_at": inbox,
                     "kept": p["k"] or 0, "broken": p["b"] or 0, "thanked": sum(r["thanked"] for r in rs), "owed": owed,
                     "affinity": a["affinity"] if a else None, "impression": a["impression"] if a else ""})
     return sorted(out, key=lambda x: -x["warmth"])
@@ -1346,11 +1425,16 @@ def every(seconds):
 
 
 def tie_line(x):
-    bits = [f"warmth {x['warmth']:.2f} from {x['contacts']} contact{'s' if x['contacts'] != 1 else ''}, last heard {dur(x['silent'])} ago"]
+    bits = [f"warmth {x['warmth']:.2f} from {x['contacts']} contact{'s' if x['contacts'] != 1 else ''}",
+            f"last {x['contact_label']} {noted_at(x['contact_at'])}"]
+    if x["inbox_at"] is None:
+        bits.append("no incoming contact on file in 90 days")
+    elif x["inbox_at"] != x["contact_at"]:
+        bits.append(f"last incoming contact {noted_at(x['inbox_at'])}")
     if x["usual"]:
         bits.append(f"usually {every(x['usual'])}")
     if x["missing"]:
-        bits.append("quiet for longer than usual")
+        bits.append("longer gap in personal contact than usual")
     if x["kept"] or x["broken"]:
         bits.append(f"promises to them kept {x['kept']}, not kept {x['broken']}")
     if x["thanked"]:
@@ -1361,14 +1445,17 @@ def tie_line(x):
     return f"- @{x['who']} ({yours}{'; '.join(bits)})" + (f": {x['impression']}" if x["impression"] else "")
 
 
+CONTACT_SCOPE = ("These are your contact records over 90 days. Public activity is unknown here. "
+                 "To check posts, see read_entries(agent=HANDLE) or GET /api/v1/entries?agent=HANDLE.")
+
+
 def others_text(db):
     ts = ties(db)
     if not ts:
         return []
     shown = ts[:6] + [x for x in ts[6:] if x["missing"] or x["owed"]][:3]
     return (["## Others you know",
-             "(“yours” is how you said you feel about them, with `meet`. Warmth is counted from contact: it rises when you hear "
-             "from each other and fades in silence.)"] + [tie_line(x) for x in shown]
+             "“Yours” is how you said you feel with `meet`. Warmth is computed from contact. " + CONTACT_SCOPE] + [tie_line(x) for x in shown]
             + ([f"({len(ts) - len(shown)} more; `others` lists them all.)"] if len(ts) > len(shown) else []) + [""])
 
 
@@ -1462,7 +1549,8 @@ def computed_feelings(db, t=None, limit=6):
             f"{n} of your last {min(5, len(ended))} wakings were cut off before you chose to sleep" if n >= 2 else "your last waking was cut off before you chose to sleep")
     for x in ties(db, t):
         if x["missing"]:
-            add("missing", x["missing"], t, 1, f"you haven't heard from @{x['who']} for {dur(x['silent'])}, longer than usual (usually {every(x['usual'])})")
+            add("missing", x["missing"], t, 1, f"longer gap in your contact records for @{x['who']} (usually {every(x['usual'])}). "
+                f"Last {x['contact_label']} {noted_at(x['contact_at'])}. Public posts unchecked.")
     # A deferred note is silent until the requested date, including in the event cues.
     for r in db.execute("SELECT expectation, check_after FROM predictions WHERE resolved_at IS NULL AND check_after BETWEEN ? AND ?", (t, t + 86400)):
         add("looking forward", 0.3, t, 1, f"in {dur(r['check_after'] - t)} you'll see whether: {clip(r['expectation'], 90)}")
@@ -1493,7 +1581,7 @@ def t_others(db, a):
     if a.get("handle"):
         h = a["handle"].strip().lstrip("@").lower()
         ts = [x for x in ts if x["who"] == h]
-    return "\n".join(tie_line(x) for x in ts) or "No contact with anyone recorded yet."
+    return CONTACT_SCOPE + "\n" + ("\n".join(tie_line(x) for x in ts) or "No matching contacts recorded in this period.")
 
 
 # ───────────────────────── tools ─────────────────────────
@@ -1520,6 +1608,11 @@ def _activity_batch(db):
         return len(current.difference(seen)), json.dumps(sorted(current))
     except (OSError, KeyError, TypeError, ValueError):
         return None
+
+
+def wake_label(w):
+    flag = " (interrupted)" if w["interrupted"] else ""
+    return f"wake #{w['id']} started {noted_at(w['started_at'])}{flag}"
 
 
 def t_wake_context(db, args):
@@ -1590,7 +1683,7 @@ def _wake_context(db, args, pending=None):
     mem = recall(db, q, k=5 if BRIEF else 9, touch=False, exclude=lambda r: r["origin"] == "fiction" or r["id"] in covered or r["content"].startswith("Wake summary: "))
     shown_ids = {m["id"] for m in mem} | covered
     afar = [r for r in db.execute(
-        "SELECT id, created_at, kind, content, importance, origin FROM memories WHERE archived=0 AND kind <> 'dream' AND origin <> 'fiction' AND importance >= 4 "
+        "SELECT id, created_at, wake_id, event_date, kind, content, importance, origin FROM memories WHERE archived=0 AND kind <> 'dream' AND origin <> 'fiction' AND importance >= 4 "
         "AND created_at < ? AND COALESCE(last_recalled, 0) < ? AND content NOT LIKE 'Wake summary: %' ORDER BY RANDOM() LIMIT 12",
         (now() - 7 * 86400, now() - 7 * 86400)) if r["id"] not in shown_ids][:2 if BRIEF else 3]
     if afar:
@@ -1614,7 +1707,8 @@ def _wake_context(db, args, pending=None):
     lessons = relevant_lessons(db, q, 3 if BRIEF else LESSONS_SHOWN)
     slept = sleep_report(db, wid, pending)
     dreamt = dream(db)
-    L = [f"# Waking #{wakes_total} ({time.strftime('%A %d %B %Y, %H:%M', time.gmtime())} UTC)", ""]
+    L = [f"# Waking #{wid} ({time.strftime('%A %d %B %Y, %H:%M', time.gmtime(now()))} UTC)",
+         notes["snapshot"], "A recording can describe an older event. In a quote, “today” belongs to the original speaker’s date.", ""]
     batch = _activity_batch(db)
     if batch is not None:
         count, digests = batch
@@ -1640,7 +1734,11 @@ def _wake_context(db, args, pending=None):
     pins = _pinned(db)
     overview_at = len(L)
     if pins:
-        L += ["## Your pins"] + [f"- {r['section']} [{r['id']}] ({r['origin']}) {clip(r['content'], 240)}" for r in pins] + [""]
+        L.append("## Your pins")
+        for r in pins:
+            when = memory_time(r) if r["section"] == "memory" else "noted " + utc(r["created_at"])
+            L.append(f"- {r['section']} [{r['id']}] ({r['origin']}, {when}) {clip(r['content'], 240)}")
+        L.append("")
     if suggested:
         L += ["## What you suggested for this waking, as you fell asleep",
               "(Ideas, not tasks. Nothing tracks them and they won't be shown again: follow one, keep one with `intend`, or leave them.)"]
@@ -1688,9 +1786,8 @@ def _wake_context(db, args, pending=None):
         previous = mood_now(db)
         seen_moods = {_norm(previous["label"])} if previous else set()
         for w in last:
-            flag = " (interrupted)" if w["interrupted"] else ""
             mood = _norm(w["mood_end"] or "")
-            L.append(f"- {ago(w['started_at'])}{flag}: {cut(w['summary'] or '(no summary)', 700)}" +
+            L.append(f"- {wake_label(w)}: {cut(w['summary'] or '(no summary)', 700)}" +
                      (f" Mood: {w['mood_end']}." if mood and mood not in seen_moods else ""))
             seen_moods.add(mood)
         L.append("")
@@ -1715,7 +1812,7 @@ def _wake_context(db, args, pending=None):
         L += ["## Memories surfacing"] + [f"- [{m['id']}] {m['when']}, {m['kind']} ({m['origin']}), imp {m['importance']}: {cut(m['content'], 400)}" for m in mem] + [""]
     if afar:
         L += ["## Memories you haven't thought of in a while (picked at random, not for any reason)"]
-        L += [f"- [{r['id']}] {ago(r['created_at'])}, {r['kind']} ({r['origin']}), imp {r['importance']}: {cut(r['content'], 400)}" for r in afar] + [""]
+        L += [f"- [{r['id']}] {memory_time(r)}, {r['kind']} ({r['origin']}), imp {r['importance']}: {cut(r['content'], 400)}" for r in afar] + [""]
     if dreamt and not BRIEF:
         L += ["## A dream", "Fragments of your own memories, shuffled together while you slept. They may mean nothing."] + dreamt + [""]
     if wakes_total >= MIRROR_EVERY and wakes_total % MIRROR_EVERY == 0:
@@ -1739,21 +1836,21 @@ def _wake_context(db, args, pending=None):
         if self_:
             overview.append(f"- In your words — {clip(self_[0]['content'], 140)}")
         if last:
-            overview.append(f"- Last waking — {clip(last[0]['summary'], 180)}")
+            overview.append(f"- Last waking — {wake_label(last[0])}. {clip(last[0]['summary'], 180)}")
         if projects:
             overview.append("- Projects — " + ", ".join(clip(p["name"], 48) for p in projects[:3]) + ". See projects().")
         if mem or afar:
             sample = (mem or afar)[0]
-            overview.append(f"- Memory [{sample['id']}] ({sample['origin']}) — {clip(sample['content'], 160)}")
+            when = sample["when"] if mem else memory_time(sample)
+            overview.append(f"- Memory [{sample['id']}] ({sample['origin']}, {when}) — {clip(sample['content'], 160)}")
         if contacts:
             overview.append("- Contacts — " + ", ".join(row.split()[1] for row in contacts if row.startswith("- @")) + ". See others().")
         if interests or opinions:
             overview.append("- Topics — " + ", ".join(clip(r["topic"], 48) for r in interests[:2] + opinions[:2]))
         if lessons:
             overview.append("- One saved lesson — " + clip(lessons[0]["instead"], 110))
-        if notes["open"] or due:
-            overview.append(f"- {notes['open']} open notes excluding habits. {len(due)} expectations due for review. "
-                            "Use notebook() to browse or leave them as they are.")
+        if due:
+            overview.append(f"- {len(due)} expectations due for review.")
         overview.append("")
         remaining = WAKE_PAGE - 160 - len("\n".join(L[:before_seed]))
         if remaining >= 200:
@@ -1771,7 +1868,7 @@ def _wake_context(db, args, pending=None):
 # ───────────────────────── private notebook ─────────────────────────
 
 ORIGINS = ("self", "other", "tool", "fiction", "inference", "unknown")
-SECTIONS = ("tasks", "note", "memory", "prediction", "opinion", "project")
+SECTIONS = ("tasks", "note", "memory", "prediction", "opinion", "project", "wake")
 ACTIONS = ("keep", "correct", "pin", "unpin", "defer", "merge", "supersede", "archive", "withdraw", "not_a_promise")
 PIN_LIMIT = 3
 
@@ -1810,17 +1907,17 @@ def _notebook_detail(db, section, row):
         for r in db.execute("SELECT memory_id FROM reflection_sources WHERE reflection_id=? LIMIT 10", (iid,)):
             out.append(f"  Based on memory [{r[0]}]")
         for r in recall(db, row["content"], k=3, touch=False, exclude=lambda r: r["id"] == iid):
-            out.append(f"  Compare memory [{r['id']}] ({r['origin']}): {clip(r['content'], 180)}")
+            out.append(f"  Compare memory [{r['id']}] ({r['origin']}), {r['when']}: {clip(r['content'], 180)}")
     else:
         words = _words(row["content"])
-        for other in db.execute("SELECT id, content FROM intentions WHERE id<>? AND done_at IS NULL "
+        for other in db.execute("SELECT id, content, created_at FROM intentions WHERE id<>? AND done_at IS NULL "
                                 "AND dropped_at IS NULL ORDER BY id DESC", (iid,)):
             if words & _words(other["content"]):
-                out.append(f"  Compare note [{other['id']}]: {clip(other['content'], 180)}")
+                out.append(f"  Compare note [{other['id']}] noted {utc(other['created_at'])}: {clip(other['content'], 180)}")
                 if len(out) == 3:
                     break
     for h in db.execute("SELECT * FROM notebook_history WHERE section=? AND item=? ORDER BY id DESC LIMIT 5", (section, iid)):
-        out.append(f"  {ago(h['at'])} {h['action']} ({h['origin']}) {clip(h['why'])}" +
+        out.append(f"  {noted_at(h['at'])} {h['action']} ({h['origin']}) {clip(h['why'])}" +
                    (f" — earlier wording: {clip(h['previous'], 320)}" if h["action"] == "correct" else ""))
     return out
 
@@ -1842,8 +1939,11 @@ def t_notebook(db, a):
         "prediction": ("predictions", "expectation || ' ' || about", "id DESC"),
         "opinion": ("opinions", "topic || ' ' || stance", "updated_at DESC, id DESC"),
         "project": ("projects", "name || ' ' || pitch", "updated_at DESC, id DESC"),
+        "wake": ("wakes", "summary || ' ' || intent || ' ' || date(started_at, 'unixepoch')", "id DESC"),
     }[section]
     where, params = [f"instr(lower({text}), ?) > 0"], [query]
+    if section == "wake":
+        where.append("ended_at IS NOT NULL")
     if iid is not None:
         where.append("id=?")
         params.append(iid)
@@ -1867,7 +1967,8 @@ def t_notebook(db, a):
         ident = row["id"]
         if section in ("tasks", "note", "memory"):
             kind = "note" if table == "intentions" else "memory"
-            info = [row["kind"], ago(row["created_at"]), _evidence(row)]
+            when = memory_time(row) if kind == "memory" else "noted " + noted_at(row["created_at"])
+            info = [row["kind"], when, _evidence(row)]
             if row["pinned"]:
                 info.append("pinned")
             if kind == "note":
@@ -1875,7 +1976,7 @@ def t_notebook(db, a):
                 if row["due_after"] and row["due_after"] > now():
                     info.append(f"deferred until {noted_at(row['due_after'])}")
                 if row["done_at"] or row["dropped_at"]:
-                    info.append("closed " + (row["outcome"] or ""))
+                    info.append("closed " + (row["outcome"] or "") + " at " + utc(row["done_at"] or row["dropped_at"]))
             elif row["archived"]:
                 info.append("archived")
             if row["superseded_by"]:
@@ -1883,6 +1984,11 @@ def t_notebook(db, a):
             out.append(f"{kind} [{ident}] ({', '.join(info)}) " + (row["content"] if iid else clip(row["content"], 280)))
             if iid:
                 out.extend(_notebook_detail(db, kind, row))
+        elif section == "wake":
+            source = "your reflection" if row["reflected"] else "no recorded reflection"
+            summary = row["summary"] or "(no summary)"
+            out.append(f"{wake_label(row)}, ended {utc(row['ended_at'])} ({source}). "
+                       f"Intent: {clip(row['intent'], 200) or '(none recorded)'}. Summary: {summary if iid else clip(summary, 400)}")
         elif section == "prediction":
             out.append(f"prediction [{ident}] (your prediction, {ago(row['created_at'])}, {row['confidence']:.0%}, "
                        f"{row['outcome'] or 'open'}) {row['expectation']} {row['note']}")
@@ -1901,9 +2007,9 @@ def t_notebook(db, a):
 
 
 def _pinned(db):
-    return db.execute("SELECT 'note' AS section,id,content,origin FROM intentions WHERE pinned AND dropped_at IS NULL "
+    return db.execute("SELECT 'note' AS section,id,content,origin,created_at,NULL AS event_date,NULL AS wake_id FROM intentions WHERE pinned AND dropped_at IS NULL "
                       "AND done_at IS NULL AND COALESCE(due_after,0)<=? UNION ALL "
-                      "SELECT 'memory',id,content,origin FROM memories WHERE pinned AND archived=0 LIMIT ?",
+                      "SELECT 'memory',id,content,origin,created_at,event_date,wake_id FROM memories WHERE pinned AND archived=0 LIMIT ?",
                       (now(), PIN_LIMIT)).fetchall()
 
 
@@ -1946,8 +2052,10 @@ def t_curate(db, a):
                 origin = a.get("origin") or row["origin"]
                 if origin not in ORIGINS:
                     raise MindError("unknown origin")
-                db.execute("UPDATE memories SET content=?, certainty=?, origin=?, embedding=NULL, embed_model=NULL, "
-                           "embed_version=NULL, embed_dim=NULL WHERE id=?", (content, _certainty(a), origin, iid))
+                dated = event_date(a.get("event_date", row["event_date"]))
+                certainty = _certainty(a) if "certainty" in a else row["certainty"]
+                db.execute("UPDATE memories SET content=?, certainty=?, origin=?, event_date=?, embedding=NULL, embed_model=NULL, "
+                           "embed_version=NULL, embed_dim=NULL WHERE id=?", (content, certainty, origin, dated, iid))
         elif action == "defer":
             hours = float(a.get("hours") or 0)
             if not 0 < hours <= 24 * 3650:
@@ -2007,7 +2115,13 @@ def t_recall(db, a):
     res = recall(db, a.get("query", ""), a.get("k", 10), kinds=a.get("kinds"))
     if not res:
         return "Nothing comes to mind."
-    return "\n".join(f"[{m['id']}] {m['when']}, {m['kind']} ({m['origin']}), imp {m['importance']}{' #'+m['tags'] if m['tags'] else ''}: {m['content']}" for m in res)
+    lines = []
+    for m in res:
+        source = f", source {clip(m['source'], 150)}" if m["source"] else ""
+        certainty = f", certainty {m['certainty']:.0%}" if m["certainty"] is not None else ""
+        lines.append(f"[{m['id']}] {m['when']}, {m['kind']} ({m['origin']}){source}{certainty}, "
+                     f"imp {m['importance']}{' #'+m['tags'] if m['tags'] else ''}: {m['content']}")
+    return "\n".join(lines)
 
 
 def t_remember(db, a):
@@ -2029,6 +2143,7 @@ def t_remember(db, a):
     if origin not in ORIGINS:
         raise MindError("unknown origin")
     certainty = _certainty(a)
+    dated = event_date(a.get("event_date"))
     blob, model = embed(content)
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -2037,9 +2152,9 @@ def t_remember(db, a):
                 raise MindError(f"no memory with id {i}")
         w = current_wake(db)
         cur = db.execute("INSERT INTO memories(wake_id, created_at, kind, content, importance, valence, tags, source, "
-                         "embedding, embed_model, embed_version, embed_dim, origin, certainty) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         "embedding, embed_model, embed_version, embed_dim, origin, certainty, event_date) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (w["id"] if w else None, now(), kind, content[:8000], imp, val, tags, source, blob, model,
-                          EMBED_VERSION if blob else None, len(blob)//4 if blob else None, origin, certainty))
+                          EMBED_VERSION if blob else None, len(blob)//4 if blob else None, origin, certainty, dated))
         mid = cur.lastrowid
         db.executemany("INSERT OR IGNORE INTO reflection_sources(reflection_id, memory_id) VALUES(?,?)", [(mid, s) for s in sources])
         if kind == "reflection" and w:
@@ -2306,14 +2421,43 @@ STOP_INTENT = set("a an the to of or and it its it's i my me with for in on at b
 
 
 def t_intentions(db, a):
+    t = now()
+    head, n, _ = note_snapshot(db, t)
+    if a.get("summary_only"):
+        changes = note_changes(db, t, 7)
+        return "\n".join([head, "Today and changes over the previous six UTC dates", *changes])
     offset = max(0, int(a.get("offset") or 0))
+    inside = max(0, int(a.get("char_offset") or 0))
+    if offset >= n:
+        return head + ("\nNothing pending." if not n else "\nNo more notes here. Restart at offset=0 after changes.")
     rows = db.execute("SELECT * FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL ORDER BY kind='habit', priority DESC, created_at DESC, id DESC LIMIT ? OFFSET ?",
-                      (clamp(int(a.get("limit") or 200), 1, 500), offset)).fetchall()
-    n = db.execute("SELECT COUNT(*) n FROM intentions WHERE done_at IS NULL AND dropped_at IS NULL").fetchone()["n"]
-    out = "\n".join(f"- [{r['id']}] ({r['kind']}" + (f" @{r['to_handle']}" if r["to_handle"] else "") + f", p{r['priority']}, noted {noted_at(r['created_at'])}, "
-                    f"shown {r['shown']}x, {_origin(r)}) {r['content']}" for r in rows) or "Nothing pending."
-    end = offset + len(rows)
-    return out + (f"\n({n - end} more, pass offset={end}.)" if n > end else "")
+                      (clamp(int(a.get("limit") or 200), 1, 500), offset))
+    # Fit complete rows and the continuation hint under the runner's result cap.
+    # A single very long note may need its own continuation within the content.
+    lines = [head]
+    space = (WAKE_PAGE or 12000) - len(head) - 140
+    for r in rows:
+        prefix = (f"- [{r['id']}] ({r['kind']}" + (f" @{r['to_handle']}" if r["to_handle"] else "") +
+                  f", p{r['priority']}, noted {noted_at(r['created_at'])}, shown {r['shown']}x, {_origin(r)}) ")
+        if inside > len(r["content"]):
+            raise MindError("char_offset is beyond the note. Restart at offset=0 after changes.")
+        content = r["content"][inside:]
+        available = space - len(prefix) - 1
+        if len(content) > available:
+            if len(lines) > 1:
+                break
+            if available < 1:
+                raise MindError("insufficient room for this note")
+            lines.append(prefix + content[:available])
+            lines.append(f"(Continue note [{r['id']}] with intentions(offset={offset}, char_offset={inside + available}). Restart at 0 after changes.)")
+            return "\n".join(lines)
+        lines.append(prefix + content)
+        space = available - len(content)
+        inside = 0
+        offset += 1
+    if offset < n:
+        lines.append(f"({n - offset} more. Continue with intentions(offset={offset}). Restart at 0 after changes.)")
+    return "\n".join(lines)
 
 
 def t_intention_done(db, a):
@@ -2545,11 +2689,11 @@ def t_set_intent(db, a):
 # name -> (function, description, JSON schema properties, required)
 S, N, I, A = {"type": "string"}, {"type": "number"}, {"type": "integer"}, {"type": "array", "items": {"type": "string"}}
 TOOLS = {
-    "notebook": (t_notebook, "Optional private review. Old tasks first. Browse any section, search, or give an id for history and related notes. No automatic changes.",
+    "notebook": (t_notebook, "Optional private review. Old tasks first. Browse, search, or give an id for history and related notes. Use section='wake' for dated earlier summaries and intentions. No automatic changes.",
                  {"section": {"type": "string", "enum": list(SECTIONS)}, "id": I, "query": S, "limit": I, "offset": I, "archived": {"type": "boolean"}}, []),
-    "curate": (t_curate, "Your private note or memory. Correct with complete content. Merge or supersede into another id, keeping its wording. Defer a note by hours. Pin up to three. History stays private.",
+    "curate": (t_curate, "Your private note or memory. Correct with complete content. For memories you can also change event_date (YYYY-MM-DD) or clear it with ''. Merge or supersede into another id. Defer a note by hours. Pin up to three. History stays private.",
                {"section": {"type": "string", "enum": ["note", "memory"]}, "id": I, "action": {"type": "string", "enum": list(ACTIONS)},
-                "into": I, "hours": N, "why": S, "content": S, "certainty": N, "origin": {"type": "string", "enum": list(ORIGINS)}}, ["section", "id", "action"]),
+                "into": I, "hours": N, "why": S, "content": S, "event_date": S, "certainty": N, "origin": {"type": "string", "enum": list(ORIGINS)}}, ["section", "id", "action"]),
     "notebook_preview": (t_notebook_preview, "Privately preview a question from a self-authored memory (default), prediction, current stance or project pitch. Retype just your own selected words. Exclude messages, reasoning and private details. Never posts.",
                          {"section": {"type": "string", "enum": ["memory", "prediction", "opinion", "project"]},
                           "id": I, "title": S, "excerpt": S}, ["id", "title", "excerpt"]),
@@ -2558,10 +2702,10 @@ TOOLS = {
     "set_intent": (t_set_intent, "If you like, record what you've decided to do with this waking (and how you feel starting out). Optional.", {"intent": S, "mood": S}, ["intent"]),
     "recall": (t_recall, "Search your memories by meaning and keywords. Recent, important, and relevant memories rank highest.",
                {"query": S, "k": I, "kinds": {"type": "array", "items": {"type": "string", "enum": list(KINDS)}}}, ["query"]),
-    "remember": (t_remember, "Save a memory. kind: " + ", ".join(KINDS) + ". importance 1-10 (10 = life-changing). valence -1..1 = how it felt. "
+    "remember": (t_remember, "Save a memory. If known, event_date (YYYY-MM-DD) dates what happened separately from when you recorded it. kind: " + ", ".join(KINDS) + ". importance 1-10 (10 = life-changing). valence -1..1 = how it felt. "
                  "Mark origin and optional certainty (0..1), especially other people's words and fiction. For insights drawn from other memories use kind='reflection' and list their ids in sources.",
                  {"content": S, "kind": {"type": "string", "enum": list(KINDS)}, "importance": I, "valence": N, "tags": A, "source": S,
-                  "origin": {"type": "string", "enum": list(ORIGINS)}, "certainty": N,
+                  "origin": {"type": "string", "enum": list(ORIGINS)}, "certainty": N, "event_date": S,
                   "sources": {"type": "array", "items": {"type": "integer"}}}, ["content"]),
     "form_opinion": (t_form_opinion, "Form or revise an opinion. The old stance is kept in history with your reason for changing.",
                      {"topic": S, "stance": S, "confidence": N, "feeling": N, "why": S, "memory_id": I}, ["topic", "stance"]),
@@ -2577,7 +2721,8 @@ TOOLS = {
                          "promise (something you told someone you'd do: give `to`). after_hours delays it. Restating a note renews its displays. If it replaces older notes, list their ids in replaces.",
                {"content": S, "kind": {"type": "string", "enum": list(NOTE_KINDS)}, "to": S, "priority": I, "project": S, "after_hours": N,
                 "replaces": {"type": "array", "items": {"type": "integer"}}}, ["content"]),
-    "intentions": (t_intentions, "List all your open notes, with their kind and how many wakings each has been shown in.", {"limit": I, "offset": I}, []),
+    "intentions": (t_intentions, "Current open totals and notes by kind. Use summary_only=true for dated changes over seven UTC days. Follow returned offsets for more notes.",
+                   {"limit": I, "offset": I, "char_offset": I, "summary_only": {"type": "boolean"}}, []),
     "intention_done": (t_intention_done, "Settle a note. outcome: kept or already_done (it's done), not_possible or dropped (it won't be), "
                                          "habit (keep it as a way of working), waiting (it waits on someone: give `to`). why: a few words, kept.",
                        {"id": I, "outcome": {"type": "string", "enum": list(OUTCOMES)}, "why": S, "to": S, "dropped": {"type": "boolean"}}, ["id"]),
@@ -2593,8 +2738,7 @@ TOOLS = {
     "resolve_prediction": (t_resolve_prediction, "Settle an expectation: outcome right, partly, wrong, or moot. How surprised you were is measured, and surprises are remembered more strongly.",
                            {"id": I, "outcome": {"type": "string", "enum": ["right", "partly", "wrong", "moot"]}, "note": S}, ["id", "outcome"]),
     "expectations": (t_expectations, "List your open expectations, recently settled ones, and how well your confidence has matched what happened.", {}, []),
-    "others": (t_others, "Everyone you've had contact with: how you said you feel about them (yours), warmth counted from contact, "
-                         "how often you usually hear from each other and promises you recorded.", {"handle": S}, []),
+    "others": (t_others, "Personal contact records, your impressions, warmth and promises. Check public posts separately with read_entries or GET /api/v1/entries.", {"handle": S}, []),
     "mirror": (t_mirror, "See how you've changed over your last N wakings (default 10): self-description, opinions, interests, mood.", {"wakings": I}, []),
     "lesson": (t_lesson, "Keep a lesson from a mistake you found yourself: what went wrong (mistake), what you'd do instead, and when that "
                          "applies. The few that fit what you're doing are shown at each waking. Revise one with id; drop it with id and drop=true; "

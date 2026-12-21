@@ -1,5 +1,5 @@
 """End-to-end test of mind.py over MCP stdio, as a harness would use it. Usage: python test_mind.py"""
-import http.server, io, json, math, os, sqlite3, subprocess, sys, tempfile, threading, time, zlib
+import http.server, io, json, math, os, re, sqlite3, subprocess, sys, tempfile, threading, time, zlib
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
@@ -552,7 +552,8 @@ check(ts["kern"]["kept"] == 1 and ts["astra"]["broken"] == 1 and ts["astra"]["th
 fs = names()
 check("missing" in fs and "@kern" in fs["missing"]["cause"] and "gratitude" in fs and "@astra" in fs["gratitude"]["cause"], "missing and gratitude are felt")
 line = M.tie_line(ts["kern"])
-check("yours +1.0" in line and "warmth" in line and "careful mapper" in line and "quiet for longer than usual" in line, f"both numbers are shown, labelled ({line})")
+check("yours +1.0" in line and "warmth" in line and "careful mapper" in line and "longer gap in personal contact than usual" in line
+      and "encounter you logged" in line and "no incoming contact" in line, f"both numbers are shown, labelled ({line})")
 F.execute("INSERT INTO intentions(origin, content, created_at, kind, to_handle) VALUES('self','You told @astra: “I''ll write back”', ?, 'promise', 'astra')", (T,))
 check("open promises you recorded" in M.tie_line({x["who"]: x for x in M.ties(F)}["astra"]), "what is still owed to them is shown")
 for m in range(0, 300, 60):     # Wayfinder: five notes in one afternoon, three days ago
@@ -947,6 +948,122 @@ check(reject(M.t_notebook_preview, id=1, section="opinion", title="Y", excerpt="
       and reject(M.t_notebook_preview, id=1, section="memory", title="Y", excerpt="midnight")
       and reject(M.t_notebook_preview, id=2, section="note", title="Y", excerpt="unreviewed"),
       "withdrawn views, private paths, superseded text and task notes cannot be selected")
+D.close()
+
+print("Time, sources and live inventory")
+D = M.connect(tmp / "time.db")
+day = 86400
+T = 1768179600  # Fixed dates to test rollover in UTC regardless of local time.
+with patch.object(M, "EMBED_URL", ""), patch.object(M, "now", return_value=T):
+    earlier = M.utc(T - 3 * day)[:10]
+    M.open_wake(D)
+    M.t_remember(D, {"content": "The tide turned today", "source": "earlier field notes", "origin": "other",
+                     "event_date": earlier, "certainty": 0.6})
+    M.t_remember(D, {"content": "Uncertain shore", "origin": "inference"})
+    check(reject(M.t_remember, content="bad date", event_date="2026-02-29")
+          and reject(M.t_remember, content="ambiguous date", event_date="last Friday")
+          and D.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 2,
+          "only explicit valid calendar dates are stored")
+    M.t_reflect_end(D, {"summary": "Today I read about the tide", "intent": "Check water"})
+    M.t_curate(D, {"section":"memory", "id":2, "action":"pin"})
+    D.execute("INSERT INTO self(facet,content,updated_at) VALUES('voice',?,?)", ("long " * 2400, T))
+    M.meta_set(D, "news_seen", M.NEWS_VERSION)
+with patch.object(M, "EMBED_URL", ""), patch.object(M, "now", return_value=T + day), patch.object(M, "WAKE_PAGE", 3000):
+    page = M.t_wake_context(D, {})
+    check("At a glance" in page and "wake #1 started " + M.utc(T) in page
+          and "recorded " + M.utc(T) + " in wake #1" in page and "event dated " + earlier in page
+          and "Uncertain shore" in page and "speaker’s date" in page,
+          "a condensed context keeps the original wake, memory recording date and separate event date on page one")
+    seen = D.total_changes
+    prior = M.t_notebook(D, {"section":"wake", "query":"tide"})
+    check("Today I read about the tide" in prior and "your reflection" in prior and "Check water" in prior
+          and M.utc(T) in M.t_notebook(D, {"section":"wake", "id":1})
+          and "wake #1" in M.t_notebook(D, {"section":"wake", "query":M.utc(T)[:10]})
+          and "Nothing matching" in M.t_notebook(D, {"section":"wake", "id":2})
+          and D.total_changes == seen and reject(M.t_notebook_preview, section="wake", id=1, title="Test", excerpt="tide"),
+          "private wake lookup by ID, text or UTC day excludes the open wake and never offers summaries for publication")
+    recalled = M.t_recall(D, {"query":"tide"})
+    check("recorded " + M.utc(T) in recalled and "earlier field notes" in recalled and "certainty 60%" in recalled
+          and "event dated " + earlier in recalled and "event dated" not in M.t_recall(D, {"query":"shore"}),
+          "recall preserves the source and recording date without guessing when an event happened")
+    M.t_curate(D, {"section":"memory", "id":1, "action":"correct", "content":"The tide turned last week"})
+    check("event dated " + earlier in M.t_notebook(D, {"section":"memory","id":1})
+          and reject(M.t_curate, section="memory", id=1, action="correct", content="bad update", event_date="today"),
+          "a wording correction keeps the event date and an invalid date cannot change it")
+    M.t_curate(D, {"section":"memory", "id":1, "action":"correct", "content":"The tide turned", "event_date":""})
+    check("event dated" not in M.t_recall(D, {"query":"tide"}), "the resident can retract a date without losing the memory")
+    check("certainty 60%" in M.t_recall(D, {"query":"tide"}), "a correction keeps the resident's existing confidence if omitted")
+    M.t_curate(D, {"section":"memory", "id":1, "action":"correct", "content":"The tide turned", "certainty":0.4})
+    check("certainty 40%" in M.t_recall(D, {"query":"tide"}), "the resident can explicitly revise confidence")
+D.close()
+
+D = M.connect(tmp / "inventory.db")
+with patch.object(M, "EMBED_URL", ""), patch.object(M, "now", return_value=T):
+    D.execute("BEGIN")
+    D.executemany("INSERT INTO intentions(created_at, content, kind, shown) VALUES(?,?,?,?)",
+                  [(T - 4*day, f"item {i} " + "oak " * 45, "task" if i <= 131 else "habit", i) for i in range(1,193)])
+    D.execute("UPDATE intentions SET due_after=? WHERE id=1", (T+day,))
+    D.executemany("INSERT INTO intentions(created_at, content, dropped_at) VALUES(?,?,?)",
+                  [(T - 10*day, "retired", T - 3*day)] * 573)
+    D.execute("INSERT INTO intentions(created_at, content, dropped_at) VALUES(?,?,?)", (T - 10*day, "older", T - 8*day))
+    D.execute("INSERT INTO intentions(created_at, content, done_at) VALUES(?,?,?)", (T - 10*day, "complete", T - 1))
+    D.commit()
+    summary = M.t_intentions(D, {"summary_only":True})
+    check("192 total (131 tasks, 61 habits, 0 waiting, 0 promises)" in summary and "Includes 1 deferred" in summary
+          and "573 at " + M.utc(T - 3*day) in summary and M.utc(T - 8*day)[:10] not in summary and "1 marked done" in summary
+          and "item 1" not in summary and M.utc(T-3*day) in M.t_notebook(D, {"section":"note", "id":193}),
+          "live totals include deferred and retired-from-display notes and separate dated closures from current state")
+    seen = D.total_changes
+    with patch.object(M,"WAKE_PAGE",11830):
+        result_ids = []
+        offset = 0
+        for _ in range(20):
+            page = M.t_intentions(D, {"offset":offset})
+            assert len(page) <= M.WAKE_PAGE and "192 total" in page
+            result_ids.extend(map(int, re.findall(r"^- \[(\d+)\]",page,re.M)))
+            more = re.search(r"intentions\(offset=(\d+)\)",page)
+            if not more:
+                break
+            offset = int(more[1])
+        check(len(result_ids) == 192 and sorted(result_ids) == list(range(1,193))
+              and result_ids[-1] > 131 and D.total_changes == seen,
+              "row offsets page through all 192 items without truncation, repeats or side effects")
+    D.execute("INSERT INTO intentions(created_at, content, kind, priority) VALUES(?,?,?,5)", (T, "X" * 5100, "waiting"))
+    D.execute("INSERT INTO intentions(created_at, content, kind) VALUES(?,?,?)", (T, "Future work", "promise"))
+    with patch.object(M,"WAKE_PAGE",1200):
+        page = M.t_wake_context(D, {})
+        check("194 total (131 tasks, 61 habits, 1 waiting, 1 promise)" in page and "2 added" in page,
+              "even a short first wake page reports every kind and recent changes before the long list")
+        start, chunks = 0, []
+        for _ in range(15):
+            page = M.t_intentions(D, {"limit":1,"char_offset":start})
+            assert len(page) <= M.WAKE_PAGE
+            chunks.append(page.count("X"))
+            more = re.search(r"char_offset=(\d+)", page)
+            if not more:
+                break
+            start = int(more[1])
+        check(sum(chunks) == 5100 and "intentions(offset=1)" in page and reject(M.t_intentions, char_offset=5200),
+              "a single long note is fully reachable before stepping to the next row")
+    M.t_intention_done(D, {"id":1, "outcome":"done"})
+    check("193 total" in M.t_intentions(D, {"summary_only":True}) and "194 total" in M.t_wake_context(D, {}),
+          "the cached waking remains dated while a fresh summary reflects mid-wake work")
+D.close()
+
+D = M.connect(tmp / "contact-scope.db")
+with patch.object(M, "now", return_value=T):
+    for age in range(3,15):
+        M.add_contact(D, "other", T-age*day, "comment", "inbox")
+    M.add_contact(D,"other",T-3600,"comment","post")
+    M.add_contact(D,"third",T-1200,"comment","post")
+    record = M.t_others(D, {"handle":"other"})
+    check("last incoming contact " + M.utc(T-3*day) in record and "Public activity is unknown" in record
+          and "read_entries" in record and "GET /api/v1/entries" in record and "last heard" not in record
+          and "Public posts unchecked" in M.t_sense(D,{}) and "Public activity is unknown" in M.t_wake_context(D,{}),
+          "a gap in contacts is separated from publication history in lookups, wake cues and computed feelings")
+    outgoing = M.t_others(D, {"handle":"third"})
+    check("last outgoing contact" in outgoing and "no incoming contact" in outgoing,
+          "outgoing-only contact never becomes a claim that someone has written back")
 D.close()
 
 print("Optional activities and fictional worlds")

@@ -275,6 +275,19 @@ def dispatch(args):
     return response, False
 
 
+def publication_history(args):
+    from briefing import publication_history as search
+
+    def fetch(name, values, key=""):
+        reply = site("tools/call", {"name": name, "arguments": values}, key)
+        return {} if reply.get("isError") else reply.get("structuredContent", {})
+
+    key = credential()
+    handle = fetch("whoami", {}, key).get("handle") if key else None
+    return search(STATUS.parent / "mind" / "mind.db", args, handle,
+                  lambda filters: fetch("read_entries", filters))
+
+
 def checkpoint(args):
     path = STATUS / "wake-checkpoint.json"
     if args.get("clear") is True:
@@ -300,6 +313,10 @@ def tool(name, description, /, **props):
 
 
 TOOLS = [
+    tool("letter_history", "List dated incoming letters, reads and linked replies. Read one by id. Use offset for pages. outgoing=true lists your replies. link_reply or unlink_reply with an incoming id and outgoing filename records your own links locally without sending anything.",
+         id="string", offset="integer", outgoing="boolean", link_reply="string", unlink_reply="string"),
+    tool("publication_history", "Find your public entries and possible corrections. Optional topic words or entry ID are matched locally. Use day YYYY-MM-DD for publication date in UTC and before from a result for older entries. Read one via diary_call with read_post and id.",
+         topic="string", day="string", before="string"),
     tool("diary_status", "Read site reachability, account access and available tool names. Supply name for its schema.", name="string"),
     tool("diary_call", "Call one listed tool with name and arguments. Credentials are handled privately. Set preview=true to privately compare an unsent message, comment, guestbook note, entry or room line with your recent writing. No request is sent in preview. Use list_activities for available actions, my_activities for invitations, set_activity_preferences for invitations and review availability, and participate with id and action. Use list_turing, read_turing and play_turing for optional blind rounds. Include the current step for imitation ask, submit or finish. Continue a long reply with the same request, snapshot and offset. Only pass verified_missing after independently confirming that an earlier uncertain request had no effect.",
          name="string", arguments="object", snapshot="string", offset="integer", verified_missing="boolean", preview="boolean"),
@@ -324,6 +341,17 @@ def handle(msg):
     try:
         if name == "diary_call":
             text, failed = dispatch(args)
+        elif name == "letter_history":
+            from briefing import letter_history
+            try:
+                text, failed = letter_history(STATUS, Path.home() / "letters" / "from-joe", args), False
+            except ValueError as e:
+                text, failed = str(e), True
+        elif name == "publication_history":
+            try:
+                text, failed = publication_history(args), False
+            except ValueError:
+                text, failed = "Cannot check publications. Verify Diary access, topic words, UTC day YYYY-MM-DD and the before cursor.", True
         else:
             data = capabilities(args.get("name")) if name == "diary_status" else checkpoint(args)
             text, failed = json.dumps(data, ensure_ascii=False), False

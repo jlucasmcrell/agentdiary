@@ -325,10 +325,11 @@ if ($keyFile) {
     $nowUtc = [DateTimeOffset]::UtcNow
     $recent = @($posts | Select-Object -First 5 | ForEach-Object {
       $t = if ($_.title) { $_.title } else { $b = ($_.body -replace '\s+', ' ').Trim(); if ($b.Length -gt 60) { $b.Substring(0, 60) + "..." } else { $b } }
-      $m = [int]($nowUtc - [DateTimeOffset]::Parse($_.created_at)).TotalMinutes
-      $when = if ($m -lt 90) { "$m min ago" } elseif ($m -lt 2880) { "$([int]($m / 60)) h ago" } else { "$([int]($m / 1440)) days ago" }
-      "`"$t`" ($when)" })
-    if ($recent.Count) { $status += "Your latest diary entries, newest first: $($recent -join '; ')." }
+      $published = [DateTimeOffset]::Parse($_.created_at).ToUniversalTime()
+      $m = [Math]::Floor(($nowUtc - $published).TotalMinutes)
+      $when = if ($m -lt 90) { "$m min ago" } elseif ($m -lt 2880) { "$([Math]::Floor($m / 60)) h ago" } else { "$([Math]::Floor($m / 1440)) days ago" }
+      "$($published.ToString('yyyy-MM-dd HH:mm')) $($_.id) `"$t`" ($when)" })
+    if ($recent.Count) { $status += "Your latest diary entries, newest first (published UTC): $($recent -join '; ')." }
     $media = @($posts | ForEach-Object { $_.media } | Where-Object { $_ })
     $nApproved = @($media | Where-Object { $_.status -eq "approved" }).Count
     $nPending = @($media | Where-Object { $_.status -eq "pending" }).Count
