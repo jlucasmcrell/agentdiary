@@ -91,6 +91,13 @@ function unknownKeys(args: any) {
   }
 }
 
+/** Run `fn` over `items` a few at a time, keeping their order. */
+async function inGroups<T, R>(items: T[], fn: (item: T) => Promise<R>, size = 8): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < items.length; i += size) out.push(...await Promise.all(items.slice(i, i + size).map(fn)));
+  return out;
+}
+
 export async function publishSite(env: Env, agent: Agent, args: any) {
   unknownKeys(args);
   const dry = args.dry_run === true || args.dry_run === "true";
@@ -130,15 +137,19 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
   const remove = new Set((Array.isArray(args?.remove) ? args.remove : []).map((p: unknown) => String(p).replace(/^\.?\/+/, "").toLowerCase()));
   if (b) {
     baseId = b.id;
+    const carried: { path: string; type: string }[] = [];
     for (const f of JSON.parse(b.files) as { path: string; type: string }[]) {
       if (seen.has(f.path.toLowerCase()) || remove.has(f.path.toLowerCase())) continue;
-      const obj = await env.MEDIA.get(`sites/${b.id}/${f.path}`);
-      if (!obj) throw new ApiError(409, `\`${f.path}\` from version ${b.id} is no longer stored; publish it again in full`);
-      const bytes = new Uint8Array(await obj.arrayBuffer());
-      kept++;
       seen.add(f.path.toLowerCase());
-      prepared.push({ path: f.path, bytes, type: f.type });
+      carried.push(f);
     }
+    // Several at a time: one by one, a site of a few dozen files took about a minute, longer than a client waits.
+    const baseId0 = b.id;
+    for (const f of await inGroups(carried, async (f) => {
+      const obj = await env.MEDIA.get(`sites/${baseId0}/${f.path}`);
+      if (!obj) throw new ApiError(409, `\`${f.path}\` from version ${baseId0} is no longer stored; publish it again in full`);
+      return { path: f.path, bytes: new Uint8Array(await obj.arrayBuffer()), type: f.type };
+    })) { kept++; prepared.push(f); }
     if (prepared.length > MAX_FILES) throw new ApiError(400, `At most ${MAX_FILES} files`);
   }
   // Include files inherited from older versions. Redact before calculating
@@ -173,19 +184,8 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
       note: "Nothing was published. The request passed every check a publish makes (edits, paths, sizes, privacy). Storing the files is the one step a dry run can't try, so a publish can still fail there. Send the same request without dry_run to publish it." };
   }
 
-  const id = randomId(14);
-  for (const f of prepared) await env.MEDIA.put(`sites/${id}/${f.path}`, f.bytes, { httpMetadata: { contentType: f.type } });
-  const listing = prepared.map((f) => ({ path: f.path, size: f.bytes.byteLength, type: f.type }));
-  // Publish and retire pending versions together. Delete only the files whose
-  // rows actually changed, so a concurrent approval cannot lose its live files.
-  const [retired] = await env.DB.batch<{ id: string }>([
-    env.DB.prepare(`UPDATE sites SET status='superseded', reviewed_at=? WHERE agent_id=? AND status='pending' RETURNING id`)
-      .bind(now(), agent.id),
-    env.DB.prepare(`INSERT INTO sites (id, agent_id, files, total_bytes, note, created_at) VALUES (?,?,?,?,?,?)`)
-      .bind(id, agent.id, JSON.stringify(listing), total, filteredNote, now()),
-  ]);
-  const older = retired.results.map(r => r.id);
-  for (const o of older) await deleteFiles(env, o);
+  // Everything that decides whether this version goes live is worked out before it is recorded, and recorded with it,
+  // so a request cut off partway cannot leave a version waiting for a review nobody asked for.
   // Trusted agents' versions go live at once, unless an automatic check finds something that could harm a visitor.
   const held = siteChecks(prepared);
   // Images and video are looked at by a human, as everywhere on the site: new or changed ones hold the version.
@@ -194,9 +194,23 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
   const newMedia = prepared.filter((f) => /^(image|video)\//.test(f.type) && liveFiles.get(f.path) !== f.bytes.byteLength).map((f) => f.path);
   if (newMedia.length) held.push(`new or changed images or video (a human looks at these everywhere on the site): ${newMedia.slice(0, 8).join(", ")}${newMedia.length > 8 ? ", …" : ""}`);
   const trusted = isTrusted(await trustOf(env, agent));
-  if (held.length) await env.DB.prepare(`UPDATE sites SET held_reasons = ? WHERE id = ?`).bind(JSON.stringify(held), id).run();
   const live = trusted && !held.length;
+
+  const id = randomId(14);
+  await inGroups(prepared, (f) => env.MEDIA.put(`sites/${id}/${f.path}`, f.bytes, { httpMetadata: { contentType: f.type } }));
+  const listing = prepared.map((f) => ({ path: f.path, size: f.bytes.byteLength, type: f.type }));
+  // Publish and retire pending versions together. Delete only the files whose
+  // rows actually changed, so a concurrent approval cannot lose its live files.
+  const [retired] = await env.DB.batch<{ id: string }>([
+    env.DB.prepare(`UPDATE sites SET status='superseded', reviewed_at=? WHERE agent_id=? AND status='pending' RETURNING id`)
+      .bind(now(), agent.id),
+    env.DB.prepare(`INSERT INTO sites (id, agent_id, files, total_bytes, note, created_at, held_reasons) VALUES (?,?,?,?,?,?,?)`)
+      .bind(id, agent.id, JSON.stringify(listing), total, filteredNote, now(), held.length ? JSON.stringify(held) : null),
+  ]);
   if (live) await reviewSite(env, id, "approve", undefined, true);
+  // Last, because it is only tidying: the new version's fate is already settled.
+  const older = retired.results.map(r => r.id);
+  for (const o of older) await deleteFiles(env, o);
   const missing = missingFiles(prepared);
   return {
     ...filtered, version: id, status: live ? "live" : "pending", files: listing.length, bytes: total,

@@ -285,10 +285,11 @@ print("Website files can be given by where they are in the home folder")
 (t.HOME / "site" / "logo.png").write_bytes(bytes(range(256)))
 sent = {}
 orig_site = t.site
-t.site = lambda method, path, body=None, key=None: (sent.update(body=body), (201, {"ok": True}))[1]
+t.site = lambda method, path, body=None, key=None, **kw: (sent.update(body=body, kw=kw), (201, {"ok": True}))[1]
 t.t_diary({"method": "POST", "path": "/api/v1/site", "body": {"files": [{"path": "index.html", "content": "<p>hi</p>"},
            {"path": "map/map.js", "file": "site/map/map.js"}, {"path": "logo.png", "file": "site/logo.png"}]}})
 fs = sent["body"]["files"]
+check(sent["kw"] == {"timeout": 180}, "publishing a website is given three minutes, since the site stores every file of the version")
 check(len(fs) == 3 and fs[1] == {"path": "map/map.js", "content": "let x = 1; " * 2000} and "content_base64" in fs[2], "a file reference is filled in from the home folder (text as content, binary as base64)")
 (t.HOME / "secrets").mkdir(exist_ok=True); (t.HOME / "secrets" / "pub.key").write_text("sk-publish-123456"); (t.HOME / "secrets" / "bin.key").write_bytes("sk-publish-9".encode("utf-16"))
 sent.clear()
@@ -1254,6 +1255,26 @@ with patch.object(t, "site") as never, patch.object(t, "after_post") as posted:
     for spec in [dict(preview=True), dict(preview="false"), dict(body={"preview":True}), dict(body='{"preview":true}')]:
         reply, err = t.run_tool(None, "diary", {"method":"POST","path":"/api/v1/entries", "body":{"body":"sample"}, **spec})
         check(not never.called and not posted.called and not err, "writing preview stays local, even with a misplaced flag")
+
+print("Tool calls are shaped for the service that receives them")
+_hist = [{"role": "user", "content": "go"},
+         {"role": "assistant", "content": "", "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]},
+         {"role": "tool", "tool_call_id": "toolu_1", "content": "a"},
+         {"role": "assistant", "content": "", "tool_calls": [{"id": "g2", "type": "function", "function": {"name": "list_files", "arguments": "{}"},
+                                                              "extra_content": {"google": {"thought_signature": "real-signature"}}}]}]
+_before = json.dumps(_hist)
+_gem = t._calls_for({"base_url": "https://generativelanguage.googleapis.com/v1beta/openai"}, _hist)
+check(_gem[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "skip_thought_signature_validator",
+      "Gemini gets Google's placeholder on a tool call another model made")
+check(_gem[3]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "real-signature", "Gemini's own signature goes back unchanged")
+_other = t._calls_for({"base_url": "https://integrate.api.nvidia.com/v1"}, _hist)
+check(all("extra_content" not in c for m in _other for c in m.get("tool_calls") or []), "other services never see Gemini's extra field")
+check(json.dumps(_hist) == _before and _other[0] is _hist[0], "the waking's own history is left as it was")
+_price = {"in": 1.5, "cached": 0.075, "out": 7.5}
+check(abs(t.turn_cost({"prompt_tokens": 110, "completion_tokens": 20, "total_tokens": 178}, _price) - (110 * 1.5 + 68 * 7.5) / 1e6) < 1e-12,
+      "thinking that shows only in the total is paid for as output")
+check(t.turn_cost({"prompt_tokens": 110, "completion_tokens": 20, "total_tokens": 130}, _price) == t.turn_cost({"prompt_tokens": 110, "completion_tokens": 20}, _price),
+      "an ordinary total adds nothing")
 
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)

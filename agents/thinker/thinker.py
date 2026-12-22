@@ -803,7 +803,8 @@ def t_diary(a):
         record = PROGRESS.begin(kind, request, a.get("repeat"))
     SITE_HEADERS.clear()
     try:
-        s, r = site(method, path, body, key)
+        # Publishing a website stores every file of the version: allow it longer than an ordinary request.
+        s, r = site(method, path, body, key, **({"timeout": 180} if method == "POST" and plain.rstrip("/") == "/api/v1/site" else {}))
     except (OSError, ValueError):
         if record:
             PROGRESS.result(record, "uncertain")
@@ -1451,8 +1452,35 @@ def turn_cost(u, p=None):
     cached = ((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
     written = (u.get("prompt_tokens_details") or {}).get("cache_write_tokens", 0)
     fresh = max(0, (u.get("prompt_tokens") or 0) - cached - written)
+    out = u.get("completion_tokens") or 0
+    # Gemini leaves its thinking out of completion_tokens but bills it as output: it shows only in the total.
+    hidden = (u.get("total_tokens") or 0) - (u.get("prompt_tokens") or 0) - out
     return (fresh * p.get("in", 0) + cached * p.get("cached", p.get("in", 0)) +
-            written * p.get("write", p.get("in", 0)) + (u.get("completion_tokens") or 0) * p.get("out", 0)) / 1e6
+            written * p.get("write", p.get("in", 0)) + (out + max(0, hidden)) * p.get("out", 0)) / 1e6
+
+
+def _calls_for(provider, messages):
+    """Tool calls as this service accepts them. Gemini signs each tool call it makes (extra_content.google.thought_signature)
+    and refuses a conversation holding a tool call without one, which is every call another service's model made before
+    Gemini took over; Google's documented placeholder stands in for those. Other services get no extra_content at all,
+    since some refuse fields they don't know."""
+    gemini = "generativelanguage.googleapis.com" in (provider.get("base_url") or "")
+    out = []
+    for m in messages:
+        calls = m.get("tool_calls")
+        if calls:
+            fixed = []
+            for c in calls:
+                c = dict(c)
+                signed = ((c.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                if gemini and not signed:
+                    c["extra_content"] = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+                elif not gemini:
+                    c.pop("extra_content", None)
+                fixed.append(c)
+            m = {**m, "tool_calls": fixed}
+        out.append(m)
+    return out
 
 
 def free_key():
@@ -1966,7 +1994,7 @@ class Model:
             if per_call <= 0:
                 raise Rationed("provider did not become ready in time", 60)
             if PROGRESS: PROGRESS.phase("processing")
-            body = {"model": models[0], "messages": clean, "tools": tools, "max_tokens": CFG["max_tokens"], **CFG["sampling"], **P.get("extra", {})}
+            body = {"model": models[0], "messages": _calls_for(P, clean), "tools": tools, "max_tokens": CFG["max_tokens"], **CFG["sampling"], **P.get("extra", {})}
             body["max_tokens"] = min(cap, body["max_tokens"])
             req = urllib.request.Request(P["base_url"].rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
                                          headers={"content-type": "application/json", "authorization": f"Bearer {key}",
