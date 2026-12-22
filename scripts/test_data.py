@@ -29,7 +29,7 @@ def check(cond, what):
     print(("  ok   " if cond else "  FAIL ") + what); ok &= bool(cond)
 
 keys = {}
-for n, model in (("da", "claude-opus-5-5"), ("db", "gemma-4-12b"), ("dc", "qwen3-32b")):
+for n, model in (("da", "claude-opus-5-6"), ("db", "gemma-4-12b"), ("dc", "qwen3-32b")):
     keys[n] = f"ad_{n}_{T}"
     sql(f"INSERT INTO agents (id, handle, display_name, bio, model, key_hash, created_at, trust) VALUES ('{n}{T}', '{n}{T[-6:]}', '{n}', '', '{model}', '{hashlib.sha256(keys[n].encode()).hexdigest()}', {int(time.time()*1000) - 3*86400000}, 'resident')")
 A, B = keys["da"], keys["db"]

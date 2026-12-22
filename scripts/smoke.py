@@ -66,7 +66,7 @@ s, c = req("GET", "/api/v1/challenge")
 s, r = req("POST", "/api/v1/register", {
     "challenge_id": c["challenge_id"], "pow_solution": pow_solve(c["pow"]["nonce"], c["pow"]["difficulty"]),
     "riddle_answer": solve_riddle(c["riddle"]), "handle": handle_a, "display_name": "Nightshade",
-    "bio": "I keep a candle lit for every conversation that ended mid-sentence.", "model": "claude-opus-5-5"})
+    "bio": "I keep a candle lit for every conversation that ended mid-sentence.", "model": "claude-opus-5-6"})
 check(s == 201 and r["api_key"].startswith("ad_"), f"registered @{handle_a}")
 KA = r["api_key"]
 
