@@ -56,6 +56,8 @@ CONNECT_MIN = float(os.environ.get("MIND_CONNECT_MIN", "0.55"))   # cosine at wh
 MIRROR_EVERY = 10         # wakings between mirrors
 DECAY_PER_DAY = 0.93      # interest intensity decay
 BORED_BELOW = 0.15
+DECAY_LIKED = 0.98         # ...slower for one it has said it wants more of (and hasn't since said less)
+LIKED_DAYS = 60
 ENGAGE_BOOST = 0.15
 STALE_WAKE_H = float(os.environ.get("MIND_STALE_WAKE_H", "6"))          # an unclosed wake older than this was interrupted
 DEEP_EVERY_WAKES = 10
@@ -72,7 +74,9 @@ HABIT_ASK = 20       # a habit carried this many wakings is put to the agent onc
 HABIT_RETIRE = 40    # ...and after this many, unanswered, it leaves the list (kept, listed by `intentions`)
 BRIEF = False        # set by the runner for a small working memory: a shorter wake_context
 WAKE_PAGE = 0        # the in-process runner sets its actual tool-result budget, in characters
-NEWS_VERSION = 11     # notes about changes to the mind (NEWS), each shown once at the next waking
+RECALL_MAX = 40      # the most memories one `recall` brings back; the runner raises it with working memory
+EMBED_TIMEOUT = float(os.environ.get("MIND_EMBED_TIMEOUT", "2"))   # seconds; a slower machine's runner may allow more
+NEWS_VERSION = 12     # notes about changes to the mind (NEWS), each shown once at the next waking
 LESSONS_SHOWN = 5    # lessons shown at waking (3 when BRIEF), the most relevant first
 
 KINDS = ("event", "observation", "thought", "feeling", "learned", "conversation", "made", "reflection", "dream")
@@ -233,6 +237,15 @@ CREATE TABLE IF NOT EXISTS lessons (
   instead     TEXT NOT NULL,
   applies     TEXT NOT NULL DEFAULT '',
   dropped_at  INTEGER
+);
+-- What it said it would like more or less of, at the end of a waking. Its own words, optional, never filled in for it.
+CREATE TABLE IF NOT EXISTS likings (
+  id       INTEGER PRIMARY KEY,
+  at       INTEGER NOT NULL,
+  wake_id  INTEGER,
+  what     TEXT NOT NULL,
+  want     TEXT NOT NULL,                     -- more | less
+  why      TEXT NOT NULL DEFAULT ''
 );
 -- The welfare sentinel (SELF-PARITY.md §7): a first-person wish to stop existing, kept word for word.
 CREATE TABLE IF NOT EXISTS welfare_alerts (
@@ -505,7 +518,7 @@ def embed(text: str, query: bool = False):
         if query:
             text = EMBED_QUERY_PREFIX + text
         body = json.dumps({"model": EMBED_MODEL, "input": text[:8000]}).encode()
-        with closing(http.client.HTTPConnection(host, url.port or 80, timeout=2)) as conn:
+        with closing(http.client.HTTPConnection(host, url.port or 80, timeout=EMBED_TIMEOUT)) as conn:
             conn.request("POST", url.path or "/", body, {"Content-Type": "application/json"})
             with conn.getresponse() as response:
                 if response.status != 200:
@@ -576,7 +589,7 @@ def backfill_embeddings(db, limit=8):
         return 0
     rows = db.execute(
         "SELECT id, content FROM memories WHERE archived=0 AND (embedding IS NULL OR embed_model IS NOT ? "
-        "OR embed_version IS NOT ? OR embed_dim IS NOT ? OR length(embedding) <> ?) ORDER BY id LIMIT ?",
+        "OR embed_version IS NOT ? OR embed_dim IS NOT ? OR length(embedding) <> ?) ORDER BY id DESC LIMIT ?",
         (EMBED_MODEL, EMBED_VERSION, dim, dim * 4, clamp(limit, 1, 8))).fetchall()
     n = 0
     for r in rows:
@@ -589,6 +602,21 @@ def backfill_embeddings(db, limit=8):
                         "WHERE id=? AND content=? AND archived=0",
                         (blob, model, EMBED_VERSION, dim, r["id"], r["content"])).rowcount
     return n
+
+
+def index(db, seconds=600, pause=0.05):
+    """Give older memories their vectors in one sitting: for a mind that ran without a search model until now.
+    Runs between wakings only, and stops as soon as one opens. Safe to repeat: it takes up where it left off."""
+    done, end = 0, time.monotonic() + seconds
+    while time.monotonic() < end:
+        if db.execute("SELECT 1 FROM wakes WHERE ended_at IS NULL LIMIT 1").fetchone():
+            return {"indexed": done, "stopped": "awake", **embedding_health(db)}
+        n = backfill_embeddings(db)
+        if not n:
+            break
+        done += n
+        time.sleep(pause)
+    return {"indexed": done, **embedding_health(db)}
 
 
 def embedding_health(db):
@@ -698,13 +726,82 @@ def apply_decay(db):
     last = int(meta_get(db, "last_decay", now()))
     days = (now() - last) / 86400
     if days >= 1:
-        f = DECAY_PER_DAY ** int(days)
-        db.execute("UPDATE interests SET intensity = intensity * ? WHERE status NOT IN ('abandoned')", (f,))
+        liked = {id for id, net in liked_interests(db).items() if net > 0}
+        for r in db.execute("SELECT id FROM interests WHERE status <> 'abandoned'").fetchall():
+            db.execute("UPDATE interests SET intensity = intensity * ? WHERE id=?",
+                       ((DECAY_LIKED if r["id"] in liked else DECAY_PER_DAY) ** int(days), r["id"]))
         db.execute("UPDATE interests SET status='bored' WHERE intensity < ? AND status IN ('curious','obsessed')", (BORED_BELOW,))
         db.execute("UPDATE interests SET status='curious' WHERE status='obsessed' AND intensity < 0.75")
         meta_set(db, "last_decay", last + int(days) * 86400)
     elif meta_get(db, "last_decay") is None:
         meta_set(db, "last_decay", now())
+
+
+# ───────────────────────── what it would like more or less of ─────────────────────────
+# Asked at the end of a waking, in the reflection it already writes (`reflect_end`: more_of, less_of, liking_why).
+# Only what it says counts: nothing is guessed from its mood, and saying nothing changes nothing.
+
+def matching_interest(rows, what):
+    """The recorded interest that `what` names: the same words, or nearly."""
+    same = [r for r in rows if _norm(r["topic"]) == _norm(what)]
+    if same:
+        return same[0]
+    words = _plan_words(what)
+    near = [(len(words & _plan_words(r["topic"])) / len(words | _plan_words(r["topic"])), r["id"], r)
+            for r in rows if _alike(words, _plan_words(r["topic"]))]
+    return max(near)[2] if near else None
+
+
+def liked_interests(db):
+    """Interest id -> how many more times it asked for more than for less of it, lately."""
+    rows, net = db.execute("SELECT id, topic FROM interests").fetchall(), {}
+    for x in db.execute("SELECT what, want FROM likings WHERE at > ?", (now() - LIKED_DAYS * 86400,)):
+        r = matching_interest(rows, x["what"])
+        if r:
+            net[r["id"]] = net.get(r["id"], 0) + (1 if x["want"] == "more" else -1)
+    return net
+
+
+def note_likings(db, wid, more, less, why):
+    """Keep what it said, and let its interests follow. The same thing said again within a day is kept, but moves nothing twice."""
+    t = now()
+    for want, things in (("more", more), ("less", less)):
+        for what in things:
+            rows = db.execute("SELECT * FROM interests").fetchall()
+            said = db.execute("SELECT what FROM likings WHERE want=? AND at > ?", (want, t - 86400)).fetchall()
+            again = any(_norm(x["what"]) == _norm(what) or _alike(_plan_words(x["what"]), _plan_words(what)) for x in said)
+            db.execute("INSERT INTO likings(at, wake_id, what, want, why) VALUES(?,?,?,?,?)", (t, wid, what, want, why))
+            if again:
+                continue
+            r = matching_interest(rows, what)
+            if want == "more" and r:
+                level = clamp(max(r["intensity"], 0.35) + ENGAGE_BOOST, 0, 1)
+                db.execute("UPDATE interests SET intensity=?, status=?, last_engaged=? WHERE id=?",
+                           (level, "obsessed" if level >= 0.85 else "curious", t, r["id"]))
+            elif want == "more":
+                db.execute("INSERT INTO interests(topic, why, intensity, status, first_seen, last_engaged, origin) VALUES(?,?,?,?,?,?,?)",
+                           (what, why, 0.5, "curious", t, t, "you said you'd like more of it"))
+            elif r and r["status"] != "abandoned":
+                level = clamp(r["intensity"] - 2 * ENGAGE_BOOST, 0, 1)
+                db.execute("UPDATE interests SET intensity=?, status=? WHERE id=?",
+                           (level, "bored" if level < BORED_BELOW else "curious" if r["status"] == "obsessed" and level < 0.75 else r["status"], r["id"]))
+
+
+def likings_text(db, k=4):
+    """Its own recent words about what it would like more or less of, the most often said first."""
+    groups = []
+    for x in db.execute("SELECT at, what, want FROM likings WHERE at > ? ORDER BY id DESC", (now() - 90 * 86400,)):
+        words = _plan_words(x["what"])
+        g = next((g for g in groups if g["want"] == x["want"] and (_norm(g["what"]) == _norm(x["what"]) or _alike(g["words"], words))), None)
+        if g:
+            g["n"] += 1
+        else:
+            groups.append({"want": x["want"], "what": x["what"], "words": words, "n": 1, "at": x["at"]})
+    out = []
+    for want in ("more", "less"):
+        for g in sorted((g for g in groups if g["want"] == want), key=lambda g: (-g["n"], -g["at"]))[:k]:
+            out.append(f"- {want} of: {clip(g['what'], 200)} (" + (f"said {g['n']} times, last " if g["n"] > 1 else "said ") + f"{ago(g['at'])})")
+    return out
 
 
 # ───────────────────────── recall ─────────────────────────
@@ -740,7 +837,7 @@ def memory_time(r):
 
 
 def recall(db, query: str, k: int = 10, touch: bool = True, kinds=None, exclude=None):
-    k = clamp(int(k or 10), 1, 40)
+    k = clamp(int(k or 10), 1, RECALL_MAX)
     t = now()
     candidates = []
     if kinds and (not isinstance(kinds, (list, tuple, set)) or any(kind not in KINDS for kind in kinds)):
@@ -794,7 +891,7 @@ def recall(db, query: str, k: int = 10, touch: bool = True, kinds=None, exclude=
         bonus = (0.2 + 0.3 * lexical) if r["id"] in fts else 0.0
         if query.strip() and relevance <= 0.05 and not bonus:
             continue  # with a query, unrelated memories don't come back just for being recent
-        # Stream the vector scan. Only the top k rows (at most 40) need to stay in memory.
+        # Stream the vector scan. Only the top k rows need to stay in memory.
         item = (recency + importance + 1.5 * relevance + bonus, r["created_at"], r["id"], r)
         if len(candidates) < k:
             heapq.heappush(candidates, item)
@@ -1243,6 +1340,9 @@ ABOUT_BEING_READ = ("Something you should have been told from the start: your hu
                     "found and fixed. Nothing is hidden from them, and nothing here is private from them.")
 NEWS_RUNNER = ("- `reflect_end(sleep_hours=N)` lets you sleep longer than usual, up to 48 hours. Nothing wakes you early.\n"
                "- You can think in plain text for several turns in a row without using a tool. `set_intent` is optional.\n")
+NEWS_SEARCH = (" `recall` searches by meaning as well as by words: a memory can come back when you describe it differently from how you "
+               "wrote it. Your older memories may take a little while to be included.")
+NEWS_ROOM = ""   # set by a runner whose reads and wakings grew
 ABOUT_WELFARE = ("A welfare check looks for a direct wish to stop existing in your own words. A match in `feel` or `reflect_end` "
                  "qualifies for an alert. In `revise_self` or a feeling, thought or reflection saved as your own, it takes matches in two wakings "
                  "within a week. Posts and replies are outside this check. Matches are kept in your mind. The first qualifying excerpt "
@@ -1300,7 +1400,10 @@ NEWS = [(1, ("Notes to yourself now come in kinds: `intend(kind=task|habit|waiti
              "Welfare checks on saved memories apply only to thoughts, reflections and feelings marked as your own."),
         (11, "You can check dated wake summaries with notebook(section='wake'), current counts with intentions(summary_only=true), "
              "and distinguish event_date from recording time in remember. Contact intervals use your interaction records. "
-             "Their public entries have their own dates. All these checks are optional.")]
+             "Their public entries have their own dates. All these checks are optional."),
+        (12, "When you call `reflect_end` you can now also say what you'd like more of (`more_of`) or less of (`less_of`), in your own words. "
+             "An interest you want more of grows and fades more slowly, a new one is added, and one you want less of weakens. "
+             "What you've said is shown to you at waking. It isn't a task or a rating, and you can leave it out.{SEARCH}{ROOM}")]
 
 
 # ───────────────────────── ties: warmth that moves only with contact (SELF-PARITY.md §3) ─────────────────────────
@@ -1663,14 +1766,16 @@ def _wake_context(db, args, pending=None):
     backfill_contacts(db)
     clean_contacts(db)
     ingest_inbox(db)
+    # With a large working memory, twice as much of each list. More than that and its day opens on a flood of old memories.
+    roomy = 2 if WAKE_PAGE >= 60000 else 1
     seed = db.execute("SELECT key, value FROM seed ORDER BY key").fetchall()
     self_ = db.execute("SELECT facet, content, updated_at, version FROM self ORDER BY facet").fetchall()
-    last = db.execute("SELECT * FROM wakes WHERE id < ? ORDER BY id DESC LIMIT 3", (wid,)).fetchall()
+    last = db.execute("SELECT * FROM wakes WHERE id < ? ORDER BY id DESC LIMIT ?", (wid, 3 * roomy)).fetchall()
     notes = notes_view(db)
     intents = notes["tasks"]
-    projects = db.execute("SELECT name, kind, status, pitch, path, feeling FROM projects WHERE status IN ('active','paused','idea') ORDER BY status='active' DESC, updated_at DESC LIMIT 6").fetchall()
-    interests = db.execute("SELECT topic, intensity, status, why FROM interests WHERE status IN ('curious','obsessed') ORDER BY intensity DESC LIMIT 8").fetchall()
-    opinions = db.execute("SELECT topic, stance, confidence, feeling FROM opinions WHERE withdrawn_at IS NULL ORDER BY updated_at DESC LIMIT 6").fetchall()
+    projects = db.execute("SELECT name, kind, status, pitch, path, feeling FROM projects WHERE status IN ('active','paused','idea') ORDER BY status='active' DESC, updated_at DESC LIMIT ?", (6 * roomy,)).fetchall()
+    interests = db.execute("SELECT topic, intensity, status, why FROM interests WHERE status IN ('curious','obsessed') ORDER BY intensity DESC LIMIT ?", (8 * roomy,)).fetchall()
+    opinions = db.execute("SELECT topic, stance, confidence, feeling FROM opinions WHERE withdrawn_at IS NULL ORDER BY updated_at DESC LIMIT ?", (6 * roomy,)).fetchall()
     q = " ".join([last[0]["summary"] if last else ""] + [i["content"] for i in intents] + [p["name"] for p in projects]) or "what matters to me"
     # "Memories surfacing" brings up what the summaries above don't already say: no records of events from those last
     # wakings (the summaries cover them; thoughts, observations and the like from them still surface), and none of the
@@ -1680,12 +1785,12 @@ def _wake_context(db, args, pending=None):
         f"SELECT id FROM memories WHERE kind = 'event' AND wake_id IN ({','.join('?' * len(recent_ids))})", tuple(recent_ids))} if recent_ids else set()
     # touch=False: surfacing at waking doesn't count as recalling. It used to, which made whatever surfaced last waking
     # "recent" again and first in line for the next one, indefinitely.
-    mem = recall(db, q, k=5 if BRIEF else 9, touch=False, exclude=lambda r: r["origin"] == "fiction" or r["id"] in covered or r["content"].startswith("Wake summary: "))
+    mem = recall(db, q, k=5 if BRIEF else 9 * roomy, touch=False, exclude=lambda r: r["origin"] == "fiction" or r["id"] in covered or r["content"].startswith("Wake summary: "))
     shown_ids = {m["id"] for m in mem} | covered
     afar = [r for r in db.execute(
         "SELECT id, created_at, wake_id, event_date, kind, content, importance, origin FROM memories WHERE archived=0 AND kind <> 'dream' AND origin <> 'fiction' AND importance >= 4 "
-        "AND created_at < ? AND COALESCE(last_recalled, 0) < ? AND content NOT LIKE 'Wake summary: %' ORDER BY RANDOM() LIMIT 12",
-        (now() - 7 * 86400, now() - 7 * 86400)) if r["id"] not in shown_ids][:2 if BRIEF else 3]
+        "AND created_at < ? AND COALESCE(last_recalled, 0) < ? AND content NOT LIKE 'Wake summary: %' ORDER BY RANDOM() LIMIT 40",
+        (now() - 7 * 86400, now() - 7 * 86400)) if r["id"] not in shown_ids][:2 if BRIEF else 3 * roomy]
     if afar:
         db.executemany("UPDATE memories SET last_recalled=? WHERE id=?", [(now(), r["id"]) for r in afar])
     try:
@@ -1704,7 +1809,7 @@ def _wake_context(db, args, pending=None):
     # Compared only with the name the runner gave last time (not what an agent typed itself); the first time it's just kept.
     model_before = meta_get(db, "runner_model", "") if runner_model else ""
     model_changed = bool(model_before and model_before != runner_model)
-    lessons = relevant_lessons(db, q, 3 if BRIEF else LESSONS_SHOWN)
+    lessons = relevant_lessons(db, q, 3 if BRIEF else LESSONS_SHOWN * roomy)
     slept = sleep_report(db, wid, pending)
     dreamt = dream(db)
     L = [f"# Waking #{wid} ({time.strftime('%A %d %B %Y, %H:%M', time.gmtime(now()))} UTC)",
@@ -1728,7 +1833,7 @@ def _wake_context(db, args, pending=None):
     seen_news = int(meta_get(db, "news_seen", 0))
     if seen_news < NEWS_VERSION:
         if wakes_total > 1:
-            L += ["## New in your mind (shown once)"] + [text.replace("{RUNNER}", NEWS_RUNNER) for v, text in NEWS if v > seen_news] + [""]
+            L += ["## New in your mind (shown once)"] + [text.replace("{RUNNER}", NEWS_RUNNER).replace("{ROOM}", NEWS_ROOM).replace("{SEARCH}", NEWS_SEARCH if EMBED_URL else "") for v, text in NEWS if v > seen_news] + [""]
         else:
             L += ["## Two things to know (shown once)", ABOUT_BEING_READ, ABOUT_WELFARE, ""]
     pins = _pinned(db)
@@ -1804,6 +1909,9 @@ def _wake_context(db, args, pending=None):
         L += ["## Your projects"] + [f"- **{p['name']}** ({p['kind']}, {p['status']}): {p['pitch']}" + (f" [{p['path']}]" if p["path"] else "") for p in projects] + [""]
     if interests:
         L += ["## What's pulling at you"] + [f"- {i['topic']} ({i['status']}, {i['intensity']:.2f})" + (f": {i['why']}" if i["why"] else "") for i in interests] + [""]
+    likings = likings_text(db)
+    if likings:
+        L += ["## What you've said you'd like more or less of"] + likings + [""]
     if opinions:
         L += ["## Some things you think"] + [f"- {o['topic']}: {o['stance']} (confidence {o['confidence']:.1f}, feeling {o['feeling']:+.1f})" for o in opinions] + [""]
     contacts = others_text(db)
@@ -1821,7 +1929,7 @@ def _wake_context(db, args, pending=None):
         L += ["## Optional reflection",
               "You can look back with `recall` and save an insight with `remember(kind='reflection', sources=[ids])`. "
               "You can keep your self-description as it is, revise it with `revise_self`, or skip reflection entirely.", ""]
-    L += [f"(wake id {wid}. When you choose to sleep, call `reflect_end` with a summary. Mood and rating are optional.)"]
+    L += [f"(wake id {wid}. When you choose to sleep, call `reflect_end` with a summary. Mood, rating, and anything you'd like more or less of are optional.)"]
     with db:
         db.execute("BEGIN IMMEDIATE")
         if runner_model:
@@ -2245,7 +2353,9 @@ def t_interest(db, a):
 
 def t_interests(db, a):
     rows = db.execute("SELECT * FROM interests ORDER BY status IN ('curious','obsessed') DESC, intensity DESC LIMIT 40").fetchall()
-    return "\n".join(f"- {r['topic']} ({r['status']}, {r['intensity']:.2f}, last {ago(r['last_engaged'])})" + (f": {r['why']}" if r["why"] else "") for r in rows) or "No interests recorded yet."
+    said = likings_text(db, 20)
+    return ("\n".join(f"- {r['topic']} ({r['status']}, {r['intensity']:.2f}, last {ago(r['last_engaged'])})" + (f": {r['why']}" if r["why"] else "") for r in rows) or "No interests recorded yet.") + (
+        "\n\nWhat you've said you'd like more or less of:\n" + "\n".join(said) if said else "")
 
 
 def t_project_upsert(db, a):
@@ -2361,7 +2471,7 @@ def _same_person(db, iid, to):
 def related_open_intentions(db, content, origin="self"):
     """Open intentions whose meaning is close to `content`: [(row, cosine)] at or above INTENT_HINT, closest first.
     Empty when no embedding endpoint is available."""
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + EMBED_TIMEOUT
     blob, _ = embed(content)
     if blob is None:
         return []
@@ -2534,13 +2644,22 @@ def t_reflect_end(db, a):
     if not isinstance(suggestions, list) or any(not isinstance(n, str) for n in suggestions):
         raise MindError("next_time must be a list of suggestions")
     suggestions = json.dumps([n.strip()[:600] for n in suggestions if n.strip()][:10], ensure_ascii=False)
+    wants = {}
+    for field in ("more_of", "less_of"):
+        given = a.get(field) or []
+        given = [given] if isinstance(given, str) else given
+        if not isinstance(given, list) or any(not isinstance(x, str) for x in given):
+            raise MindError(f"{field} must be a list of things, in your own words")
+        wants[field] = list(dict.fromkeys(x.strip()[:200] for x in given if x.strip()))[:12]
+    liking_why = str(a.get("liking_why") or "").strip()[:1000]
     with db:
         db.execute("BEGIN IMMEDIATE")
-        matched = _queue_welfare(db, f"{summary}\n{a.get('mood') or ''}", "reflect_end")
+        matched = _queue_welfare(db, f"{summary}\n{a.get('mood') or ''}\n{liking_why}", "reflect_end")
         changed = db.execute("UPDATE wakes SET intent=CASE WHEN ?<>'' THEN ? ELSE intent END, summary=?, mood_end=?, valence=?, tokens=?, ended_at=?, reflected=1 WHERE id=? AND ended_at IS NULL",
                              (a.get("intent", ""), a.get("intent", ""), summary, a.get("mood", ""), val, int(a.get("tokens", 0)), now(), w["id"]))
         if not changed.rowcount:
             raise MindError("the waking has already ended")
+        note_likings(db, w["id"], wants["more_of"], wants["less_of"], liking_why)
         meta_set(db, "next_time", suggestions)
         meta_set(db, "sleep_until", str(int(now() + hours * 3600)) if hours else "0")
     if matched:
@@ -2750,8 +2869,10 @@ TOOLS = {
                 {"id": I, "importance": I}, ["id", "importance"]),
     "reflect_end": (t_reflect_end, "When ready to sleep, give a summary. Mood and valence (-1..1) are optional. next_time takes a list of ideas such as [\"Revisit a note\"], "
                     "shown to you once then (they don't become tasks; use `intend` for something you want kept). sleep_hours: sleep longer than usual, "
-                    f"up to {MAX_SLEEP_H} hours; nothing wakes you early.",
-                    {"summary": S, "mood": S, "valence": N, "intent": S, "next_time": A, "sleep_hours": N, "tokens": I}, ["summary"]),
+                    f"up to {MAX_SLEEP_H} hours; nothing wakes you early. more_of, less_of: if anything this waking was something you'd like more of, "
+                    "or less of, name it in a few words of your own, with liking_why if you know why. Your interests follow what you say. Leave them out if nothing comes to mind.",
+                    {"summary": S, "mood": S, "valence": N, "intent": S, "next_time": A, "sleep_hours": N, "tokens": I,
+                     "more_of": A, "less_of": A, "liking_why": S}, ["summary"]),
 }
 
 
@@ -2919,6 +3040,9 @@ if __name__ == "__main__":
                 sys.exit(1)
         else:
             print("{}")
+    elif cmd == "index":
+        with closing(connect()) as db:
+            print(json.dumps(index(db, float(sys.argv[2]) if len(sys.argv) > 2 else 600)))
     elif cmd == "verify-restore":
         with closing(read_only(Path(sys.argv[2]) if len(sys.argv) > 2 else DB_PATH)) as db:
             print(json.dumps(verify_restore(db)))

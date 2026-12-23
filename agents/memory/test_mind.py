@@ -1292,9 +1292,9 @@ with patch.object(M, "EMBED_URL", url), patch.object(M, "EMBED_DIM", 128), patch
         check(M.backfill_embeddings(D, limit=500) == 1, "an arriving waiter stops the idle batch")
     check(M.backfill_embeddings(D, limit=500) == 8 and M.embedding_health(D)["compatible"] == 9,
           "even a large repair request is bounded, tagging rebuilt model, version and dimension")
-    D.execute("UPDATE memories SET embedding=x'FF',embed_dim=128 WHERE id=1")
-    D.execute("UPDATE memories SET embed_model='elsewhere' WHERE id=2")
-    D.execute("UPDATE memories SET embed_dim=64 WHERE id=3")
+    D.execute("UPDATE memories SET embedding=x'FF',embed_dim=128 WHERE id=10")
+    D.execute("UPDATE memories SET embed_model='elsewhere' WHERE id=11")
+    D.execute("UPDATE memories SET embed_dim=64 WHERE id=12")
     check(M.t_recall(D, {"query":"keystone"}) and M.embedding_health(D)["compatible"] == 6 and M.backfill_embeddings(D) == 6,
           "keyword evidence survives corrupt, different-model, dimension and revision mismatches")
     with patch.object(M, "EMBED_DIM", 12), redirect_stderr(io.StringIO()):
@@ -1321,6 +1321,78 @@ with patch.object(M.http.client, "HTTPConnection", side_effect=AssertionError("r
         with patch.object(M, "EMBED_URL", target):
             check(M.embed("fictional input") == (None,None), "non-loopback request blocked before opening a connection")
 D.close()
+
+print("What it would like more or less of")
+T, day = 1_800_000_000, 86400
+D = M.connect(tmp / "likings.db")
+level = lambda topic: D.execute("SELECT intensity FROM interests WHERE topic=?", (topic,)).fetchone()[0]
+state = lambda topic: D.execute("SELECT status FROM interests WHERE topic=?", (topic,)).fetchone()[0]
+def waking(at, **end):
+    with patch.object(M, "now", return_value=at):
+        text = M.t_wake_context(D, {})
+        M.t_reflect_end(D, {"summary": "a waking", **end})
+        return text
+with patch.object(M, "EMBED_URL", ""):
+    with patch.object(M, "now", return_value=T):
+        for topic in ("tide pools", "chess endings", "weather logs"):
+            M.t_interest(D, {"topic": topic})
+    plain = waking(T)
+    check("more or less of" in plain.splitlines()[-1] and "What you've said" not in plain
+          and not D.execute("SELECT COUNT(*) FROM likings").fetchone()[0], "it is asked once, and saying nothing records nothing")
+    waking(T + 60, more_of=["Tide pools", "drawing maps by hand"], less_of="weather logs", liking_why="the quiet of it")
+    check(level("tide pools") > 0.6 and level("drawing maps by hand") == 0.5 and level("weather logs") < 0.25 and level("chess endings") == 0.5,
+          "wanting more lifts an interest or starts one, wanting less weakens it, the rest stay as they were")
+    before = level("tide pools")
+    waking(T + 3600, more_of=["tide pools"])
+    check(level("tide pools") == before and D.execute("SELECT COUNT(*) FROM likings WHERE what LIKE 'tide%' COLLATE NOCASE").fetchone()[0] == 2,
+          "the same thing said again within a day is kept and moves nothing twice")
+    later = waking(T + 20 * day)
+    check(state("tide pools") != "bored" and level("tide pools") > 0.35 and state("chess endings") == "bored",
+          "an interest it wants more of fades more slowly than one it hasn't mentioned")
+    check("- more of: tide pools (said 2 times" in later and "- less of: weather logs" in later and "the quiet of it" not in later.split("What you've said")[1].split("##")[0],
+          "its own words come back at waking")
+    waking(T + 20 * day + 60, more_of=["chess endings"])
+    check(state("chess endings") == "curious", "wanting more brings back an interest that had faded")
+    waking(T + 21 * day + 120, less_of=["tide pools"]); waking(T + 23 * day, less_of=["tide pools"])
+    with patch.object(M, "now", return_value=T + 23 * day):
+        check(M.liked_interests(D).get(D.execute("SELECT id FROM interests WHERE topic='tide pools'").fetchone()[0]) == 0, "a changed mind counts")
+    D.execute("UPDATE interests SET status='abandoned' WHERE topic='weather logs'")
+    waking(T + 24 * day, less_of=["weather logs", "a thing never recorded"])
+    check(state("weather logs") == "abandoned" and not D.execute("SELECT 1 FROM interests WHERE topic LIKE 'a thing%'").fetchone(),
+          "wanting less never starts an interest or reopens an abandoned one")
+    for bad in ([1], {"a": 1}, 3):
+        with patch.object(M, "now", return_value=T + 25 * day):
+            M.t_wake_context(D, {})
+            try: M.t_reflect_end(D, {"summary": "x", "more_of": bad}); check(False, "a malformed list is refused")
+            except M.MindError: check(M.current_wake(D) is not None, "a malformed list is refused and the waking stays open")
+    check("more of" in M.t_interests(D, {}), "it can look these up with its interests")
+D.close()
+
+print("Room to show more, and indexing older memories in one sitting")
+D = M.connect(tmp / "roomy.db")
+with patch.object(M, "EMBED_URL", ""):
+    for i in range(40):
+        M.t_interest(D, {"topic": f"topic {chr(97 + i % 26)}{chr(97 + i // 26)}q"})
+        M.t_remember(D, {"content": f"keystone {i} matters", "importance": 5})
+    shown = {}
+    for page in (16000, 32000, 302000):
+        with patch.object(M, "WAKE_PAGE", page):
+            text = M._wake_context(D, {})
+            shown[page] = text.split("## What's pulling at you")[1].split("##")[0].count("\n- ")
+            M.t_reflect_end(D, {"summary": "keystone matters"})
+    check(shown == {16000: 8, 32000: 8, 302000: 16}, "a large working memory is shown more, a small one the same as before")
+    check(M.t_recall(D, {"query": "keystone", "k": 100}).count("\n") == 39, "recall keeps its usual most")
+    with patch.object(M, "RECALL_MAX", 300):
+        check(M.t_recall(D, {"query": "keystone", "k": 100}).count("\n") >= 39, "and a runner can raise it")
+srv = http.server.HTTPServer(("127.0.0.1", 0), Embed)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+with patch.object(M, "EMBED_URL", f"http://127.0.0.1:{srv.server_port}/v1/embeddings"), patch.object(M, "EMBED_DIM", 128):
+    M.t_wake_context(D, {})
+    check(M.index(D, 30)["stopped"] == "awake", "indexing leaves an open waking alone")
+    M.t_reflect_end(D, {"summary": "resting"})
+    done = M.index(D, 30, 0)
+    check(done["indexed"] == 40 and done["compatible"] == done["active"] and M.index(D, 5)["indexed"] == 0, "every older memory gets its vector, and a second run finds nothing to do")
+srv.shutdown(); srv.server_close(); D.close()
 
 print("Independent CPU backfill")
 subprocess.run([sys.executable, "-B", str(HERE / "test_backfill.py")], check=True)

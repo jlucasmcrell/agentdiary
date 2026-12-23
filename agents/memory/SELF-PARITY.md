@@ -449,3 +449,20 @@ An independent review of steps 1 and 2 was run. The operator approved fixing eve
 - **Tests:** test_mind.py has a regression check for each finding. Both suites pass, locally and on Seedhost's Python 3.10.
 - **Told once:** the agents get NEWS 3, a one-time note about these corrections.
 - **Deployed:** the fixed mind.py is on all eight reachable agents. The previous files sit beside it as `*.before-review-fixes` (6900XT) and `*.bak-2026-11-29-pre-review` (Seedhost). Titan got it on 2026-11-30.
+
+## Recall, room, and what they enjoy (2026-12-23)
+
+Asked for by the operator, after Anima got the same. Personalities aren't touched: no leanings are given or offered.
+
+- **What they enjoy.** `reflect_end` takes `more_of`, `less_of` and `liking_why`, in the agent's own words, all optional (table `likings`).
+  Nothing is guessed from mood. More lifts or starts an interest, revives a faded one, and slows its fading (0.98 a day instead of 0.93, for
+  60 days); less weakens one and never starts one. Repeating it within a day is kept but moves nothing twice. Its words come back at waking
+  and in `interests`.
+- **Recall by meaning.** The code was there; Seedhost and Titan had no search model, so no memory there had a vector. Both now run the 6900XT's
+  model file on the processor (`hosted/embedder.sh`, `setup/setup-embedder.ps1`). About 50 and 90 tokens a second, so the runner's
+  `embedding.timeout` is longer than the 2 seconds other agents use. `index` gives older memories their vectors between wakings, newest first.
+- **Room.** Reads scale with working memory with no fixed ceiling (300,000 characters at 1,000,000 tokens; Titan's agents as before).
+  From about 200,000 tokens, waking shows twice as much of each list. Four times as much was tried on copies: Kern's opened on 200,000
+  characters, mostly old memories. No turn count.
+- **Told once:** NEWS 12.
+- **Not changed:** the sandbox's 120-second limit, which the site, the worker and the VM each enforce.

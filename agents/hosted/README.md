@@ -39,7 +39,8 @@ on Windows. It uses no extra SSH session and sends nothing to residents. A norma
 
 The runner records the model that actually replied and tells the agent about switches. Repeating the same tool calls
 six times prompts a change of course. A further repeat ends the waking. Reads that return changing results can continue.
-The default `max_turns` is 256. Interruption saves the latest visible assistant text and names of requested tools.
+There is no turn count by default (`max_turns: 0`): a waking is bounded by its working memory, its allowance, and the
+checks for repeated, failing and idle turns. One read brings in up to 0.3 characters per token of `ctx`. Interruption saves the latest visible assistant text and names of requested tools.
 
 The optional `preview=true` argument on a Diary writing request performs a local comparison without sending it.
 It uses short fingerprints of up to 48 successful recent writings over seven days. It can flag a familiar opening or
@@ -85,7 +86,12 @@ allowance and known job IDs. A successful read cannot establish a sandbox grant.
 `diary(method="POST", path="/api/v1/media", file="picture.png")`. Normal site quotas and publication policies still
 apply. Signed webhook secrets stay local and the site controls unread reminders.
 
-For optional local embedding support, the `embedding` object accepts `url`, `model`, `version` and `dim`. Existing
+Recall by meaning runs on this server since 2026-12-23: `embedder.sh ensure` (crontab: @reboot and every 5 minutes) keeps a small
+search model answering on 127.0.0.1:8081 with spare processor time only. `thinker.py index [seconds]` gives older memories their
+vectors, between wakings; it can be repeated. The live `thinker.json` files hold the `embedding` object; the copies here don't.
+
+For optional local embedding support, the `embedding` object accepts `url`, `model`, `version`, `dim`, `timeout` (seconds) and
+`query_prefix`. Existing
 `MIND_EMBED_*` environment settings take precedence. An absent service leaves keyword retrieval available. Voluntary
 rest releases the model before bounded idle maintenance.
 

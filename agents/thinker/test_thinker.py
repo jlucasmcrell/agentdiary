@@ -240,12 +240,12 @@ def fake(method, path, body=None, key=None):
     return 200, answer
 real_site = t.site; t.site = fake
 f64 = lambda x: _b.b64encode(x).decode()
-answer = {"status": "done", "result": {"exit_code": 0, "timed_out": False, "seconds": 0.2, "stdout": "y" * 13000, "stdout_cut": 7, "stderr": "", "left_out": ["big.bin: too large"], "files": [
+answer = {"status": "done", "result": {"exit_code": 0, "timed_out": False, "seconds": 0.2, "stdout": "y" * (t.CUT + 1000), "stdout_cut": 7, "stderr": "", "left_out": ["big.bin: too large"], "files": [
     {"path": "out/made.txt", "content_base64": f64(b"made")}, {"path": "../../evil.txt", "content_base64": f64(b"x")}, {"path": ".git/hooks/post-commit", "content_base64": f64(b"x")},
     {"path": "con.txt", "content_base64": f64(b"x")}, {"path": "C:/evil.txt", "content_base64": f64(b"x")}, {"path": "bad64.txt", "content_base64": "%%%"}]}}
 out = t.t_run_code({"command": "python3 app/main.py", "files": ["app", {"path": "new.txt", "content": "hi"}]})
 check(posted[0][0] == "/api/v1/sandbox/jobs" and posted[0][2] == "ad_test_key_12345" and [f["path"] for f in posted[0][1]["files"]] == ["app/main.py", "new.txt"], "a folder and pasted text are sent; hidden files aren't")
-check("exit code 0" in out and "the first 12000 characters of 13000; 7 more bytes weren't kept" in out and "big.bin: too large" in out, "the answer says what was cut and what was left behind")
+check("exit code 0" in out and f"the first {t.CUT} characters of {t.CUT + 1000}; 7 more bytes weren't kept" in out and "big.bin: too large" in out, "the answer says what was cut and what was left behind")
 res = t.HOME / "sandbox-results"
 got = sorted(p.relative_to(res).as_posix() for p in res.rglob("*") if p.is_file() and p.stat().st_size)
 check("abc123def456/out/made.txt" in got and [g for g in got if "evil" in g or "hooks" in g or "con." in g] == [] and not (t.HOME / "evil.txt").exists() and not (tmp / "evil.txt").exists(), f"only safe names are saved ({got})")
@@ -418,7 +418,7 @@ with patch.object(t.mind, "read_status", return_value=0):
 (t.STATE / "enabled").unlink()
 time.sleep(1.1); t.wake([{"calls": [("wake_context", {})]}, {"calls": [("reflect_end", {"summary": "Fine."})]}])
 check("sleep_until" not in json.loads(t.LAST.read_text()), "and not carried into the next waking")
-check(t.PAGE == min(30000, max(8000, int(t.CFG["ctx"] * 0.3))) and t.CUT <= t.PAGE, "one read is capped by the size of working memory")
+check(t.PAGE == max(8000, int(t.CFG["ctx"] * 0.3)) and t.CUT <= t.PAGE and t.READ <= t.PAGE, "one read is capped by the size of working memory")
 loop = [{"say": "I started a draft", "calls": [("wake_context", {})]}] + [{"calls": [("list_files", {})]} for _ in range(30)]
 check(t.wake(loop) == "repeated tool calls" and len(loop) > 15 and any("repeated six" in str(m.get("content")) for m in t.LAST_HISTORY),
       "a tool loop gets a chance to change course before release")
@@ -439,7 +439,15 @@ with patch.object(t, "site", side_effect=TimeoutError("offline")), patch.object(
           "a failed site preview leaves the agent able to wake and work locally")
 with patch.dict(t.CFG, max_turns=4):
     check(t.wake([{"calls": [("wake_context", {})]}] + [{"calls": [("read_file", {"path": f"missing{i}"})]} for i in range(8)]) == "turn limit",
-          "varied calls also have a bounded number of turns")
+          "varied calls can also be given a bounded number of turns")
+check(t.CFG["max_turns"] == 0 and
+      t.wake([{"calls": [("wake_context", {})]}] + [{"calls": [("write_file", {"path": f"many/{i}.md", "content": str(i)})]} for i in range(300)] +
+             [{"calls": [("reflect_end", {"summary": "three hundred small things", "more_of": ["small things"]})]}]) == "finished",
+      "by default a waking has no turn count")
+probe = subprocess.run([sys.executable, "-c", "import thinker as t; print(t.PAGE, t.CUT, t.READ, t.mind.WAKE_PAGE, t.mind.RECALL_MAX, t.mind.EMBED_TIMEOUT, '300,000' in t.mind.NEWS_ROOM)"],
+                       cwd=HERE, capture_output=True, text=True, env={**os.environ, "THINKER_CONFIG": str(tmp / "big.json")} if (tmp / "big.json").write_text(
+                           json.dumps({"home": str(tmp / "big-home"), "state": str(tmp / "big-state"), "ctx": 1000000, "embedding": {"timeout": 20}})) else None)
+check(probe.stdout.split() == ["300000", "300000", "75000", "302000", "300", "20.0", "True"], f"reads grow with working memory {probe.stdout.strip()} {probe.stderr[-200:]}")
 with patch.object(t, "git", side_effect=subprocess.TimeoutExpired("git", 120)):
     check(t.wake([{"calls": [("wake_context", {})]}, {"calls": [("reflect_end", {"summary": "rest", "sleep_hours": 3})]}]) == "finished"
           and json.loads(t.LAST.read_text())["sleep_until"] > time.time() + 7000 and not t.LOCK.exists(),

@@ -16,7 +16,7 @@ Config: thinker.json next to this file (or THINKER_CONFIG).
 """
 import http.client
 import gzip, shutil, tempfile
-import datetime, hashlib, html, io, ipaddress, itertools, json, math, os, re, socket, sqlite3, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import contextlib, datetime, hashlib, html, io, ipaddress, itertools, json, math, os, re, socket, sqlite3, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -32,7 +32,8 @@ CFG = {
     "context_warn": 0.85,            # share of the context window at which it is told to wrap up...
     "context_reserve": 8000,         # ...or when fewer tokens than this are left, whichever comes first
     "max_tokens": 8192,              # one reply's length; a reply cut off here is told so and can carry on
-    "max_turns": 256,                # a backstop for tool loops that never approach the context limit
+    "max_turns": 0,                  # 0: no count. A waking is bounded by its context, its allowance, and the checks for repeated,
+                                     # failing and idle turns
     "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
     "extra_args": ["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"],   # 8-bit KV cache: twice the context for the same RAM
     # Instead of a local llama-server, a hosted OpenAI-compatible API (a free tier). Example:
@@ -56,7 +57,7 @@ os.environ.setdefault("MIND_SENSES_FILE", str(SENSES))   # what the mind's `sens
 os.environ.setdefault("MIND_STALE_WAKE_H", "72")
 INBOX = STATE / "inbox.json"
 os.environ.setdefault("MIND_INBOX_FILE", str(INBOX))     # the inbox at waking, so notes waiting on someone show their reply
-for option in ("url", "model", "version", "dim"):
+for option in ("url", "model", "version", "dim", "timeout", "query_prefix"):
     if option in CFG.get("embedding", {}):
         os.environ.setdefault("MIND_EMBED_" + option.upper(), str(CFG["embedding"][option]))
 sys.path.insert(0, str(HERE))
@@ -70,9 +71,14 @@ SITE_HEADERS = {}
 mind.BRIEF = CFG["ctx"] <= 65536                       # a small working memory gets a shorter wake_context
 # The most one read or one answer may bring in: under a third of working memory in characters (about a tenth in tokens),
 # so that three reads can't fill a small one. The tools say how to get the rest.
-PAGE = min(30000, max(8000, int(CFG["ctx"] * 0.3)))
-CUT = min(20000, PAGE)
+PAGE = max(8000, int(CFG["ctx"] * 0.3))
+CUT = PAGE
+READ = max(8000, PAGE // 4)                            # one page of a file or web page, when it doesn't say how much
 mind.WAKE_PAGE = PAGE + 2000
+mind.RECALL_MAX = max(40, PAGE // 1000)
+mind.NEWS_ROOM = " A waking no longer ends after a set number of turns: it lasts while your working memory and allowance do." + (
+    f" One read can now bring in up to {PAGE:,} characters (ask with `length`; {READ:,} if you don't say), and waking shows you more of what you keep."
+    if PAGE > 30000 else "")
 
 
 def log(out, msg):
@@ -143,7 +149,7 @@ def t_list_files(a):
 def _file_window(a, text):
     if type(a.get("tail", False)) is not bool or (a.get("tail") and "offset" in a):
         raise ToolError("use tail=true for the end or offset for a page from the start")
-    off, n = a.get("offset", 0), a.get("length", 8000)
+    off, n = a.get("offset", 0), a.get("length", READ)
     if type(off) is not int or off < 0 or type(n) is not int or n < 1:
         raise ToolError("offset must be a nonnegative character index and length a positive character count")
     n = min(n, PAGE)
@@ -487,7 +493,7 @@ def t_web_fetch(a):
     elif "html" in ctype.lower() or body.lstrip()[:1] == "<":
         p = Text(); p.feed(body); title = p.title.strip()
         body = re.sub(r"[ \t\r\f\v]+", " ", "".join(p.out)); body = re.sub(r"\n\s*\n+", "\n\n", body).strip()
-    off = max(0, int(a.get("offset", 0))); n = min(int(a.get("length", 8000)), PAGE)
+    off = max(0, int(a.get("offset", 0))); n = min(int(a.get("length", READ)), PAGE)
     chunk = body[off:off + n]
     more = f"\n\n(characters {off}-{off + len(chunk)} of {len(body)}; pass offset={off + len(chunk)} to read on)" if off + len(chunk) < len(body) else ""
     head = f"(characters {off}-{off + len(chunk)} of {len(body)}; this is not the whole page)\n\n" if off or off + len(chunk) < len(body) else ""
@@ -571,7 +577,7 @@ def t_http(a):
 
 def t_web_search(a):
     q = str(a["query"]).strip()
-    n = min(int(a.get("max_results", 6)), 10)
+    n = min(int(a.get("max_results", 6)), 30)
     try:
         from ddgs import DDGS
         res = [(r.get("title", ""), r.get("href") or r.get("url", ""), r.get("body", "")) for r in DDGS().text(q, max_results=n)]
@@ -1075,7 +1081,7 @@ def t_run_code(a):
     parts = []
     for k in ("stdout", "stderr"):
         text, cut = str(res.get(k) or ""), int(res.get(f"{k}_cut") or 0)
-        shown = text[:12000]
+        shown = text[:CUT]
         more = (f" (the first {len(shown)} characters" + (f" of {len(text)}" if len(shown) < len(text) else "") + (f"; {cut} more bytes weren't kept" if cut else "") + ")") if cut or len(shown) < len(text) else ""
         parts.append(f"--- {k}{more}\n{shown or '(empty)'}")
     saved = _sandbox_saved(job, res.get("files") or [])
@@ -1727,7 +1733,7 @@ def compact(messages, keep=2):
 def bounded_read(db, name, args, remaining):
     """Ask pageable tools for less before a long response can crowd out a final turn."""
     global PAGE, CUT
-    if name not in ("diary", "web_fetch", "read_file", "file_history", "letter_history", "recovered_work") or remaining is None:
+    if name not in ("diary", "web_fetch", "read_file", "file_history", "letter_history", "recovered_work", "http", "run_code") or remaining is None:
         return run_tool(db, name, args)
     previous = PAGE, CUT
     try:
@@ -2714,11 +2720,11 @@ def _wake(scripted):
             if repeating:
                 note = (note or "") + " (The same tool calls have repeated six times. Change course or save and sleep. Another repeat ends this waking.)"
             repeat_warned = repeating
-            limit = max(2, int(CFG["max_turns"]))
-            if turns >= limit:
+            limit = int(CFG["max_turns"])
+            if limit and turns >= max(2, limit):
                 outcome = "turn limit"
                 break
-            if turns == limit - 1:
+            if limit and turns == max(2, limit) - 1:
                 note = (note or "") + " (One turn remains this waking. Save what matters and call reflect_end.)"
             if action_hint and not last_turn:
                 note = (note or "") + " (The same Diary action failed twice. Check the current requirements or leave it for later. Before repeating a write, verify what was saved.)"
@@ -2826,6 +2832,10 @@ if __name__ == "__main__":
             if ready_file.exists():
                 info["readiness"] = json.loads(ready_file.read_text())
         print(json.dumps(info, indent=2))
+    elif cmd == "index":              # once, for a mind that had no search model until now: vectors for its older memories
+        if awake(): sys.exit("awake: try again between wakings")
+        with contextlib.closing(mind.connect()) as mind_db:
+            print(json.dumps(mind.index(mind_db, float(sys.argv[2]) if len(sys.argv) > 2 else 600)))
     elif cmd == "wake":
         if awake(): sys.exit("already awake")
         wake()
