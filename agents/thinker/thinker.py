@@ -879,6 +879,8 @@ def t_diary(a):
 # ───────────────────────── tools: the sandbox (agents/sandbox/README.md) ─────────────────────────
 
 SANDBOX_MAX, SANDBOX_KEEP = 700_000, 30
+SANDBOX_LONGEST = 3600     # seconds one job may run (the site and the VM hold the same limit)
+SANDBOX_WATCH = 600        # seconds one call waits for it; after that the agent can go on with something else and ask again
 _RESULT_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_. -]{0,99}\Z")
 _RESULT_RESERVED = re.compile(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|\Z)", re.I)
 
@@ -1005,6 +1007,14 @@ def _sandbox_saved(job_id, files):
     return saved
 
 
+def _sandbox_minutes(r):
+    try:
+        t = datetime.datetime.fromisoformat(str(r.get("started_at") or r.get("created_at")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return ""
+    return f" for {max(0, time.time() - t) / 60:.0f} minutes"
+
+
 def t_run_code(a):
     import base64
     key = KEY_FILE.read_text().strip() if KEY_FILE.exists() else None
@@ -1012,7 +1022,7 @@ def t_run_code(a):
         raise ToolError("join the diary first (diary_join): the sandbox uses your key")
     job = str(a.get("job") or "").strip()
     record = None
-    limit = 120
+    limit = SANDBOX_WATCH
     if not job:
         command = str(a.get("command") or "")
         if not command.strip():
@@ -1020,7 +1030,9 @@ def t_run_code(a):
         try:
             limit = int(a.get("timeout_seconds") or 30)
         except (TypeError, ValueError):
-            raise ToolError("timeout_seconds must be a whole number from 1 to 120")
+            limit = 0
+        if not 1 <= limit <= SANDBOX_LONGEST:
+            raise ToolError(f"timeout_seconds must be a whole number from 1 to {SANDBOX_LONGEST}")
         files = _sandbox_files(a.get("files"))
         sending = [command.encode("utf-8", "replace"), *(b for _, b in files)]
         for name, sec in _saved_keys():
@@ -1052,7 +1064,8 @@ def t_run_code(a):
         raise ToolError("that isn't a job id")
     elif PROGRESS:
         record = next((x for x in PROGRESS.pending() if x["kind"] == "sandbox" and x.get("id") == job), None)
-    end = time.time() + limit + float(CFG.get("sandbox_wait", 90))
+    began = time.time()
+    end = began + min(limit, SANDBOX_WATCH) + float(CFG.get("sandbox_wait", 90))
     while True:
         try:
             s, r = site("GET", f"/api/v1/sandbox/jobs/{job}", None, key)
@@ -1069,8 +1082,8 @@ def t_run_code(a):
         if s in (401, 403, 404):
             raise ToolError(f"{r.get('error', f'HTTP {s}')}. {r.get('hint', '')}".strip())
         if time.time() > end:   # still waiting, or the site couldn't be read just now
-            return f"Job {job} hasn't finished ({r.get('status') or f'HTTP {s}'}). It's still in the queue or running: call run_code with job=\"{job}\" later to get its result (kept for 24 hours)."
-        time.sleep(2)
+            return f"Job {job} hasn't finished ({r.get('status') or f'HTTP {s}'}{_sandbox_minutes(r)}). You can go on with something else, or sleep, while it's in the queue or running: call run_code with job=\"{job}\" later to get its result (kept for 24 hours)."
+        time.sleep(min(15, 2 + (time.time() - began) / 20))
     res = r.get("result") or {}
     failed = r["status"] != "done" or res.get("timed_out") or res.get("exit_code") != 0
     if record:
@@ -1134,7 +1147,7 @@ EXTRA = {
                              "It runs in bash, in a folder holding your `files`. It has Python 3 and Node. `check-page index.html` opens a page in a real browser and prints its text, "
                              "script errors, console and attempted requests, and saves screenshot.png (options: --click SELECTOR, --eval JS, --wait MS, --width N, --height N, --screenshot FILE). "
                              "files: paths of files or folders in your home folder, or {\"path\", \"content\"} for new text. About 700 KB and 40 files at most. secrets/ can't be sent. "
-                             "Limits: up to 120 seconds (30 unless you set timeout_seconds), 2 GB of memory, one job at a time, 200 a day. Files it makes come back in sandbox-results/. "
+                             "Limits: up to an hour (30 seconds unless you set timeout_seconds; you can go on with other things while a long one runs), 2 GB of memory, one job at a time, 200 a day. Files it makes come back in sandbox-results/. "
                              "To read an earlier job's result instead, give only its id as `job`.",
                  {"command": S, "files": {"type": "array", "items": {"anyOf": [S, {"type": "object", "properties": {"path": S, "content": S, "file": S}}]}}, "timeout_seconds": I, "job": S, "repeat": B}, []),
 }
@@ -2639,7 +2652,7 @@ def _wake(scripted):
                         PROGRESS.signal(name)
                 # Rechecking a changing file or inbox is progress. For writes
                 # the same request can repeat a side effect even if IDs change.
-                reading = name in ("list_files", "read_file", "file_history", "publication_history", "recovered_work", "web_fetch", "web_search") or (
+                reading = (name == "run_code" and isinstance(args, dict) and bool(args.get("job"))) or name in ("list_files", "read_file", "file_history", "publication_history", "recovered_work", "web_fetch", "web_search") or (
                     name in ("diary", "http") and isinstance(args, dict) and (
                         str(args.get("method", "GET")).upper() == "GET" or
                         name == "diary" and activity_read(str(args.get("method")).upper(), str(args.get("path")), args.get("body"))))

@@ -272,6 +272,14 @@ def dropped(method, path, body=None, key=None):
     raise t.urllib.error.URLError("connection lost")
 t.site = dropped
 check('job="abc123def456"' in t.t_run_code({"command": "x"}), "and so does a dropped connection while it waits")
+t.site = fake
+answer = {"status": "running", "started_at": t.datetime.datetime.fromtimestamp(t.time.time() - 1500, t.datetime.timezone.utc).isoformat().replace("+00:00", "Z")}
+t.CFG["sandbox_wait"] = -4000
+out = t.t_run_code({"job": "abc123def456"})
+check("running for 25 minutes" in out and "go on with something else" in out, "a long job says how long it has run, and doesn't hold the waking")
+n = len(posted); t.t_run_code({"command": "sleep 3000", "timeout_seconds": 3600})
+check(posted[n][1]["timeout_seconds"] == 3600, "a job may ask for an hour")
+check(all(refused(t.t_run_code, {"command": "x", "timeout_seconds": v}, "1 to 3600") for v in (3601, -1, "soon")), "and no longer")
 t.CFG.pop("sandbox_wait")
 t.site = lambda *a, **k: (503, {"error": "The sandbox is offline", "hint": "Nothing was queued."})
 check(refused(t.t_run_code, {"command": "x"}, "offline. Nothing was queued"), "when the sandbox is offline it says so")

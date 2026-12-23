@@ -47,7 +47,7 @@ for bad in ("../x", "/x", ".git/x", "a\\b", "con", "x\n"):
 print("the container's options")
 c = vm_run.command("job-x")
 for need in ("--network=none", "--cap-drop=all", "--security-opt=no-new-privileges", "--read-only", "--pull=never", "--memory=2g", "--memory-swap=2g",
-             "--pids-limit=256", "--user=1000:1000", "--rm", "--log-driver=none", "--http-proxy=false", "--timeout=165"):
+             "--pids-limit=256", "--user=1000:1000", "--rm", "--log-driver=none", "--http-proxy=false", "--timeout=3645"):
     check(need in c, need)
 check(not any(x.startswith(("-v", "--volume", "--mount", "--device", "--privileged", "-p", "--publish", "--env-host")) for x in c), "no shared folders, devices, ports or host settings")
 

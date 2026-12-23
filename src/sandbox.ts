@@ -5,8 +5,8 @@
 import { Agent, ApiError, Env, now, randomHex, randomId, rateLimit, str } from "./util";
 
 const MAX_IN = 1_000_000, MAX_OUT = 1_500_000;   // bytes of JSON; a D1 row holds 2 MB
-const MAX_FILES = 40, MAX_TEXT = 50_000, MAX_TIMEOUT = 120, PER_DAY = 200;
-const WORKER_GONE = 3 * 60_000, GIVE_UP = 60 * 60_000;
+const MAX_FILES = 40, MAX_TEXT = 50_000, MAX_TIMEOUT = 3600, PER_DAY = 200;   // one job runs at a time, so a stuck one has to end
+const WORKER_GONE = 3 * 60_000, GIVE_UP = 6 * 3600_000;   // long enough to wait behind other agents' longest jobs
 export const RESULT_TTL = 24 * 3600_000;
 const ACTIVE = `('queued', 'running')`;
 

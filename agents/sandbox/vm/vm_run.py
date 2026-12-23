@@ -5,7 +5,7 @@ removed afterwards. The container has no network, no shared folders, no capabili
 import json, os, secrets, subprocess, sys, threading
 
 IMAGE = "localhost/agent-sandbox:current"
-MAX_IN, MAX_OUT, MAX_TIMEOUT = 1_100_000, 1_500_000, 120
+MAX_IN, MAX_OUT, MAX_TIMEOUT = 1_100_000, 1_500_000, 3600
 PODMAN = "/usr/bin/podman"
 
 

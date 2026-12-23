@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import host_worker as w
 
-KEYS = Path(sys.argv[1] if len(sys.argv) > 1 else r"C:\AgentSandbox\keys")
+KEYS = Path(next((a for a in sys.argv[1:] if not a.startswith("--")), r"C:\AgentSandbox\keys"))
 VM, HOST = "192.168.250.2", "192.168.250.1"
 SSH = r"C:\Program Files\Git\usr\bin\ssh.exe"   # the one the worker uses (why: see host_worker.py)
 ok = True
@@ -147,6 +147,8 @@ check(ran(r, "TRIED") and "MOUNTED" not in r["stdout"] and "uid=0" not in r["std
 print("limits")
 r = job("cd /sys/fs/cgroup && echo LIMITS $(cat memory.max) $(cat memory.swap.max) $(cat pids.max) $(cat cpu.max)")
 check(ran(r, "LIMITS 2147483648 0 256 200000 100000"), f"a real job's own limits: 2 GB of memory and no swap, 256 processes, 2 CPUs ({why(r)})")
+if "--long" in sys.argv:   # past the two minutes that were once the most
+    r = job("sleep 150; echo LASTED", timeout=300); check("LASTED" in r["stdout"] and r["seconds"] >= 150, "a job may run for longer than two minutes")
 t = time.time(); r = job("echo begun; sleep 60", timeout=3)
 check(r.get("timed_out") and "begun" in r["stdout"] and time.time() - t < 25, "time")
 t = time.time(); r = job("setsid sleep 300 >/dev/null 2>&1 & setsid sh -c 'while :; do :; done' & echo left", timeout=5)

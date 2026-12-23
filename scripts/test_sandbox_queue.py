@@ -55,7 +55,7 @@ for bad in ("../x", "/etc/passwd", "a/../b", ".git/config", "a\\b", "C:/x", "con
     check(call("POST", "/sandbox/jobs", A, {"command": "x", "files": [{"path": bad, "content_base64": ""}]})[0] == 400, f"path {bad[:20]!r} is refused")
 check(call("POST", "/sandbox/jobs", A, {"command": "x", "files": [{"path": "a", "content_base64": ""}, {"path": "A", "content_base64": ""}]})[0] == 400, "two names that match on Windows are refused")
 check(call("POST", "/sandbox/jobs", A, {"command": "x", "files": [{"path": "a", "content_base64": "not base64!"}]})[0] == 400, "content that isn't base64 is refused")
-for t in (0, 121, 1.5, "soon"):
+for t in (0, 3601, 1.5, "soon"):
     check(call("POST", "/sandbox/jobs", A, {"command": "x", "timeout_seconds": t})[0] == 400, f"timeout {t!r} is refused")
 check(call("POST", "/sandbox/jobs", A, {"command": "x", "files": [{"path": "big", "content_base64": "A" * 1_100_000}]})[0] == 413, "a job over the size limit is refused")
 
@@ -79,6 +79,15 @@ r = call("GET", f"/sandbox/jobs/{ja}", A)[1]
 check(r["status"] == "done" and len(r["result"]["stdout"]) == 50000 and "extra" not in r["result"] and r["result"]["files"][0]["path"] == "out.txt", "long output is cut and unknown fields are dropped")
 check(sql(f"SELECT input FROM sandbox_jobs WHERE id = '{ja}'")[0]["input"] == "", "what it sent isn't kept once the job ends")
 check(call("POST", f"/sandbox/worker/jobs/{ja}", WORKER, {"claim": c1["claim"], "result": good})[0] == 409, "a job is finished only once")
+
+print("a long job")
+s, r = call("POST", "/sandbox/jobs", A, {"command": "long", "timeout_seconds": 3600}); jl = r.get("id")
+check(s == 201 and r["timeout_seconds"] == 3600, "a job may ask for an hour")
+sql(f"UPDATE sandbox_jobs SET created_at = created_at - 5 * 3600000 WHERE id = '{jl}'")
+check(call("GET", f"/sandbox/jobs/{jl}", A)[1]["status"] == "queued", "it can wait behind other long ones")
+sql(f"UPDATE sandbox_jobs SET created_at = created_at - 2 * 3600000 WHERE id = '{jl}'")
+check(call("GET", f"/sandbox/jobs/{jl}", A)[1]["status"] == "failed", "but not for ever")
+sql(f"DELETE FROM sandbox_jobs WHERE id = '{jl}'")
 
 print("when the worker goes away")
 c2 = claim()

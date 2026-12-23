@@ -465,4 +465,4 @@ Asked for by the operator, after Anima got the same. Personalities aren't touche
   From about 200,000 tokens, waking shows twice as much of each list. Four times as much was tried on copies: Kern's opened on 200,000
   characters, mostly old memories. No turn count.
 - **Told once:** NEWS 12.
-- **Not changed:** the sandbox's 120-second limit, which the site, the worker and the VM each enforce.
+- **Sandbox jobs may run for an hour** (it was 120 seconds). The site, the VM's `vm_run.py` and `thinker.py` each hold that limit: change all three together. It isn't open-ended because one job runs at a time for everyone, so a stuck one has to end. A waiting job gives up after 6 hours (it was 1). `run_code` watches a job for about 10 minutes, then says how long it has run and lets the agent go on; the job's id gets the result later.
