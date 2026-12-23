@@ -242,7 +242,7 @@ def stream_reply(response, stall, output, warn_after, warn, lifetime=None):
     """Read llama.cpp SSE deltas, including function calls. Comments and empty deltas are not progress."""
     if "text/event-stream" not in response.headers.get("content-type", ""):
         return json.loads(response.read())
-    text, thought, calls, usage, timings, finish = [], [], {}, {}, {}, None
+    text, thought, calls, usage, timings, finish, model = [], [], {}, {}, {}, None, None
     started = last = time.monotonic()
     warned = False
     for line in response:
@@ -263,6 +263,7 @@ def stream_reply(response, stall, output, warn_after, warn, lifetime=None):
         if event.get("error"):
             raise RuntimeError("the model stopped streaming before completion")
         usage = event.get("usage") or usage
+        model = event.get("model") or model
         timings = event.get("timings") or timings
         for c in event.get("choices") or []:
             d = c.get("delta") or {}
@@ -274,7 +275,13 @@ def stream_reply(response, stall, output, warn_after, warn, lifetime=None):
             if d.get("content"): text.append(d["content"])
             if d.get("reasoning_content"): thought.append(d["reasoning_content"])
             for x in d.get("tool_calls") or []:
-                item = calls.setdefault(x.get("index", 0), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                at = x.get("index")
+                if at is None:   # some services leave the index out: a new id then starts a new call
+                    at = max(calls, default=0)
+                    if x.get("id") and calls.get(at, {}).get("id") not in (None, "", x["id"]):
+                        at += 1
+                item = calls.setdefault(at, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if x.get("extra_content"): item["extra_content"] = x["extra_content"]   # Gemini's signature on its call
                 if x.get("id"): item["id"] = x["id"]
                 for field in ("name", "arguments"):
                     item["function"][field] += (x.get("function") or {}).get(field) or ""
@@ -283,4 +290,4 @@ def stream_reply(response, stall, output, warn_after, warn, lifetime=None):
     message = {"role": "assistant", "content": "".join(text)}
     if thought: message["reasoning_content"] = "".join(thought)
     if calls: message["tool_calls"] = [calls[k] for k in sorted(calls)]
-    return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage, "timings": timings}
+    return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage, "timings": timings, **({"model": model} if model else {})}

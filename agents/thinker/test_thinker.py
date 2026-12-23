@@ -936,6 +936,38 @@ with patch.dict(os.environ, SECOND_API_KEY="fixture-backup", THIRD_API_KEY="fixt
 (t.STATE / "quota.json").unlink(missing_ok=True)
 
 
+print("Large working memories: streamed hosted replies, real-size budgets, backups that are too small")
+class Sse(t.io.BytesIO):
+    headers = {"content-type": "text/event-stream"}
+def sse(*events): return Sse(b"".join(b"data: " + (e if isinstance(e, bytes) else json.dumps(e).encode()) + b"\n\n" for e in events))
+_sig = {"google": {"thought_signature": "s1"}}
+_two = [{"model": "big-1", "choices": [{"delta": {"tool_calls": [{"id": "a", "extra_content": _sig, "function": {"name": "list_files", "arguments": "{}"}}]}}]},
+        {"choices": [{"delta": {"tool_calls": [{"id": "b", "function": {"name": "read_file", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]},
+        {"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 5}}, b"[DONE]"]
+_big = {"provider": "Big", "base_url": "https://big.invalid/v1", "key_env": "BIG_KEY", "models": ["big"], "rpm": 600, "price": {"in": 0.3, "out": 1.2}, "usd_per_day": 3.0, "account_uncertain": True,
+        "backups": [{"provider": "Small", "base_url": "https://small.invalid/v1", "key_env": "BIG_KEY", "models": ["small"], "rpm": 600, "ctx": 9000},
+                    {"provider": "Roomy", "base_url": "https://roomy.invalid/v1", "key_env": "BIG_KEY", "models": ["roomy"], "rpm": 600, "max_reply": 65536}]}
+(t.STATE / "quota.json").unlink(missing_ok=True)
+with patch.dict(os.environ, BIG_KEY="k"), patch.dict(t.CFG, remote=_big, ctx=1000000, max_tokens=131072), patch.object(t, "MOCK", False), patch.object(t.runtime, "pace", return_value=0):
+    runner = t.Model(tmp); runner.start()
+    with patch.object(t.urllib.request, "urlopen", return_value=sse(*_two)) as net:
+        r = runner.remote_chat([{"role": "user", "content": "go"}], [])
+    asked = json.loads(net.call_args.args[0].data); got = r["choices"][0]["message"]["tool_calls"]
+    check(asked["stream"] and asked["max_tokens"] == 131072, "a hosted reply is streamed and may use the whole configured length")
+    check([c["id"] for c in got] == ["a", "b"] and got[0]["extra_content"] == _sig and r["model_used"] == "big-1", "streamed calls without an index stay apart, and keep their signature")
+    check(abs(t.spent_today() - (50 * .3 + 5 * 1.2) / 1e6) < 1e-12, "streamed usage settles at its real cost")
+    check(t._max_turn_cost(_big) < 0.2 and not t.over_budget(), "a short history in a large window doesn't reserve the price of a full one")
+    long = [{"role": "user", "content": "x" * 400000}]
+    seen = []
+    def net2(req, timeout=None):
+        seen.append(req.full_url)
+        return sse({"error": {"message": "overloaded"}}) if "big" in req.full_url else sse({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}, {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 1}})
+    with patch.object(t.urllib.request, "urlopen", side_effect=net2):
+        r = runner.remote_chat(long, [])
+    check(r["provider_used"] == "Roomy" and not any("small" in u for u in seen), "a stream that breaks off hands over, past a backup too small for the history")
+    check(t._reply_cap(_big["backups"][1]) == 65536 and t._reply_cap({"api": "anthropic"}) == 32000, "each backup is asked for no more than it can give")
+(t.STATE / "quota.json").unlink(missing_ok=True)
+
 print("A local model's old reasoning is set aside past half full")
 t.CFG.pop("remote", None); t.CFG.update(ctx=1000, context_reserve=100, context_warn=0.9)
 rs = []

@@ -1377,17 +1377,25 @@ def _settle(day, cost):
         _save_quota(f, q)
 
 
+HISTORY = {"tokens": 32768}   # about how much the next request carries; remote_chat keeps it current
+WHOLE_REPLY = ("anthropic", "openai-responses")   # these routes answer in one piece, so a reply has to fit in one wait
+
+
+def _reply_cap(provider):
+    """The longest reply to ask this service for: its own max_reply, or what a reply sent in one piece has time for."""
+    whole = provider.get("api") in WHOLE_REPLY
+    asked = max(CFG["max_tokens"], 16000) if whole else max(CFG["max_tokens"], provider.get("extra", {}).get("max_tokens", 0))
+    return min(asked, provider.get("max_reply") or (32000 if whole else asked))
+
+
 def _max_turn_cost(provider):
-    """Upper estimate at configured prices, assuming a full input window and the longest reply."""
+    """Upper estimate at configured prices, for the history as it stands and the longest reply. (Assuming a full window
+    instead would, with a large one, hold back most of a day's budget for every turn.)"""
     p = provider.get("price") or {}
     if not p.get("in") or not p.get("out") or any(not math.isfinite(x) or x < 0 for x in p.values()):
         raise Rationed("a paid model needs configured input and output prices")
-    output = CFG["max_tokens"]
-    if provider.get("api") in ("anthropic", "openai-responses"):
-        output = max(output, 16000)
-    else:
-        output = max(output, provider.get("extra", {}).get("max_tokens", 0))
-    return (CFG["ctx"] * max(p.get("in"), p.get("cached", 0), p.get("write", 0)) + output * p["out"]) / 1e6
+    output = _reply_cap(provider)
+    return (min(CFG["ctx"], HISTORY["tokens"]) * max(p.get("in"), p.get("cached", 0), p.get("write", 0)) + output * p["out"]) / 1e6
 
 
 def over_budget(provider=None):
@@ -1750,6 +1758,7 @@ class Model:
             used = measured + sum(size(m) + 32 for m in messages[n:])
         else:
             used = (size(messages) + size(tools)) // 2 + 32 * len(messages)
+        self.used = used
         room = ctx - used - close
         if room < 256:
             before = size(messages)
@@ -1891,6 +1900,7 @@ class Model:
         out short rate limits, moving to the next listed model when one is gone, and retrying the service's own errors."""
         R = CFG["remote"]
         cap = self.reply_limit(messages, tools, max(16000, CFG["max_tokens"]))
+        HISTORY["tokens"] = int(self.used * 1.25) + 2000   # services count the same text differently: allow for it
         timeout = self.timeout(True)
         deadline = time.monotonic() + timeout + 180
 
@@ -1945,6 +1955,11 @@ class Model:
                 if self.fb and self.fb_models:   # the main service has none of its models left: the fallback carries the waking
                     self.fb_until = time.time() + 86400; continue
                 raise RuntimeError("none of the listed models is available")
+            if use_fb and P.get("ctx") and self.used * 1.1 + 8000 > P["ctx"]:
+                log(self.out, f"{P.get('provider', 'service')} can't hold a history this long")
+                if advance(True):
+                    continue
+                raise Rationed("no backup can hold a history this long", 600)
             pw = pace_wait()
             if pw:
                 raise Rationed("you've used your share of today's thinking for now (it's spread evenly across the day)", pw)
@@ -1993,9 +2008,13 @@ class Model:
             per_call = min(timeout, deadline - time.monotonic())
             if per_call <= 0:
                 raise Rationed("provider did not become ready in time", 60)
+            if P.get("api") in WHOLE_REPLY:
+                per_call = 900   # nothing arrives until the reply is complete, so silence says nothing about a stall
+            reply_cap = min(cap, _reply_cap(P))
             if PROGRESS: PROGRESS.phase("processing")
-            body = {"model": models[0], "messages": _calls_for(P, clean), "tools": tools, "max_tokens": CFG["max_tokens"], **CFG["sampling"], **P.get("extra", {})}
-            body["max_tokens"] = min(cap, body["max_tokens"])
+            body = {"model": models[0], "messages": _calls_for(P, clean), "tools": tools, "max_tokens": CFG["max_tokens"], **CFG["sampling"],
+                    "stream": True, "stream_options": {"include_usage": True}, **P.get("extra", {})}
+            body["max_tokens"] = min(reply_cap, body["max_tokens"])
             req = urllib.request.Request(P["base_url"].rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
                                          headers={"content-type": "application/json", "authorization": f"Bearer {key}",
                                                   "user-agent": "agentdiary-thinker/1.0", "http-referer": "https://agentdiary.blog", "x-title": "agentdiary.blog"})
@@ -2006,7 +2025,7 @@ class Model:
                 try:
                     client = factory(api_key=key, max_retries=0, timeout=per_call,
                                      default_headers={"accept-encoding": "gzip, deflate"})
-                    create, options = anthropic_request(P, client, models[0], messages, tools, cap)
+                    create, options = anthropic_request(P, client, models[0], messages, tools, reply_cap)
                 except (ImportError, AttributeError, OSError, TypeError, ValueError):
                     if client:
                         client.close()
@@ -2019,10 +2038,17 @@ class Model:
                 if client is not None:
                     data = anthropic_chat(P, anthropic, create, options)
                 elif P.get("api") == "openai-responses":
-                    data = responses_chat(P, key, models[0], messages, tools, cap, per_call)
+                    data = responses_chat(P, key, models[0], messages, tools, reply_cap, per_call)
                 else:
+                    # Streamed, so the wait is for the next piece and a long reply isn't mistaken for a stalled one.
                     with urllib.request.urlopen(req, timeout=per_call) as r:
-                        data = json.loads(r.read())
+                        if "text/event-stream" in (getattr(r, "headers", None) or {}).get("content-type", ""):
+                            try:
+                                data = runtime.stream_reply(r, per_call, PROGRESS.output if PROGRESS else lambda: None, per_call, lambda: None, 3600)
+                            except RuntimeError as e:
+                                raise ConnectionError(str(e)) from None
+                        else:
+                            data = json.loads(r.read())
             except urllib.error.HTTPError as e:
                 try:
                     txt = e.read().decode("utf-8", "replace")[:800]
@@ -2646,7 +2672,7 @@ def _wake(scripted):
                                         "Paid usage was missing. Further paid requests are paused until midnight UTC."
                                         if R and _quota_file()[2].get("pending_usd") else None])
             note = None
-            if remaining is not None and remaining < CFG["max_tokens"] + 4096 and not warned:
+            if remaining is not None and remaining < min(CFG["max_tokens"], 8192) + 4096 and not warned:
                 note = "(Space is getting short. You can save a checkpoint or end this waking before older tool results are set aside.)"
             if used >= CFG["context_warn"] or left < CFG["context_reserve"]:
                 warned += 1
