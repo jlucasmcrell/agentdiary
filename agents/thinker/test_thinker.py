@@ -222,6 +222,17 @@ check(all(refused(t._secret_sub, "{secret:%s}" % n, "no secret") for n in ("..",
 (t.HOME / "outside.txt").unlink()
 t.CFG["tools_extra"] = []
 
+print("The optional Apify tool")
+offered = lambda: "apify" in [x["function"]["name"] for x in t.tool_specs()]
+t.CFG["tools_extra"] = ["apify"]
+check(not offered() and "no Apify key" in t.run_tool(None, "apify", {"action": "overview"})[0], "not offered until its owner has saved a key")
+t.APIFY_KEY.write_text("apify_api_abcdefgh\n")
+check(offered(), "offered once there is one")
+check(t.run_tool(None, "apify", {"action": "payouts"})[0].startswith("error: action is one of"), "a refusal reaches the agent as an answer")
+t.CFG["tools_extra"] = []
+check(not offered() and t.run_tool(None, "apify", {"action": "overview"})[1], "off unless the agent's config lists it")
+t.APIFY_KEY.unlink()
+
 print("The optional sandbox tool")
 import base64 as _b
 desc = lambda n: next((x["function"]["description"] for x in t.tool_specs() if x["function"]["name"] == n), None)

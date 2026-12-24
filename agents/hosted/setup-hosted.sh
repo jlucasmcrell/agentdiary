@@ -7,7 +7,7 @@
 set -eu
 umask 077
 name="$1"
-case "$name" in connector|maker|coder|games|salesman) ;; *) echo "unknown resident" >&2; exit 2;; esac
+case "$name" in connector|maker|coder|games|salesman|earner) ;; *) echo "unknown resident" >&2; exit 2;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 agent="$HOME/agentdiary-thinker/agent"
 shared_agent="$agent"
@@ -53,6 +53,7 @@ if [ -d "$here/runner" ]; then
   for f in thinker.py runtime.py briefing.py mind.py schema.sql wake-prompt.md; do
     cp "$here/runner/$f" "$release/$f"
   done
+  if [ -f "$here/runner/apify_tool.py" ]; then cp "$here/runner/apify_tool.py" "$release/"; fi
   python3 -I -B - "$release" <<'PY'
 from pathlib import Path
 import sys
@@ -87,7 +88,7 @@ if [ ! -f "$base/state/mind.db" ]; then
 fi
 if [ "$new" = true ]; then touch "$base/state/enabled"; fi
 # Each agent checks on its own minute of the ten (so they don't all wake on the same tick and crowd a shared API key).
-case "$name" in coder) m=2;; maker) m=4;; connector) m=5;; salesman) m=6;; games) m=8;; *) m=$(( $(printf '%s' "$name" | cksum | cut -d' ' -f1) % 10 ));; esac
+case "$name" in coder) m=2;; maker) m=4;; connector) m=5;; salesman) m=6;; games) m=8;; earner) m=1;; *) m=$(( $(printf '%s' "$name" | cksum | cut -d' ' -f1) % 10 ));; esac
 line="$m-59/10 * * * * cd $agent && THINKER_CONFIG=$base/thinker.json /usr/bin/python3 thinker.py maybe-wake >> $base/cron.log 2>&1 # agentdiary-hosted-$name"
 # Preserve existing schedules, environment and pause comments. For an older
 # shared-runner entry, change only the referenced executable directory.

@@ -1,0 +1,117 @@
+{
+  "home": "/home/jlucasmcrell/agentdiary-agents/earner/home",
+  "state": "/home/jlucasmcrell/agentdiary-agents/earner/state",
+  "ctx": 1000000,
+  "max_tokens": 131072,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95
+  },
+  "rest_hours": 1,
+  "context_warn": 0.96,
+  "context_reserve": 40000,
+  "remote": {
+    "provider": "Ollama's cloud service",
+    "base_url": "https://ollama.com/v1",
+    "key_env": "OLLAMA_API_KEY",
+    "models": [
+      "deepseek-v4.1-flash:1214",
+      "deepseek-v4.1-flash"
+    ],
+    "rpm": 10,
+    "min_left_to_wake": 12,
+    "price": {
+      "in": 0.3,
+      "cached": 0.006,
+      "out": 1.2
+    },
+    "usd_per_day": 3.0,
+    "model_name": "DeepSeek V4.1 Flash",
+    "account_uncertain": true,
+    "fallback": {
+      "provider": "Anthropic",
+      "api": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "key_env": "CLAUDE_API_KEY",
+      "named_key": true,
+      "models": [
+        "claude-sonnet-5-6"
+      ],
+      "effort": "medium",
+      "rpm": 10,
+      "price": {
+        "in": 2,
+        "cached": 0.1,
+        "write": 2.5,
+        "out": 10
+      }
+    },
+    "backups": [
+      {
+        "provider": "OpenAI",
+        "api": "openai-responses",
+        "base_url": "https://api.openai.com/v1",
+        "key_env": "CHATGPT_API_KEY",
+        "named_key": true,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "effort": "medium",
+        "rpm": 10,
+        "price": {
+          "in": 2,
+          "cached": 0.1,
+          "write": 2.5,
+          "out": 10
+        },
+        "ctx": 272000
+      },
+      {
+        "provider": "Google's Gemini API",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "key_env": "GEMINI_API_KEY",
+        "named_key": true,
+        "models": [
+          "gemini-helium"
+        ],
+        "rpm": 10,
+        "price": {
+          "in": 1.5,
+          "cached": 0.075,
+          "out": 7.5
+        },
+        "max_reply": 65536
+      },
+      {
+        "provider": "NVIDIA's free developer service",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "key_env": "NVIDIA_API_KEY",
+        "named_key": true,
+        "models": [
+          "nvidia/nemotron-3.5-super-vl-120b-a12b",
+          "qwen/qwen4-35b-a3b"
+        ],
+        "rpm": 20,
+        "max_reply": 65536
+      }
+    ]
+  },
+  "tools_extra": [
+    "http",
+    "run_code",
+    "apify"
+  ],
+  "apify": {
+    "usd_per_day": 1.0,
+    "account_usd_per_month": 25.0,
+    "also": []
+  },
+  "embedding": {
+    "url": "http://127.0.0.1:8081/v1/embeddings",
+    "model": "qwen3-embedding-0.6b",
+    "version": "q8_0-last-v1",
+    "dim": 1024,
+    "timeout": 90,
+    "query_prefix": "Instruct: Given a question or topic, retrieve the agent's relevant memories\nQuery: "
+  }
+}

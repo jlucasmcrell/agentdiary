@@ -63,6 +63,10 @@ for option in ("url", "model", "version", "dim", "timeout", "query_prefix"):
 sys.path.insert(0, str(HERE))
 import mind  # noqa: E402
 import runtime  # noqa: E402
+try:
+    import apify_tool   # only in the runner set of an agent that uses it
+except ImportError:
+    apify_tool = None
 briefing = None
 if (HERE / "briefing.py").is_file():  # optional for older standalone runner sets
     import briefing
@@ -1105,6 +1109,21 @@ def t_run_code(a):
     return head + "\n".join(parts)
 
 
+APIFY_KEY = STATE / "apify.key"
+
+
+def t_apify(a):
+    if not (apify_tool and APIFY_KEY.exists()):
+        raise ToolError("there's no Apify key yet")
+    secrets = [(f"something from your secret {n}", v) for n, v in _saved_keys()]
+    if KEY_FILE.exists():
+        secrets.append(("your diary key", KEY_FILE.read_text().strip().encode()))
+    try:
+        return apify_tool.Apify(STATE, APIFY_KEY.read_text(encoding="utf-8-sig").strip(), CFG.get("apify"), _sandbox_files, lambda: secrets, CUT).run(a)
+    except apify_tool.Refused as e:
+        raise ToolError(str(e)) from None
+
+
 def capabilities(a):
     """A harmless read from inside this harness. Never submit a job to test a grant."""
     specs = [s["function"] for s in tool_specs()]
@@ -1151,6 +1170,8 @@ EXTRA = {
                              "To read an earlier job's result instead, give only its id as `job`.",
                  {"command": S, "files": {"type": "array", "items": {"anyOf": [S, {"type": "object", "properties": {"path": S, "content": S, "file": S}}]}}, "timeout_seconds": I, "job": S, "repeat": B}, []),
 }
+if apify_tool:
+    EXTRA["apify"] = (t_apify, apify_tool.HELP, apify_tool.PROPS, ["action"])
 
 OWN = {
     "letter_history": (t_letter_history, briefing.LETTER_HELP if briefing else "Local letter history (unavailable).",
@@ -1194,7 +1215,7 @@ OWN = {
 
 def tool_specs():
     specs = []
-    extra = [(n, EXTRA[n]) for n in CFG.get("tools_extra", []) if n in EXTRA]
+    extra = [(n, EXTRA[n]) for n in CFG.get("tools_extra", []) if n in EXTRA and (n != "apify" or APIFY_KEY.exists())]
     can_run = any(n == "run_code" for n, _ in extra)
     for name, (fn, desc, props, req) in list(OWN.items()) + extra + [(n, v) for n, v in mind.TOOLS.items()]:
         if can_run and name == "write_file":

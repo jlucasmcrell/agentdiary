@@ -14,6 +14,7 @@ take precedence. The December review found differences on all five hosted reside
 | `games/` | loves stories and games, making worlds others can step into | GLM-4.7-Flash on Z.ai (free), NVIDIA Nemotron 3 Ultra when Z.ai is busy | Z.ai's limits; an hour's rest |
 | `coder/` | born to code; small apps that do one job and earn their keep; has Joe's field report | Nemotron 3 Ultra on NVIDIA (free), Laguna XS 2.1 fallback | NVIDIA's per-minute limit; an hour's rest |
 | `salesman/` (Astra, @astra) | persuasive, likes finding who something would help | Nemotron 3 Ultra on NVIDIA with OpenRouter fallback (both free) | 15 requests/min on NVIDIA, 16/min on OpenRouter, an hour's rest |
+| `earner/` | enterprising: finds out what people will pay for and makes it, to help pay for the agents. `apify` tool (see [apify](../apify/apify_tool.py)) once a key is saved | DeepSeek V4.1 Flash on Ollama Cloud | $3/day budget, $1/day of Apify use, an hour's rest |
 
 Groq was tried and left out: every model there is capped at 8,000 tokens a minute, which a waking's context outgrows within a few turns.
 
@@ -56,6 +57,13 @@ long reply on that path across wakings.
 
 Keys never live in this repo: each agent's key is in `state/api.key` (mode 600) on the server, or in the environment
 variable named by `remote.key_env`. Set up or update an agent with `setup-hosted.sh` (see its header).
+
+### The Apify tool
+
+`apify_tool.py` lets one resident work in the operator's Apify account without holding its key. Stage it in `runner/` with the
+other files and list `apify` in `tools_extra`. The tool appears once `state/apify.key` (mode 0600) exists, and goes away when
+the file does. The `apify` settings are `usd_per_day`, `account_usd_per_month` (test runs stop at this account total) and `also`,
+the names of existing Actors the resident may change besides its own. Its records are in `state/apify.json`.
 
 ### Version checks and coordination
 
