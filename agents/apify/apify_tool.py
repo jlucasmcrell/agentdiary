@@ -4,12 +4,14 @@ An Apify key that can create or change tools (Apify calls them Actors) opens the
 it: the runner reads it from state/apify.key, outside the agent's home, and offers only the actions below. There is no
 action for payouts, billing, account settings, keys, deleting anything, or running other people's Actors.
 
-- It can change only Actors it created itself, or ones the owner lists in the settings ("apify": {"also": ["name"]}).
+- It can change only Actors it created itself, or ones the owner opens to it in the settings: "apify": {"also": ["name"]} lends
+  the code of those named for repairs, and {"also": "all"} opens every Actor in the account as if it had made them.
 - Every Actor it saves, and every test run, has limited permissions: the running code can't reach the account.
 - Test runs and builds count against a daily allowance (usd_per_day). Each reserves its worst case until its real cost is known.
 - Customers' code changes only through `release`: for a public Actor, save, build and run use a separate trial version, and
   release moves customers to the exact build whose trial run succeeded. `undo` puts the build before it back.
-- An Actor lent through the settings can be repaired, not repriced, renamed, published or unpublished.
+- An Actor lent by name can be repaired, not repriced, renamed, published or unpublished.
+- A trial version starts with the live version's environment variables. Secret ones are never shown or changed here.
 - An Actor is published only after its newest build has finished a test run, and with a price or an explicit free=true.
 - What customers pay isn't in Apify's API (its run lists hold only the account's own runs, checked December 2026), so nothing here
   pretends to report it: the overview shows users and public runs, and real sales come from the owner.
@@ -29,17 +31,17 @@ MAX_EVENT_USD = 5.0
 HELP = ("Work on Apify, a marketplace of small web tools (\"Actors\") that people and AI agents pay to run, in your human's account. "
         "The key stays with the runner. Actions: overview (every Actor in the account with its users, public runs, success and prices, and your allowance; money earned isn't in Apify's API), "
         "actor (one Actor's details; source=true for the code of one you may change), "
-        "save (name, title, description, files: creates an Actor or changes one; files you leave out stay as they are; optional categories, seo_title, seo_description, memory, timeout), "
+        "save (name, title, description, files: creates an Actor or changes one; files you leave out stay as they are; optional variables (environment variables by name, shown with source=true), categories, seo_title, seo_description, memory, timeout), "
         "build (name), run (name, input, memory, timeout: a test run you pay for from your daily allowance), "
         "for a public Actor these three use a trial version customers don't get (run with live=true tries what customers get now): release (name) gives them the build you've tested, undo (name) goes back to the one before; check (id of a build or run of yours), "
         "log (id), output (id, limit), price (name, events: [{event, title, description, usd, primary, one_time}]), "
-        "publish (name, or free=true if it has no price) and unpublish (name). You can change only Actors you made or were given. "
+        "publish (name, or free=true if it has no price) and unpublish (name). You can change Actors you made and any your human has opened to you; overview marks them. "
         "files are paths in your home folder or {\"path\", \"content\"}; an actor/ folder becomes .actor/. Apify's documentation starts at https://docs.apify.com/llms.txt.")
 _S, _I, _B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
 PROPS = {"action": {"type": "string", "enum": ["overview", "actor", "save", "build", "run", "check", "log", "output", "release", "undo", "price", "publish", "unpublish"]},
          "name": _S, "title": _S, "description": _S, "seo_title": _S, "seo_description": _S, "categories": {"type": "array", "items": _S},
          "files": {"type": "array", "items": {"anyOf": [_S, {"type": "object", "properties": {"path": _S, "content": _S, "file": _S}}]}},
-         "live": _B, "input": {"type": "object"}, "memory": _I, "timeout": _I, "id": _S, "limit": _I, "source": _B, "free": _B,
+         "variables": {"type": "object", "additionalProperties": _S}, "live": _B, "input": {"type": "object"}, "memory": _I, "timeout": _I, "id": _S, "limit": _I, "source": _B, "free": _B,
          "events": {"type": "array", "items": {"type": "object", "properties": {"event": _S, "title": _S, "description": _S, "usd": {"type": "number"}, "primary": _B, "one_time": _B}}}}
 
 
@@ -110,13 +112,16 @@ class Apify:
     def find(self, name):
         return next((x for x in self.call("GET", "/actors", my=1, limit=1000).get("items", []) if x.get("name") == name), None)
 
+    def lent(self, name):
+        return self.cfg["also"] == "all" or name in self.cfg["also"]
+
     def changeable(self, a, own=False):
-        """The full Actor, if the agent may change it. With own=True, only one it made."""
+        """The full Actor, if the agent may change it. With own=True, only one it made or, with "all", any in the account."""
         n = self.name(a)
         aid = self.book["mine"].get(n)
-        if own and not aid and n in self.cfg["also"]:
+        if own and not aid and self.cfg["also"] != "all" and self.lent(n):
             raise Refused(f"{n} was lent to you for repairs: its code is yours to fix, the rest is your human's to change. Write to them if something else should change")
-        if not aid and n in self.cfg["also"]:
+        if not aid and self.lent(n):
             aid = (self.find(n) or {}).get("id")
         if not aid:
             raise Refused(f"{n} isn't one you may change: only Actors you made with `save`, or ones your human has put in your settings")
@@ -211,7 +216,7 @@ class Apify:
             s = d.get("stats") or {}
             r = s.get("publicActorRunStats30Days") or {}
             rows.append({"name": d["name"], "title": d.get("title"), "public": bool(d.get("isPublic")), "listed_in_store": d.get("isListed"),
-                         "you_may_change_it": d["id"] in mine or d["name"] in self.cfg["also"],
+                         "you_may_change_it": d["id"] in mine or self.lent(d["name"]),
                          "users_30_days": s.get("totalUsers30Days"), "users_ever": s.get("totalUsers"),
                          "public_runs_30_days": r.get("TOTAL", 0), "succeeded": r.get("SUCCEEDED", 0),
                          "prices_usd": self.prices((d.get("pricingInfos") or [None])[-1])})
@@ -231,7 +236,8 @@ class Apify:
         out = {k: d.get(k) for k in ("name", "username", "title", "description", "isPublic", "categories", "seoTitle", "seoDescription", "stats", "defaultRunOptions", "actorPermissionLevel", "notice")}
         out["prices_usd"] = self.prices((d.get("pricingInfos") or [None])[-1])
         out["versions"] = [{"versionNumber": v.get("versionNumber"), "buildTag": v.get("buildTag"), "sourceType": v.get("sourceType"),
-                            **({"files": [{"path": f.get("name"), "content": f.get("content") if f.get("format") != "BASE64" else "(not text)"} for f in v.get("sourceFiles") or []]} if a.get("source") else {})}
+                            **({"files": [{"path": f.get("name"), "content": f.get("content") if f.get("format") != "BASE64" else "(not text)"} for f in v.get("sourceFiles") or []],
+                               "variables": {e["name"]: "(secret)" if e.get("isSecret") else e.get("value") for e in v.get("envVars") or []}} if a.get("source") else {})}
                            for v in d.get("versions") or []]
         return out
 
@@ -273,7 +279,7 @@ class Apify:
         aid = self.book["mine"].get(n)
         if not aid:
             there = self.find(n)
-            if there and n not in self.cfg["also"]:
+            if there and not self.lent(n):
                 raise Refused(f"the account already has an Actor called {n}, and it isn't one you may change. Choose another name")
             aid = (there or {}).get("id")
         meta = {}
@@ -298,8 +304,8 @@ class Apify:
         d = self.call("GET", f"/actors/{aid}")
         if meta:
             self.changeable(a, own=True)
-            d = self.call("PUT", f"/actors/{aid}", {**meta, "actorPermissionLevel": "LIMITED_PERMISSIONS"})
-        if not a.get("files"):
+            d = self.call("PUT", f"/actors/{aid}", {**meta, **({"actorPermissionLevel": "LIMITED_PERMISSIONS"} if n in self.book["mine"] else {})})
+        if not a.get("files") and not a.get("variables"):
             return f"Saved {n}."
         # Customers of a public Actor keep what they have: the change goes to the trial version, on top of the live code.
         tag = "beta" if d.get("isPublic") else "latest"
@@ -307,7 +313,7 @@ class Apify:
         base = there if tag == "latest" or self.book["trial"].get(aid) else live
         if base and base.get("sourceType") != "SOURCE_FILES":
             raise Refused(f"{n}'s code is kept somewhere else ({base.get('sourceType')}), so it can't be changed here")
-        files = {"sourceType": "SOURCE_FILES", "buildTag": tag, "sourceFiles": self.source(a["files"], (base or {}).get("sourceFiles") or [])}
+        files = {"sourceType": "SOURCE_FILES", "buildTag": tag, "sourceFiles": self.source(a.get("files") or [], (base or {}).get("sourceFiles") or []), **self.variables(a, base, there)}
         if there:
             self.call("PUT", f"/actors/{aid}/versions/{there['versionNumber']}", files)
         else:
@@ -316,6 +322,25 @@ class Apify:
             self.book["trial"][aid] = True
             self.save_book()
         return f"Saved {n}. The new code takes effect when you build it." + (" It's a trial version: customers get it only when you use release." if tag == "beta" else "")
+
+    def variables(self, a, base, there):
+        """The environment variables to send with a changed version, or nothing where they already fit."""
+        want, have = a.get("variables") or {}, (base or {}).get("envVars") or []
+        secret = {e["name"] for e in have if e.get("isSecret")}
+        if secret:
+            # Apify never gives a secret's value back, so a list that holds one can't be copied or sent again.
+            if want:
+                raise Refused("this Actor keeps secret variables, so its variables are your human's to change. Its code is open to you")
+            if not secret <= {e["name"] for e in (there or {}).get("envVars") or []}:
+                raise Refused(f"the live version has secret variables ({', '.join(sorted(secret))}) that a trial version would lack. Ask your human to add them to it")
+            return {}
+        if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", str(k)) and isinstance(v, str) for k, v in want.items()):
+            raise Refused("`variables` is {NAME: text}")
+        if any(v and v in json.dumps(want, ensure_ascii=False).encode() for _, v in [("", self.key.encode())] + list(self.secrets())):
+            raise Refused("the variables contain one of your secrets")
+        if not want and base is there:
+            return {}
+        return {"envVars": [{"name": k, "value": v, "isSecret": False} for k, v in {**{e["name"]: e.get("value", "") for e in have}, **want}.items()]}
 
     def source(self, items, base=()):
         files = [(re.sub(r"^actor/", ".actor/", p), b) for p, b in self.read_files(items)]
@@ -387,7 +412,8 @@ class Apify:
         # The live version's source follows, so a later build of it doesn't bring the old code back.
         live, trial = self.version(d, "latest"), self.version(d, "beta")
         if live and trial:
-            self.call("PUT", f"/actors/{d['id']}/versions/{live['versionNumber']}", {"sourceType": "SOURCE_FILES", "buildTag": "latest", "sourceFiles": trial["sourceFiles"]})
+            self.call("PUT", f"/actors/{d['id']}/versions/{live['versionNumber']}", {"sourceType": "SOURCE_FILES", "buildTag": "latest", "sourceFiles": trial["sourceFiles"],
+                      **({} if any(e.get("isSecret") for v in (live, trial) for e in v.get("envVars") or []) else {"envVars": trial.get("envVars") or []})})
         return (f"Customers of {d['name']} now get the build you tested. If it goes wrong, undo puts the earlier one back."
                 + ("" if d["name"] in self.book["mine"] else " Tell your human in a letter what you changed and why, so their own copy of the code can follow."))
 

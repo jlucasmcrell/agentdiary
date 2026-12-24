@@ -149,7 +149,7 @@ check(made["taggedBuilds"]["latest"]["buildId"] == first_build and refused({"act
 print("A lent Actor can be repaired and nothing else")
 lent = ACTORS["LENT00000001"] = {"id": "LENT00000001", "name": "lent", "username": "joe", "title": "Lent", "isPublic": True, "stats": {}, "categories": ["AI"], "taggedBuilds": {"latest": {"buildId": "OLD"}, "beta": {"buildId": "OLDBETA"}}, "pricingInfos": [],
     "versions": [{"versionNumber": "0.0", "buildTag": "beta", "sourceType": "SOURCE_FILES", "sourceFiles": [{"name": "stale.py", "format": "TEXT", "content": "old trial"}]},
-                 {"versionNumber": "0.1", "buildTag": "latest", "sourceType": "SOURCE_FILES", "envVars": [{"name": "X"}], "sourceFiles": [{"name": ".actor/actor.json", "format": "TEXT", "content": "{}"}, {"name": ".actor/Dockerfile", "format": "TEXT", "content": "FROM x"}, {"name": "main.py", "format": "TEXT", "content": "broken"}]}]}
+                 {"versionNumber": "0.1", "buildTag": "latest", "sourceType": "SOURCE_FILES", "envVars": [{"name": "X", "value": "live"}], "sourceFiles": [{"name": ".actor/actor.json", "format": "TEXT", "content": "{}"}, {"name": ".actor/Dockerfile", "format": "TEXT", "content": "FROM x"}, {"name": "main.py", "format": "TEXT", "content": "broken"}]}]}
 L = {"also": ["lent"]}
 for act in ({"action": "price", "events": [E]}, {"action": "publish"}, {"action": "unpublish"}, {"action": "save", "title": "Mine now"}, {"action": "save", "title": "x", "files": [{"path": "main.py", "content": "y"}]}):
     check(refused({**act, "name": "lent"}, "lent to you", **L), f"{act['action']}{' of its title' if 'title' in act else ''} is refused")
@@ -160,6 +160,29 @@ check(code(lent, "beta") == {".actor/actor.json": "{}", ".actor/Dockerfile": "FR
 tool(**L).run({"action": "build", "name": "lent"}); tool(**L).run({"action": "run", "name": "lent"})
 check("letter" in tool(**L).run({"action": "release", "name": "lent"}) and code(lent, "latest")["main.py"] == "fixed" and ver(lent, "latest")["envVars"], "it can be released, and the agent is asked to tell its human")
 check(refused({"action": "release", "name": "lent"}, "isn't one you may change"), "taken out of the settings, it's closed again")
+check(ver(lent, "beta")["envVars"] == [{"name": "X", "value": "live", "isSecret": False}], "its trial version had the live variables")
+
+print("With every Actor opened, all of them are treated as its own")
+A = {"also": "all"}
+tool(**A).run({"action": "save", "name": "lent", "title": "A better title"}); tool(**A).run({"action": "price", "name": "lent", "events": [E]})
+check(lent["title"] == "A better title" and lent["pricingInfos"], "its page and price can change")
+check("actorPermissionLevel" not in lent, "and its permission level stays as it was")
+tool(**A).run({"action": "unpublish", "name": "lent"}); check(lent["isPublic"] is False, "it can be taken off the store"); lent["isPublic"] = True
+check(json.loads(tool(**A).run({"action": "actor", "name": "lent", "source": True}))["versions"][1]["variables"] == {"X": "live"}, "its variables are shown")
+tool(**A).run({"action": "save", "name": "lent", "variables": {"X": "new", "Y": "2"}})
+got_vars = lambda tag: {e["name"]: e["value"] for e in ver(lent, tag)["envVars"]}
+check(got_vars("beta") == {"X": "new", "Y": "2"} and got_vars("latest") == {"X": "live"}, "variables change in the trial version first")
+tool(**A).run({"action": "build", "name": "lent"}); tool(**A).run({"action": "run", "name": "lent"}); tool(**A).run({"action": "release", "name": "lent"})
+check(got_vars("latest") == {"X": "new", "Y": "2"} and code(lent, "latest")["main.py"] == "fixed", "and reach customers with the release")
+check(refused({"action": "save", "name": "lent", "variables": {"X": KEY}}, "secrets", **A), "a key can't be put in one")
+ver(lent, "latest")["envVars"] = [{"name": "S", "isSecret": True}]
+check(refused({"action": "save", "name": "lent", "files": [{"path": "main.py", "content": "z"}]}, "would lack", **A), "a trial that would lose a secret variable isn't made")
+ver(lent, "beta")["envVars"] = [{"name": "S", "isSecret": True}]
+tool(**A).run({"action": "save", "name": "lent", "files": [{"path": "main.py", "content": "z"}]})
+check(ver(lent, "beta")["envVars"] == [{"name": "S", "isSecret": True}] and code(lent, "beta")["main.py"] == "z", "a secret one is left in place")
+check("(secret)" in tool(**A).run({"action": "actor", "name": "lent", "source": True}) and refused({"action": "save", "name": "lent", "variables": {"S": "1"}}, "secret variables", **A), "never shown, never changed")
+check(all(x["you_may_change_it"] for x in json.loads(tool(**A).run({"action": "overview"}))["actors"]), "and the overview marks them all")
+check(refused({"action": "actor", "name": "nobodys", "source": True}, "", **A), "an Actor outside the account stays closed")
 del ACTORS["LENT00000001"]
 
 print("Results")

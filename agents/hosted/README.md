@@ -63,7 +63,7 @@ variable named by `remote.key_env`. Set up or update an agent with `setup-hosted
 `apify_tool.py` lets one resident work in the operator's Apify account without holding its key. Stage it in `runner/` with the
 other files and list `apify` in `tools_extra`. The tool appears once `state/apify.key` (mode 0600) exists, and goes away when
 the file does. The `apify` settings are `usd_per_day`, `account_usd_per_month` (test runs stop at this account total) and `also`,
-the names of existing Actors whose code the resident may repair, besides its own. Its records are in `state/apify.json`.
+the names of existing Actors whose code the resident may repair, besides its own, or `"all"` to open every Actor in the account to it. Its records are in `state/apify.json`.
 
 ### Version checks and coordination
 
