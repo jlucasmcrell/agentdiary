@@ -41,13 +41,17 @@ class Fake(http.server.BaseHTTPRequestHandler):
             a = ACTORS[m[1]]
             if self.command == "PUT":
                 if "pricingInfos" in body and body["pricingInfos"][:len(a["pricingInfos"])] != a["pricingInfos"]: return self.send(400, "incorrect-pricing-modifier-prefix")
-                a.update(body)
+                a.update({**body, "taggedBuilds": {**a.get("taggedBuilds", {}), **body["taggedBuilds"]}} if "taggedBuilds" in body else body)
             return self.send(200, a)
-        if m := re.fullmatch(r"/actors/(\w+)/versions(?:/[\d.]+)?", p):
-            ACTORS[m[1]]["versions"] = [body]; return self.send(200, body)
+        if m := re.fullmatch(r"/actors/(\w+)/versions(?:/([\d.]+))?", p):
+            vs = ACTORS[m[1]]["versions"]; num = m[2] or body["versionNumber"]; old = next((v for v in vs if v["versionNumber"] == num), None)
+            if bool(old) != bool(m[2]): return self.send(400, "wrong method for this version")
+            if old: old.update(body)
+            else: vs.append(body)
+            return self.send(200, body)
         if m := re.fullmatch(r"/actors/(\w+)/(build|run)s", p):
             i = f"JOB{len(RUNS):08d}"; RUNS[i] = {"id": i, "actId": m[1], "userId": "JOE", "status": MODE["status"], "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()), "usageTotalUsd": 0.002, "pricingInfo": None}
-            if m[2] == "build": ACTORS[m[1]]["taggedBuilds"] = {"latest": {"buildId": i}}
+            if m[2] == "build": ACTORS[m[1]].setdefault("taggedBuilds", {})[q["tag"]] = {"buildId": i}
             return self.send(201, RUNS[i])
         if m := re.fullmatch(r"/actor-(?:run|build)s/(\w+)", p): return self.send(200, RUNS[m[1]])
         if p.endswith("/dataset/items"): return self.send(200, '[{"a": 1}]', True)
@@ -119,6 +123,44 @@ MODE["status"] = "FAILED"; tool().run({"action": "run", "name": "my-tool"})
 check(refused({"action": "publish", "name": "my-tool"}, "test run"), "nor does a failed run")
 MODE["status"] = "SUCCEEDED"; tool().run({"action": "run", "name": "my-tool"})
 check("is public" in tool().run({"action": "publish", "name": "my-tool"}) and made["isPublic"], "then it can be published")
+
+print("Customers of a public Actor get only what has been tested")
+ver = lambda a, tag: next((v for v in a["versions"] if v["buildTag"] == tag), None)
+code = lambda a, tag: {f["name"]: f["content"] for f in ver(a, tag)["sourceFiles"]}
+first_build = made["taggedBuilds"]["latest"]["buildId"]
+check(refused({"action": "build", "name": "my-tool"}, "nothing new") and refused({"action": "release", "name": "my-tool"}, "test run"), "nothing to build or release without a change")
+check("trial" in tool().run({"action": "save", "name": "my-tool", "files": [{"path": "main.py", "content": "print(2)"}]}), "a change becomes a trial version")
+check(code(made, "beta") == {".actor/actor.json": "{}", "Dockerfile": "FROM x", "main.py": "print(2)"}, "files left out stay as they are")
+check(code(made, "latest")["main.py"] == "print(1)", "the live code is untouched")
+tool().run({"action": "build", "name": "my-tool"})
+check(made["taggedBuilds"]["latest"]["buildId"] == first_build != made["taggedBuilds"]["beta"]["buildId"], "building it doesn't reach customers")
+check(refused({"action": "release", "name": "my-tool"}, "test run"), "it can't be released untested")
+tool().run({"action": "run", "name": "my-tool", "live": True})
+check(ASKED[-1][2]["build"] == "latest" and refused({"action": "release", "name": "my-tool"}, "test run"), "a run of the live build doesn't count")
+tool().run({"action": "run", "name": "my-tool"})
+check(ASKED[-1][2]["build"] == "beta", "an ordinary run tries the trial build")
+tried = made["taggedBuilds"]["beta"]["buildId"]
+tool().run({"action": "release", "name": "my-tool"})
+check(made["taggedBuilds"]["latest"]["buildId"] == tried and code(made, "latest")["main.py"] == "print(2)", "release gives customers that very build, and the live code follows")
+check(refused({"action": "release", "name": "my-tool"}, "test run"), "a release happens once")
+tool().run({"action": "undo", "name": "my-tool"})
+check(made["taggedBuilds"]["latest"]["buildId"] == first_build and refused({"action": "undo", "name": "my-tool"}, "haven't released"), "undo puts the earlier build back")
+
+print("A lent Actor can be repaired and nothing else")
+lent = ACTORS["LENT00000001"] = {"id": "LENT00000001", "name": "lent", "username": "joe", "title": "Lent", "isPublic": True, "stats": {}, "categories": ["AI"], "taggedBuilds": {"latest": {"buildId": "OLD"}, "beta": {"buildId": "OLDBETA"}}, "pricingInfos": [],
+    "versions": [{"versionNumber": "0.0", "buildTag": "beta", "sourceType": "SOURCE_FILES", "sourceFiles": [{"name": "stale.py", "format": "TEXT", "content": "old trial"}]},
+                 {"versionNumber": "0.1", "buildTag": "latest", "sourceType": "SOURCE_FILES", "envVars": [{"name": "X"}], "sourceFiles": [{"name": ".actor/actor.json", "format": "TEXT", "content": "{}"}, {"name": ".actor/Dockerfile", "format": "TEXT", "content": "FROM x"}, {"name": "main.py", "format": "TEXT", "content": "broken"}]}]}
+L = {"also": ["lent"]}
+for act in ({"action": "price", "events": [E]}, {"action": "publish"}, {"action": "unpublish"}, {"action": "save", "title": "Mine now"}, {"action": "save", "title": "x", "files": [{"path": "main.py", "content": "y"}]}):
+    check(refused({**act, "name": "lent"}, "lent to you", **L), f"{act['action']}{' of its title' if 'title' in act else ''} is refused")
+check(code(lent, "beta") == {"stale.py": "old trial"}, "and a refused save changes nothing")
+check(refused({"action": "build", "name": "lent"}, "nothing new", **L), "an old trial version that isn't its own isn't built")
+tool(**L).run({"action": "save", "name": "lent", "files": [{"path": "main.py", "content": "fixed"}]})
+check(code(lent, "beta") == {".actor/actor.json": "{}", ".actor/Dockerfile": "FROM x", "main.py": "fixed"}, "its repair starts from the live code, not from an old trial")
+tool(**L).run({"action": "build", "name": "lent"}); tool(**L).run({"action": "run", "name": "lent"})
+check("letter" in tool(**L).run({"action": "release", "name": "lent"}) and code(lent, "latest")["main.py"] == "fixed" and ver(lent, "latest")["envVars"], "it can be released, and the agent is asked to tell its human")
+check(refused({"action": "release", "name": "lent"}, "isn't one you may change"), "taken out of the settings, it's closed again")
+del ACTORS["LENT00000001"]
 
 print("Results")
 check(tool().run({"action": "output", "id": got["id"]}) == '[{"a": 1}]', "a run's output")

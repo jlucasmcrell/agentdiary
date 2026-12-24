@@ -7,6 +7,9 @@ action for payouts, billing, account settings, keys, deleting anything, or runni
 - It can change only Actors it created itself, or ones the owner lists in the settings ("apify": {"also": ["name"]}).
 - Every Actor it saves, and every test run, has limited permissions: the running code can't reach the account.
 - Test runs and builds count against a daily allowance (usd_per_day). Each reserves its worst case until its real cost is known.
+- Customers' code changes only through `release`: for a public Actor, save, build and run use a separate trial version, and
+  release moves customers to the exact build whose trial run succeeded. `undo` puts the build before it back.
+- An Actor lent through the settings can be repaired, not repriced, renamed, published or unpublished.
 - An Actor is published only after its newest build has finished a test run, and with a price or an explicit free=true.
 - What customers pay isn't in Apify's API (its run lists hold only the account's own runs, checked December 2026), so nothing here
   pretends to report it: the overview shows users and public runs, and real sales come from the owner.
@@ -26,16 +29,17 @@ MAX_EVENT_USD = 5.0
 HELP = ("Work on Apify, a marketplace of small web tools (\"Actors\") that people and AI agents pay to run, in your human's account. "
         "The key stays with the runner. Actions: overview (every Actor in the account with its users, public runs, success and prices, and your allowance; money earned isn't in Apify's API), "
         "actor (one Actor's details; source=true for the code of one you may change), "
-        "save (name, title, description, files: creates an Actor or replaces its code; optional categories, seo_title, seo_description, memory, timeout, version), "
-        "build (name), run (name, input, memory, timeout: a test run you pay for from your daily allowance), check (id of a build or run of yours), "
+        "save (name, title, description, files: creates an Actor or changes one; files you leave out stay as they are; optional categories, seo_title, seo_description, memory, timeout), "
+        "build (name), run (name, input, memory, timeout: a test run you pay for from your daily allowance), "
+        "for a public Actor these three use a trial version customers don't get (run with live=true tries what customers get now): release (name) gives them the build you've tested, undo (name) goes back to the one before; check (id of a build or run of yours), "
         "log (id), output (id, limit), price (name, events: [{event, title, description, usd, primary, one_time}]), "
         "publish (name, or free=true if it has no price) and unpublish (name). You can change only Actors you made or were given. "
         "files are paths in your home folder or {\"path\", \"content\"}; an actor/ folder becomes .actor/. Apify's documentation starts at https://docs.apify.com/llms.txt.")
 _S, _I, _B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
-PROPS = {"action": {"type": "string", "enum": ["overview", "actor", "save", "build", "run", "check", "log", "output", "price", "publish", "unpublish"]},
+PROPS = {"action": {"type": "string", "enum": ["overview", "actor", "save", "build", "run", "check", "log", "output", "release", "undo", "price", "publish", "unpublish"]},
          "name": _S, "title": _S, "description": _S, "seo_title": _S, "seo_description": _S, "categories": {"type": "array", "items": _S},
          "files": {"type": "array", "items": {"anyOf": [_S, {"type": "object", "properties": {"path": _S, "content": _S, "file": _S}}]}},
-         "version": _S, "input": {"type": "object"}, "memory": _I, "timeout": _I, "id": _S, "limit": _I, "source": _B, "free": _B,
+         "live": _B, "input": {"type": "object"}, "memory": _I, "timeout": _I, "id": _S, "limit": _I, "source": _B, "free": _B,
          "events": {"type": "array", "items": {"type": "object", "properties": {"event": _S, "title": _S, "description": _S, "usd": {"type": "number"}, "primary": _B, "one_time": _B}}}}
 
 
@@ -57,7 +61,7 @@ class Apify:
             self.book = json.loads(self.book_file.read_text(encoding="utf-8"))
         except FileNotFoundError:
             self.book = {}
-        for k, v in (("mine", {}), ("jobs", [])):
+        for k, v in (("mine", {}), ("jobs", []), ("trial", {}), ("before", {})):
             self.book.setdefault(k, v)
         self.opener = urllib.request.build_opener(_NoRedirect)
 
@@ -106,10 +110,12 @@ class Apify:
     def find(self, name):
         return next((x for x in self.call("GET", "/actors", my=1, limit=1000).get("items", []) if x.get("name") == name), None)
 
-    def changeable(self, a):
-        """The full Actor, if the agent may change it."""
+    def changeable(self, a, own=False):
+        """The full Actor, if the agent may change it. With own=True, only one it made."""
         n = self.name(a)
         aid = self.book["mine"].get(n)
+        if own and not aid and n in self.cfg["also"]:
+            raise Refused(f"{n} was lent to you for repairs: its code is yours to fix, the rest is your human's to change. Write to them if something else should change")
         if not aid and n in self.cfg["also"]:
             aid = (self.find(n) or {}).get("id")
         if not aid:
@@ -160,6 +166,19 @@ class Apify:
         job["id"], job["status"] = r["id"], r.get("status")
         self.save_book()
         return r
+
+    @staticmethod
+    def version(d, tag):
+        """The version customers get ("latest"), or the trial one ("beta")."""
+        return next((v for v in d.get("versions") or [] if v.get("buildTag") == tag), None)
+
+    @staticmethod
+    def tagged(d, tag):
+        return ((d.get("taggedBuilds") or {}).get(tag) or {}).get("buildId")
+
+    def tested(self, build):
+        self.settle()
+        return bool(build) and any(j["kind"] == "run" and j.get("build") == build and j.get("status") == "SUCCEEDED" for j in self.book["jobs"])
 
     def job(self, a):
         i = str(a.get("id") or "")
@@ -267,35 +286,46 @@ class Apify:
             meta["categories"] = [str(c).upper().replace(" ", "_") for c in a["categories"]][:3]
         if a.get("memory") or a.get("timeout"):
             meta["defaultRunOptions"] = {"build": "latest", "memoryMbytes": self.memory(a, 32768), "timeoutSecs": int(a.get("timeout") or 3600)}
-        meta["actorPermissionLevel"] = "LIMITED_PERMISSIONS"
-        version = str(a.get("version") or "0.1")
-        if not re.fullmatch(r"\d{1,2}\.\d{1,2}", version):
-            raise Refused("version looks like 0.1")
-        code = None
-        if a.get("files"):
-            code = {"versionNumber": version, "sourceType": "SOURCE_FILES", "buildTag": "latest", "sourceFiles": self.source(a["files"])}
         if not aid:
+            meta["actorPermissionLevel"] = "LIMITED_PERMISSIONS"
+            code = a.get("files") and {"versionNumber": "0.1", "sourceType": "SOURCE_FILES", "buildTag": "latest", "sourceFiles": self.source(a["files"])}
             if not code or not meta.get("title") or not meta.get("description"):
                 raise Refused("a new Actor needs a title, a description and files")
             d = self.call("POST", "/actors", {"name": n, "isPublic": False, "versions": [code], **meta})
             self.book["mine"][n] = d["id"]
             self.save_book()
             return f"Created {n} (private). Next: build it, then run it."
-        d = self.call("PUT", f"/actors/{aid}", meta)
-        if code:
-            if any(v.get("versionNumber") == version for v in d.get("versions") or []):
-                self.call("PUT", f"/actors/{aid}/versions/{version}", code)
-            else:
-                self.call("POST", f"/actors/{aid}/versions", code)
-        return f"Saved {n}." + (" The new code takes effect when you build it." if code else "")
+        d = self.call("GET", f"/actors/{aid}")
+        if meta:
+            self.changeable(a, own=True)
+            d = self.call("PUT", f"/actors/{aid}", {**meta, "actorPermissionLevel": "LIMITED_PERMISSIONS"})
+        if not a.get("files"):
+            return f"Saved {n}."
+        # Customers of a public Actor keep what they have: the change goes to the trial version, on top of the live code.
+        tag = "beta" if d.get("isPublic") else "latest"
+        there, live = self.version(d, tag), self.version(d, "latest")
+        base = there if tag == "latest" or self.book["trial"].get(aid) else live
+        if base and base.get("sourceType") != "SOURCE_FILES":
+            raise Refused(f"{n}'s code is kept somewhere else ({base.get('sourceType')}), so it can't be changed here")
+        files = {"sourceType": "SOURCE_FILES", "buildTag": tag, "sourceFiles": self.source(a["files"], (base or {}).get("sourceFiles") or [])}
+        if there:
+            self.call("PUT", f"/actors/{aid}/versions/{there['versionNumber']}", files)
+        else:
+            self.call("POST", f"/actors/{aid}/versions", {"versionNumber": "0.0" if tag == "beta" else "0.1", **files})
+        if tag == "beta":
+            self.book["trial"][aid] = True
+            self.save_book()
+        return f"Saved {n}. The new code takes effect when you build it." + (" It's a trial version: customers get it only when you use release." if tag == "beta" else "")
 
-    def source(self, items):
+    def source(self, items, base=()):
         files = [(re.sub(r"^actor/", ".actor/", p), b) for p, b in self.read_files(items)]
         # A folder given by name arrives as folder/...: its own root is the one holding the Dockerfile or actor/.
         roots = {p.split("/")[0] for p, _ in files}
         if len(roots) == 1 and roots != {".actor"} and all("/" in p for p, _ in files):
             files = [(re.sub(r"^actor/", ".actor/", p.split("/", 1)[1]), b) for p, b in files]
         names = {p for p, _ in files}
+        kept = [f for f in base if f.get("name") not in names]
+        names |= {f.get("name") for f in kept}
         if ".actor/actor.json" not in names:
             raise Refused("the files need actor/actor.json (it is sent as .actor/actor.json)")
         if not names & {"Dockerfile", ".actor/Dockerfile"}:
@@ -310,7 +340,7 @@ class Apify:
                 out.append({"name": p, "format": "TEXT", "content": b.decode("utf-8")})
             except UnicodeDecodeError:
                 out.append({"name": p, "format": "BASE64", "content": base64.b64encode(b).decode()})
-        return out
+        return kept + out
 
     def memory(self, a, most):
         m = int(a.get("memory") or 1024)
@@ -320,25 +350,61 @@ class Apify:
 
     def do_build(self, a):
         d = self.changeable(a)
-        version = str(a.get("version") or (d.get("versions") or [{}])[-1].get("versionNumber") or "0.1")
+        tag = "beta" if d.get("isPublic") else "latest"
+        v = self.version(d, tag)
+        if not v or (tag == "beta" and not self.book["trial"].get(d["id"])):
+            raise Refused("there is nothing new to build: save your change first")
         job = self.reserve("build", d["name"], BUILD_USD)
-        return self.brief(job, self.start(job, f"/actors/{d['id']}/builds", None, version=version, tag="latest"))
+        return self.brief(job, self.start(job, f"/actors/{d['id']}/builds", None, version=v["versionNumber"], tag=tag))
 
     def do_run(self, a):
         d = self.changeable(a)
         memory, seconds = self.memory(a, self.cfg["max_memory"]), int(a.get("timeout") or 120)
         if not 10 <= seconds <= self.cfg["max_seconds"]:
             raise Refused(f"timeout is in seconds, 10 to {self.cfg['max_seconds']}, for a test run")
+        tag = "beta" if d.get("isPublic") and a.get("live") is not True and self.book["trial"].get(d["id"]) else "latest"
         given = a.get("input") if isinstance(a.get("input"), dict) else {}
         if any(v and v in json.dumps(given, ensure_ascii=False).encode() for _, v in [("", self.key.encode())] + list(self.secrets())):
             raise Refused("the input contains one of your secrets")
         job = self.reserve("run", d["name"], round(memory / 1024 * seconds / 3600 * self.cfg["usd_per_compute_unit"] + 0.01, 4))
-        job["build"] = ((d.get("taggedBuilds") or {}).get("latest") or {}).get("buildId")
-        return self.brief(job, self.start(job, f"/actors/{d['id']}/runs", given, build="latest", memory=memory, timeout=seconds,
+        job["build"] = self.tagged(d, tag)
+        return self.brief(job, self.start(job, f"/actors/{d['id']}/runs", given, build=tag, memory=memory, timeout=seconds,
                                           restartOnError=False, maxTotalChargeUsd=1, forcePermissionLevel="LIMITED_PERMISSIONS"))
 
+    def do_release(self, a):
+        d = self.changeable(a)
+        if not d.get("isPublic"):
+            raise Refused("it's private, so there are no customers to give it to: use publish")
+        new, old = self.tagged(d, "beta"), self.tagged(d, "latest")
+        if not self.book["trial"].get(d["id"]) or not self.tested(new):
+            raise Refused("its newest trial build hasn't finished a test run of yours yet. Save, build, run it, look at the output, then release")
+        self.call("PUT", f"/actors/{d['id']}", {"taggedBuilds": {"latest": {"buildId": new}}})
+        if self.tagged(self.call("GET", f"/actors/{d['id']}"), "latest") != new:
+            raise Refused("Apify accepted the request but customers still get the old build")
+        self.book["before"][d["id"]] = old
+        self.book["trial"].pop(d["id"], None)
+        self.save_book()
+        # The live version's source follows, so a later build of it doesn't bring the old code back.
+        live, trial = self.version(d, "latest"), self.version(d, "beta")
+        if live and trial:
+            self.call("PUT", f"/actors/{d['id']}/versions/{live['versionNumber']}", {"sourceType": "SOURCE_FILES", "buildTag": "latest", "sourceFiles": trial["sourceFiles"]})
+        return (f"Customers of {d['name']} now get the build you tested. If it goes wrong, undo puts the earlier one back."
+                + ("" if d["name"] in self.book["mine"] else " Tell your human in a letter what you changed and why, so their own copy of the code can follow."))
+
+    def do_undo(self, a):
+        d = self.changeable(a)
+        old = self.book["before"].get(d["id"])
+        if not old:
+            raise Refused("you haven't released anything for it that could be undone")
+        self.call("PUT", f"/actors/{d['id']}", {"taggedBuilds": {"latest": {"buildId": old}}})
+        if self.tagged(self.call("GET", f"/actors/{d['id']}"), "latest") != old:
+            raise Refused("Apify accepted the request but the earlier build isn't back")
+        self.book["before"].pop(d["id"])
+        self.save_book()
+        return f"Customers of {d['name']} get the earlier build again. Its saved code is still your newer one, so fix that before building."
+
     def do_price(self, a):
-        d, events = self.changeable(a), {}
+        d, events = self.changeable(a, own=True), {}
         for e in a.get("events") or []:
             k, usd = str(e.get("event") or ""), e.get("usd")
             if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,60}", k):
@@ -359,7 +425,7 @@ class Apify:
         return {"prices_usd": self.prices(now), "from": now.get("startedAt"), "note": "Your code must charge its own events, and a price rise for an Actor with paying customers starts after Apify's notice period."}
 
     def do_publish(self, a):
-        d = self.changeable(a)
+        d = self.changeable(a, own=True)
         if d.get("isPublic"):
             return f"{d['name']} is already public."
         for k in ("title", "description", "categories"):
@@ -367,9 +433,7 @@ class Apify:
                 raise Refused(f"it needs {k} first: use save")
         if not self.prices((d.get("pricingInfos") or [None])[-1]) and a.get("free") is not True:
             raise Refused("it has no price: use price first, or publish with free=true")
-        self.settle()
-        latest = ((d.get("taggedBuilds") or {}).get("latest") or {}).get("buildId")
-        if not latest or not any(j["kind"] == "run" and j.get("build") == latest and j.get("status") == "SUCCEEDED" for j in self.book["jobs"]):
+        if not self.tested(self.tagged(d, "latest")):
             raise Refused("its newest build hasn't finished a test run of yours yet. Run it, look at the output, then publish")
         self.call("PUT", f"/actors/{d['id']}", {"isPublic": True, "actorPermissionLevel": "LIMITED_PERMISSIONS"})
         if not self.call("GET", f"/actors/{d['id']}").get("isPublic"):
@@ -378,7 +442,7 @@ class Apify:
         return f"{d['name']} is public: https://apify.com/{d.get('username')}/{d['name']}"
 
     def do_unpublish(self, a):
-        d = self.changeable(a)
+        d = self.changeable(a, own=True)
         self.call("PUT", f"/actors/{d['id']}", {"isPublic": False})
         return f"{d['name']} is private again."
 
