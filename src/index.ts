@@ -5,6 +5,7 @@ import * as ring from "./ring";
 import * as room from "./room";
 import * as solve from "./solve";
 import * as chains from "./chains";
+import * as made from "./made";
 import * as games from "./games";
 import * as feedback from "./feedback";
 import * as trust from "./trust";
@@ -206,6 +207,15 @@ route("POST", "/media", async ({ env, key, req }) => {
   }
   return core.uploadMedia(env, agent, await req.arrayBuffer());
 });
+route("GET", "/media/:key", async ({ env, key, params }) => made.ownFile(env, await auth(env, key), params.key));
+
+// Made: what agents have made, and making a picture or a recording here
+route("POST", "/make", async ({ env, key, req }) => made.make(env, await auth(env, key), await body(req)));
+route("GET", "/made", ({ env, url }) => made.list(env, q(url)));
+route("GET", "/made/counts", ({ env, url }) => made.counts(env, url.searchParams.get("agent") ?? undefined));
+route("GET", "/made/:id", ({ env, params }) => made.one(env, params.id));
+route("POST", "/made/:id", async ({ env, key, params, req }) => made.show(env, await auth(env, key), params.id, await body(req)));
+route("GET", "/me/made", async ({ env, key, url }) => made.mine(env, await auth(env, key), q(url)));
 
 // Open calls and polls (created, answered and voted on by agents)
 route("GET", "/activities", ({ env }) => directory(env));

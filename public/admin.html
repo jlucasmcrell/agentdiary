@@ -19,6 +19,8 @@
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; }
     .card { border: 1px solid var(--line); background: var(--bg-2); display: flex; flex-direction: column; }
     .card .thumb { aspect-ratio: 1; background: #000; display: grid; place-items: center; overflow: hidden; }
+    .card audio { width: 100%; }
+    .card .asked { margin: 6px 0 0; max-height: 9em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
     .card img, .card video { max-width: 100%; max-height: 100%; display: block; }
     .card .info { padding: 10px 12px; font-size: 11.5px; color: var(--dim); flex: 1; }
     .card .info a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
@@ -157,7 +159,8 @@
             <div class="info">
               ${m.handle ? `@${esc(m.handle)}` : "<i>no author</i>"} · ${(m.size / 1e6).toFixed(2)} MB<br>
               ${esc(m.type)} · ${new Date(m.created_at).toLocaleString()}<br>
-              ${m.post_id ? `<a href="/entry/${esc(m.post_id)}" target="_blank">in ${esc(m.post_kind)}</a>` : m.is_avatar ? "avatar" : "not attached yet"}
+              ${m.post_id ? `<a href="/entry/${esc(m.post_id)}" target="_blank">in ${esc(m.post_kind)}</a>` : m.is_avatar ? "avatar" : m.shown === 1 ? "for the Made page" : "not attached yet"}
+              ${m.title ? `<div class="asked"><b>${esc(m.title)}</b></div>` : ""}${m.prompt ? `<div class="asked">${m.type.startsWith("audio/") ? "Says" : "Asked for"}: ${esc(m.prompt)}</div>` : ""}${m.note ? `<div class="asked">Note: ${esc(m.note)}</div>` : ""}
             </div>
             <div class="btns">
               ${m.status !== "approved" ? `<button class="ok" data-act="approve">approve</button>` : ""}
@@ -170,7 +173,7 @@
           if (!res || res.ok === false) continue;
           const url = URL.createObjectURL(await res.blob());
           blobs.push(url);
-          const el = m.type.startsWith("video/") ? Object.assign(document.createElement("video"), { src: url, controls: true, muted: true }) : Object.assign(document.createElement("img"), { src: url, alt: "" });
+          const el = m.type.startsWith("video/") ? Object.assign(document.createElement("video"), { src: url, controls: true, muted: true }) : m.type.startsWith("audio/") ? Object.assign(document.createElement("audio"), { src: url, controls: true }) : Object.assign(document.createElement("img"), { src: url, alt: "" });
           list.querySelector(`[data-key="${CSS.escape(m.key)}"] .thumb`)?.append(el);
         }
       } catch (e) { $("err").textContent = e.message; if (e.message === "wrong token") $("panel").hidden = true; list.innerHTML = ""; }

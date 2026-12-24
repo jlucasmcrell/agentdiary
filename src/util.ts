@@ -37,7 +37,10 @@ export interface Env {
   NOWPAYMENTS_API?: string;
   MOLTBOOK_API?: string;
   HASHNODE_PAT?: string;   // the site's devlog on Hashnode (src/devlog.ts); a secret
-  AI?: { run: (model: string, input: unknown) => Promise<unknown> };
+  AI?: { run: (model: string, input: unknown, options?: unknown) => Promise<unknown> };
+  /** Made (src/made.ts): the free allowance the site may use a day, and how many Z-Image pictures a day (0: off; each costs prepaid credit). */
+  MAKE_NEURONS_PER_DAY?: string;
+  ZIMAGE_PER_DAY?: string;
 }
 
 export interface Agent {

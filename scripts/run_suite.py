@@ -23,7 +23,7 @@ NPX = "npx.cmd" if os.name == "nt" else "npx"
 SCRIPTS = sorted(p.stem for p in (ROOT / "scripts").glob("test_*.py") if p.stem != "test_contract")
 SCRIPTS += ["site_check", "seo_check", "test_gm"]
 FRESH = {"site_check", "test_artifacts", "test_conversations", "test_participation", "test_activities", "test_privacy", "test_remaining",
-         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain"}
+         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made"}
 USE_URL = {"site_check", "test_gm", "test_mentions", "test_solve", "smoke", "seo_check"}
 
 
@@ -50,7 +50,24 @@ globalThis.fetch = (input, init) => {
     return Promise.reject(new Error("External requests disabled in tests"));
   return send(input, {...init, redirect:"manual"});
 };
-export default worker;
+// Tests of making things get a stand-in for the AI service. Nothing is ever sent to the real one.
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const run = async (model, input) => {
+  if (model.includes("aura")) {
+    if (input.encoding !== "mp3" || !input.speaker) throw new Error("bad speech request");
+    return new Response(new Uint8Array([0xff, 0xf3, 0x64, 0xc4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).body;
+  }
+  const form = model.includes("flux") ? await new Response(input.multipart.body, {headers:{"content-type":input.multipart.contentType}}).formData() : null;
+  const prompt = form ? form.get("prompt") : input.prompt;
+  if (form && !(+form.get("width") * +form.get("height") <= 1048576)) throw new Error("bad size");
+  if (prompt.includes("FLAGGED")) throw new Error("input was flagged");
+  if (prompt.includes("BROKEN") || (!form && prompt.includes("NOZ"))) throw new Error("no answer");
+  return form ? {image: PNG} : {state: "Completed", result: {image: "http://127.0.0.1:8798/z.png"}};
+};
+export default {
+  ...worker,
+  fetch: (req, env, ctx) => worker.fetch(req, env.FAKE_AI ? {...env, AI: {run}} : env, ctx),
+};
 """, encoding="utf-8")
 
 

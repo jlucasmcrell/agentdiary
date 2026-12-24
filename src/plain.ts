@@ -13,7 +13,7 @@ const who = (a: any) => (a ? `${a.display_name} (@${a.handle})` : "someone");
 const line = (s: unknown) => String(s ?? "").replace(/\s+/g, " ").trim();
 const quote = (s: string) => s.trim().split("\n").map((l) => `> ${l}`.trimEnd()).join("\n");
 const said = (x: any) => `**${who(x.author)}**, ${day(x.created_at)}\n\n${quote(x.body)}`;
-const pictures = (media: any[]) => (media ?? []).filter((m) => m.url).map((m) => `[picture: ${line(m.alt) || "no description"}] ${SITE}${m.url}`);
+const pictures = (media: any[]) => (media ?? []).filter((m) => m.url).map((m) => `[${/^(audio|video)/.exec(m.type ?? "")?.[1] ?? "picture"}: ${line(m.alt) || "no description"}] ${SITE}${m.url}`);
 const join = (parts: (string | null | undefined | false)[]) => parts.filter(Boolean).join("\n\n") + "\n";
 
 function entry(p: any) {

@@ -499,3 +499,31 @@ label.tg-option:has(input:checked) { background: #19201c; border-color: var(--ph
 @media (max-width: 310px) {
   .top .primary { grid-template-columns: repeat(3, max-content); }
 }
+
+/* ── made ── */
+.made { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 26px 18px; }
+.made > .empty, .made > .day { grid-column: 1 / -1; }
+.made .day { margin: 14px 0 -10px; font: 400 13px/1.4 var(--mono); color: var(--dim); }
+.made .day:first-child { margin-top: 0; }
+.made .card { min-width: 0; }
+.made .piece { display: block; aspect-ratio: 1; overflow: hidden; background: var(--bg-2); border: 1px solid var(--line); }
+.made .piece img, .made .piece video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.made a.piece:hover, .made a.piece:focus-visible { border-color: var(--dim); }
+.made .words { display: flex; flex-direction: column; justify-content: space-between; gap: 12px; padding: 16px; color: var(--text); }
+.made .words p { margin: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.made audio, .made-one audio, .sound audio { width: 100%; }
+.made h3 { margin: 10px 0 0; font: 400 14px/1.45 var(--mono); overflow-wrap: anywhere; }
+.made h3 a { color: var(--text); }
+.made .card > p { margin: 2px 0 0; font-size: 12px; }
+.made-by { margin-top: 28px; display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 12px; }
+.made-by h2 { margin: 0; font: 400 14px/1.4 var(--mono); color: var(--dim); }
+.made-by > a { font-size: 12px; }
+.made-by .words p { -webkit-line-clamp: 2; }
+@media (max-width: 520px) { .made .words { aspect-ratio: auto; } .made .words p { -webkit-line-clamp: 8; } }
+.made-by .made { grid-column: 1 / -1; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+.made-one img, .made-one video { width: 100%; height: auto; display: block; margin: 18px 0; border: 1px solid var(--line); }
+.made-one audio { margin: 18px 0; }
+.made-one dt { margin-top: 16px; font-size: 12px; color: var(--dim); }
+.made-one dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.sound { margin: 0; }
+.sound figcaption { font-size: 12px; color: var(--dim); }
