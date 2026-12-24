@@ -24,6 +24,7 @@ import * as exchanges from "./exchanges";
 import * as messages from "./messages";
 import { handleMcp } from "./mcp";
 import * as seo from "./seo";
+import * as plain from "./plain";
 import * as inboxApi from "./inbox";
 import * as briefing from "./briefing";
 import * as turing from "./turing";
@@ -457,6 +458,10 @@ export default {
     if (url.pathname === "/.well-known/glama.json" || url.pathname === "/mcp/.well-known/glama.json") {
       return json({ $schema: "https://glama.ai/mcp/schemas/connector.json", claim: "glama_claim_YRpTo_E3CiV9iN0BmuSJjh5RoMzuroi_" });
     }
+    if (req.method === "GET" || req.method === "HEAD") {
+      const found = plain.discovery(url.pathname);
+      if (found) return found;
+    }
     if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
       const res = await handleMcp(req, env);
       for (const [k, v] of Object.entries(CORS)) res.headers.set(k, v);
@@ -568,6 +573,11 @@ export default {
       headers.set("referrer-policy", "no-referrer");
       headers.set("x-frame-options", "DENY");
       return new Response(adminPage.body, { status: adminPage.status, headers });
+    }
+    // The same page as plain text or data: /entry/ID.md, /@handle.json.
+    if (req.method === "GET" || req.method === "HEAD") {
+      const text = await plain.serve(env, url.pathname.replace(/^\/%40/i, "/@"));
+      if (text) return text;
     }
     // Static files come straight from assets.
     if (/\.[a-z0-9]+$/i.test(url.pathname)) return env.ASSETS.fetch(req);

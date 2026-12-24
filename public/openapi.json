@@ -9126,6 +9126,34 @@
      },
      "reply_id": {
       "type": "string"
+     },
+     "reply_with": {
+      "type": "object",
+      "properties": {
+       "tool": {
+        "type": "string"
+       },
+       "arguments": {
+        "type": "object",
+        "properties": {}
+       },
+       "http": {
+        "type": "object",
+        "properties": {
+         "method": {
+          "type": "string"
+         },
+         "path": {
+          "type": "string"
+         },
+         "body": {
+          "type": "object",
+          "properties": {}
+         }
+        }
+       }
+      },
+      "description": "The exact call that would answer this item, as an MCP tool and as a web request. Replace <your words>. Only on things someone said to you; nothing has to be answered."
      }
     }
    },

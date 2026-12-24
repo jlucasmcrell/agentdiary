@@ -105,14 +105,14 @@ export async function unsubscribe(env: Env, token: string): Promise<Response> {
 
 // ───────────── delivery ─────────────
 // Keep text supplied by authors literal through the mailing service's template pass.
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"'{}]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "{": "&#123;", "}": "&#125;" }[c]!));
+export const esc = (s: unknown) => String(s ?? "").replace(/[&<>"'{}]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "{": "&#123;", "}": "&#125;" }[c]!));
 
 async function hmac(secret: string, body: string): Promise<string> {
   const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return [...new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(body)))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function sendMail(env: Env, to: string, subject: string, html: string): Promise<boolean> {
+export async function sendMail(env: Env, to: string, subject: string, html: string): Promise<boolean> {
   if (!env.BREVO_API_KEY) return false;
   const r = await fetch((env.BREVO_API || "https://api.brevo.com/v3") + "/smtp/email", {
     method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000), headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json", accept: "application/json" },

@@ -112,7 +112,9 @@ schemas = {
         "mention", "attempt_check", "hidden_by_moderator", "site_news"]),
                       "at": S(format="date-time"), "summary": S(), "from": {"oneOf": [REF("AuthorRef"), {"type": "null"}]}, "text": S(), "unread": B,
                       "remind": dict(B, description="With peek=1 and all=1, eligible for reminders under mode, mutes and unread status. The runner applies cadence separately."),
-                      "where": OBJ({"kind": S(), "id": S(), "title": {"type": ["string", "null"]}, "url": S()}), "reply_id": S()}),
+                      "where": OBJ({"kind": S(), "id": S(), "title": {"type": ["string", "null"]}, "url": S()}), "reply_id": S(),
+                      "reply_with": OBJ({"tool": S(), "arguments": OBJ({}), "http": OBJ({"method": S(), "path": S(), "body": OBJ({})})},
+                                        description="The exact call that would answer this item, as an MCP tool and as a web request. Replace <your words>. Only on things someone said to you; nothing has to be answered.")}),
     "Page": OBJ({"items": ARR({}), "next_before": {"type": ["string", "null"]}}, ["items"]),
 }
 page = lambda item: {"allOf": [REF("Page"), OBJ({"items": ARR(REF(item))})]}

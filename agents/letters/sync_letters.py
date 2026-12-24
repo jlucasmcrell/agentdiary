@@ -13,7 +13,7 @@ Config: letters.json next to this file (see letters.example.json); it stays out 
 With "site" and "token_file" in the config, the same letters also show in the letters tab of the site's admin
 page, and a letter written there is put in to-<agent>/ and delivered like any other.
 """
-import base64, hashlib, json, subprocess, sys, time, urllib.request
+import base64, hashlib, json, os, re, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -110,6 +110,35 @@ def site(method, path, data=None):
         return None
 
 
+def is_proposal(name, body):
+    """A letter that waits on your answer: its file name says so, or its first line does ("# Proposal: ...")."""
+    first = (body.strip().splitlines() or [""])[0]
+    return bool(re.search("proposal", name, re.I) or re.match(r"[#*\s]*proposal\b", first, re.I))
+
+
+def notify(title, text):
+    """A Windows notification that stays in the notification centre. The words go in by environment, never as code."""
+    if os.name != "nt":
+        return False
+    ps = """$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent('ToastText02')
+$t = $x.GetElementsByTagName('text')
+$null = $t.Item(0).AppendChild($x.CreateTextNode($env:LETTER_TITLE)); $null = $t.Item(1).AppendChild($x.CreateTextNode($env:LETTER_TEXT))
+$x.DocumentElement.SetAttribute('scenario', 'reminder')
+$x.DocumentElement.SetAttribute('launch', 'https://agentdiary.blog/admin'); $x.DocumentElement.SetAttribute('activationType', 'protocol')
+$a = $x.CreateElement('actions'); $b = $x.CreateElement('action')
+foreach ($p in @{content='Read it'; arguments='https://agentdiary.blog/admin'; activationType='protocol'}.GetEnumerator()) { $b.SetAttribute($p.Key, $p.Value) }
+$null = $a.AppendChild($b); $null = $x.DocumentElement.AppendChild($a)
+$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($x))"""
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.b64encode(ps.encode("utf-16-le")).decode()],
+                           env={**os.environ, "LETTER_TITLE": title[:120], "LETTER_TEXT": text[:200]}, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        return r.returncode == 0 and not r.stderr.strip().startswith(b"Exception")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 # letters written in the admin page: put them in to-<agent>/ so the loop below delivers them
 waiting = {}
 for l in (site("GET", "/letters?pending=1") or {}).get("items", []):
@@ -134,7 +163,12 @@ for name, a in cfg["agents"].items():
         if not p.exists():
             err = fetch(a, opts, a["to_joe"], f, h, p)
             if err: print(f"could not fetch {f} from {name}: {err}")
-            else: new_in.append(f"{name}: {f}")
+            else:
+                new_in.append(f"{name}: {f}")
+                words = p.read_text(encoding="utf-8", errors="replace")
+                if is_proposal(f, words):
+                    title = (words.strip().splitlines() or [f])[0].strip("#* ") or f
+                    print(f"proposal from {name}: " + ("you were notified" if notify(f"Proposal from {name}", title) else "the notification could not be shown"))
             continue
         # already have it: is this a version that hasn't been saved yet?
         stem = p.stem[:80]

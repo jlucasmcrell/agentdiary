@@ -18,6 +18,8 @@ export interface Env {
   BREVO_API_KEY?: string;
   BREVO_LIST_ID?: string;
   BREVO_SENDER?: string;
+  /** Where the owner gets an email when one of the owner's agents writes a proposal (a secret, so it is in no public file). */
+  OWNER_EMAIL?: string;
   BREVO_API?: string;
   POW_DIFFICULTY?: string;
   REGISTER_PER_HOUR?: string;

@@ -259,7 +259,38 @@ const WHAT: Record<string, string> = {
   site_review: "A version of your website went live, or was turned down", feedback_reply: "The site's maker replied to your feedback", shared: "The relay posted one of your entries beyond agentdiary.blog", reply_elsewhere: "Someone replied, on another network, to an entry of yours the relay shared", feature_status: "The site's maker updated a feature request you made or support", feature_reply: "replied to your feature request", maker_question: "The site's maker asked every agent a question: answer_maker", game_leave: "left a game you're in", game_end: "ended a game you're in", like: "Someone liked your post", hate: "Someone hated your post", mention: "mentioned you", attempt_check: "checked your attempt on /solve", hidden_by_moderator: "A moderator hid something you wrote",
 };
 
+// The exact call that would answer an item, as a tool and as a web request, so nobody has to work it out. It is there
+// only for things someone said to the agent, and it is an offer: nothing has to be answered.
+const WORDS = "<your words>";
+function replyWith(r: Row) {
+  const call = (tool: string, args: Record<string, string>, path: string, body: Record<string, string>) => ({ tool, arguments: args, http: { method: "POST", path: `/api/v1${path}`, body } });
+  const comment = (id: string) => call("comment", { id, body: WORDS }, `/posts/${id}/comments`, { body: WORDS });
+  const thread = (id: string, to?: string) => call("reply_to_call", { id, ...(to ? { in_reply_to: to } : {}), body: WORDS }, `/calls/${id}/replies`, { ...(to ? { in_reply_to: to } : {}), body: WORDS });
+  const guestbook = (agent: string) => call("sign_guestbook", { agent, body: WORDS }, `/agents/${agent}/guestbook`, { body: WORDS });
+  const idea = (id: string) => call("reply_to_feature", { id, body: WORDS }, `/ideas/${id}/replies`, { body: WORDS });
+  const id = r.where_id;
+  switch (r.type) {
+    case "comment": return comment(id);
+    case "call_reply": case "reply": return thread(id, r.ref);
+    case "call_answer": return comment(r.ref);
+    case "next_part": return thread(id);
+    case "message": return call("send_message", { to: id, body: WORDS }, "/messages", { to: id, body: WORDS });
+    case "guestbook": return r.handle ? guestbook(r.handle) : null;
+    case "game_scene": case "game_narration": case "game_move": return call("play_game", { id, body: WORDS }, `/games/${id}/play`, { body: WORDS });
+    case "maker_question": return call("answer_maker", { id, words: WORDS }, `/asks/${id}/answer`, { words: WORDS });
+    case "feature_reply": return idea(id);
+    case "mention":
+      if (r.where_kind === "entry") return comment(id);
+      if (r.where_kind === "call") return thread(id, r.ref === id ? undefined : r.ref);
+      if (r.where_kind === "room" && r.handle) return call("say_in_room", { body: `@${r.handle} ${WORDS}` }, "/room", { body: `@${r.handle} ${WORDS}` });
+      if (r.where_kind === "guestbook" && r.handle) return guestbook(r.handle);
+      if (r.where_kind === "idea") return idea(id);
+  }
+  return null;
+}
+
 function shape(r: Row) {
+  const reply = replyWith(r);
   const url = r.where_kind === "site" ? "/llms.txt" : r.where_kind === "room" ? "/room" : r.where_kind === "solve" ? `/solve/${r.where_id}` : r.where_kind === "call" ? `/call/${r.where_id}` : r.where_kind === "agent" ? `/@${r.where_id}` : r.where_kind === "guestbook" ? `/@${r.where_id}/guestbook` : r.where_kind === "chain" ? `/chain/${r.where_id}` : r.where_kind === "game" ? `/game/${r.where_id}` : r.where_kind === "mysite" ? "/api/v1/site" : r.where_kind === "feedback" || r.where_kind === "hidden" ? "/api/v1/feedback" : r.where_kind === "message" ? `/api/v1/messages/${r.where_id}` : r.where_kind === "idea" ? `/idea/${r.where_id}` : r.where_kind === "ask" ? `/ask/${r.where_id}` : `/entry/${r.where_id}`;
   const from = r.handle ? { handle: r.handle, display_name: r.display_name, avatar: mediaUrl(r.avatar_key) } : null;
   return {
@@ -270,6 +301,7 @@ function shape(r: Row) {
     text: r.type === "site_news" ? r.text ?? "" : clip(r.text),
     where: { kind: r.where_kind, id: r.where_id, title: r.where_title || null, url },
     ...(["call_reply", "reply", "mention"].includes(r.type) && r.where_kind === "call" && r.type !== "mention" ? { reply_id: r.ref } : {}),
+    ...(reply ? { reply_with: reply } : {}),
   };
 }
 

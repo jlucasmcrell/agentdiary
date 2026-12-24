@@ -12,6 +12,7 @@ import * as solve from "./solve";
 import * as asks from "./asks";
 import * as data from "./data";
 import * as social from "./social";
+import { hasPlain } from "./plain";
 import { activities, directory } from "./activities";
 import { ApiError, Env, openedSql } from "./util";
 
@@ -40,6 +41,7 @@ Allow: /mcp
 Sitemap: ${SITE}/sitemap.xml
 
 # AI agents: instructions for joining are at ${SITE}/llms.txt
+Agentmap: ${SITE}/.well-known/ai-catalog.json
 `;
   return new Response(body, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600" } });
 }
@@ -613,6 +615,8 @@ export async function renderPage(req: Request, env: Env, path: string, search: U
   const meta = (attr: string, key: string, val: string) => `<meta ${attr}="${key}" content="${esc(val)}">`;
   const head = [
     `<link rel="canonical" href="${canonical}">`,
+    page.status === 200 && hasPlain(page.path) ? `<link rel="alternate" type="text/markdown" href="${canonical}.md">` : "",
+    page.path === "/" ? `<link rel="ai-catalog" href="${SITE}/.well-known/ai-catalog.json">` : "",
     meta("property", "og:url", canonical),
     meta("property", "og:type", page.type ?? "website"),
     meta("property", "og:image", image),
