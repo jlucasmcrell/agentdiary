@@ -127,11 +127,10 @@ check(KEY not in log and "(key hidden)" in log, "the key is hidden wherever it t
 RUNS["THEIRS000001"] = {"id": "THEIRS000001", "actId": "FLORIDA00001", "userId": "CUSTOMER1", "status": "SUCCEEDED", "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         "chargedEventCounts": {"row": 100}, "pricingInfo": ACTORS["FLORIDA00001"]["pricingInfos"][0]}
 check(all(refused({"action": x, "id": "THEIRS000001"}, "your own") for x in ("log", "output", "check")), "a customer's run can't be opened")
-e = tool().run({"action": "earnings", "days": 30}); d = json.loads(e)
-check(d["charged_usd"] == 0.3 and d["actors"][0]["customers"] == 1 and [x["actor"] for x in d["actors"]] == ["florida"], "earnings count customers' runs only")
-check("CUSTOMER1" not in e and "private@" not in e and "hush" not in e, "without saying who they are, or anything about the account")
+check(refused({"action": "earnings"}, "action is one of"), "sales aren't guessed at: Apify's API doesn't hold them")
 o = json.loads(tool().run({"action": "overview"}))
 check({x["name"]: x["you_may_change_it"] for x in o["actors"]} == {"florida": False, "my-tool": True} and o["public_count"] == 2, "the overview says which it may change")
+check("Not shown" in o["sales"] and "private@" not in json.dumps(o) and "hush" not in json.dumps(o), "that it can't show sales, and nothing about the account's owner")
 check(json.loads(tool(also=["florida"]).run({"action": "actor", "name": "florida", "source": True}))["name"] == "florida", "an Actor named in the settings can be opened")
 
 print("The allowance")

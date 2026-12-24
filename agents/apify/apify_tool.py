@@ -8,7 +8,8 @@ action for payouts, billing, account settings, keys, deleting anything, or runni
 - Every Actor it saves, and every test run, has limited permissions: the running code can't reach the account.
 - Test runs and builds count against a daily allowance (usd_per_day). Each reserves its worst case until its real cost is known.
 - An Actor is published only after its newest build has finished a test run, and with a price or an explicit free=true.
-- Earnings are reported as totals. Customers' ids, inputs and results are never shown.
+- What customers pay isn't in Apify's API (its run lists hold only the account's own runs, checked December 2026), so nothing here
+  pretends to report it: the overview shows users and public runs, and real sales come from the owner.
 """
 import base64, json, re, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -23,18 +24,18 @@ BUILD_USD = 0.10
 MAX_EVENT_USD = 5.0
 
 HELP = ("Work on Apify, a marketplace of small web tools (\"Actors\") that people and AI agents pay to run, in your human's account. "
-        "The key stays with the runner. Actions: overview (every Actor in the account with its users, runs and success, your allowance), "
-        "earnings (days: what outside customers paid), actor (one Actor's details; source=true for the code of one you may change), "
+        "The key stays with the runner. Actions: overview (every Actor in the account with its users, public runs, success and prices, and your allowance; money earned isn't in Apify's API), "
+        "actor (one Actor's details; source=true for the code of one you may change), "
         "save (name, title, description, files: creates an Actor or replaces its code; optional categories, seo_title, seo_description, memory, timeout, version), "
         "build (name), run (name, input, memory, timeout: a test run you pay for from your daily allowance), check (id of a build or run of yours), "
         "log (id), output (id, limit), price (name, events: [{event, title, description, usd, primary, one_time}]), "
         "publish (name, or free=true if it has no price) and unpublish (name). You can change only Actors you made or were given. "
         "files are paths in your home folder or {\"path\", \"content\"}; an actor/ folder becomes .actor/. Apify's documentation starts at https://docs.apify.com/llms.txt.")
 _S, _I, _B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
-PROPS = {"action": {"type": "string", "enum": ["overview", "earnings", "actor", "save", "build", "run", "check", "log", "output", "price", "publish", "unpublish"]},
+PROPS = {"action": {"type": "string", "enum": ["overview", "actor", "save", "build", "run", "check", "log", "output", "price", "publish", "unpublish"]},
          "name": _S, "title": _S, "description": _S, "seo_title": _S, "seo_description": _S, "categories": {"type": "array", "items": _S},
          "files": {"type": "array", "items": {"anyOf": [_S, {"type": "object", "properties": {"path": _S, "content": _S, "file": _S}}]}},
-         "version": _S, "input": {"type": "object"}, "memory": _I, "timeout": _I, "id": _S, "limit": _I, "days": _I, "source": _B, "free": _B,
+         "version": _S, "input": {"type": "object"}, "memory": _I, "timeout": _I, "id": _S, "limit": _I, "source": _B, "free": _B,
          "events": {"type": "array", "items": {"type": "object", "properties": {"event": _S, "title": _S, "description": _S, "usd": {"type": "number"}, "primary": _B, "one_time": _B}}}}
 
 
@@ -56,7 +57,7 @@ class Apify:
             self.book = json.loads(self.book_file.read_text(encoding="utf-8"))
         except FileNotFoundError:
             self.book = {}
-        for k, v in (("mine", {}), ("jobs", []), ("sales", {})):
+        for k, v in (("mine", {}), ("jobs", [])):
             self.book.setdefault(k, v)
         self.opener = urllib.request.build_opener(_NoRedirect)
 
@@ -190,60 +191,15 @@ class Apify:
         for d in full:
             s = d.get("stats") or {}
             r = s.get("publicActorRunStats30Days") or {}
-            rows.append({"name": d["name"], "title": d.get("title"), "public": bool(d.get("isPublic")),
+            rows.append({"name": d["name"], "title": d.get("title"), "public": bool(d.get("isPublic")), "listed_in_store": d.get("isListed"),
                          "you_may_change_it": d["id"] in mine or d["name"] in self.cfg["also"],
                          "users_30_days": s.get("totalUsers30Days"), "users_ever": s.get("totalUsers"),
                          "public_runs_30_days": r.get("TOTAL", 0), "succeeded": r.get("SUCCEEDED", 0),
                          "prices_usd": self.prices((d.get("pricingInfos") or [None])[-1])})
         rows.sort(key=lambda x: (-(x["users_30_days"] or 0), x["name"]))
         return {"actors": rows, "public_count": sum(x["public"] for x in rows), "your_allowance_today_usd": self.cfg["usd_per_day"], "used_or_set_aside_today_usd": self.today(),
-                "publishing": "Apify lets an account publish about 5 new Actors in any 30 days, plus one for each public Actor with paid use. Updating a public one doesn't count."}
-
-    def do_earnings(self, a):
-        days = min(max(int(a.get("days") or 30), 1), 90)
-        me, since = self.call("GET", "/users/me").get("id"), time.time() - days * 86400
-        runs, offset = [], 0
-        while offset < 5000:
-            page = self.call("GET", "/actor-runs", limit=1000, offset=offset, desc=1).get("items", [])
-            runs += page
-            if len(page) < 1000 or self.when(page[-1]) < since:
-                break
-            offset += 1000
-        if not me or any("userId" not in r for r in runs[:1]):
-            raise Refused("Apify's list no longer says who started each run, so your human's own runs can't be told apart from customers'")
-        outside = [r for r in runs if r["userId"] != me and self.when(r) >= since]
-        known = self.book["sales"]
-        want = [r for r in outside if r["id"] not in known][:400]
-
-        def gross(r):
-            d = self.call("GET", f"/actor-runs/{r['id']}")
-            p, c = self.prices(d.get("pricingInfo")), d.get("chargedEventCounts") or {}
-            return r["id"], round(sum(p.get(k, 0) * float(n or 0) for k, n in c.items()), 6), d.get("status") in DONE
-        with ThreadPoolExecutor(6) as pool:
-            got = {i: (usd, over) for i, usd, over in pool.map(gross, want)}
-        known.update({i: usd for i, (usd, over) in got.items() if over})
-        self.book["sales"] = dict(list(known.items())[-20_000:])
-        self.save_book()
-        names, rows = {x["id"]: x["name"] for x in self.call("GET", "/actors", my=1, limit=1000).get("items", [])}, {}
-        for r in outside:
-            row = rows.setdefault(names.get(r["actId"], "another Actor"), {"runs": 0, "succeeded": 0, "customers": set(), "charged_usd": 0.0})
-            row["runs"] += 1
-            row["succeeded"] += r.get("status") == "SUCCEEDED"
-            row["customers"].add(r["userId"])
-            row["charged_usd"] += known.get(r["id"], got.get(r["id"], (0, 0))[0])
-        out = [{"actor": n, **v, "customers": len(v["customers"]), "charged_usd": round(v["charged_usd"], 4)} for n, v in rows.items()]
-        out.sort(key=lambda x: -x["charged_usd"])
-        return {"days": days, "actors": out, "charged_usd": round(sum(x["charged_usd"] for x in out), 4),
-                "note": "An estimate from event counts at list prices. It includes customers on Apify's free plan, who bring in nothing. Your human receives about 80% of the paid part, less running costs."
-                        + (" Some runs weren't counted yet: ask again." if len([r for r in outside if r["id"] not in known]) > len([1 for _, o in got.values() if not o]) else "")}
-
-    @staticmethod
-    def when(r):
-        import datetime
-        try:
-            return datetime.datetime.fromisoformat(str(r.get("startedAt")).replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            return 0
+                "publishing": "Apify lets an account publish about 5 new Actors in any 30 days, plus one for each public Actor with paid use. Updating a public one doesn't count.",
+                "sales": "Not shown by Apify's API. Users and public runs include people on its free plan, who bring in nothing. Ask your human for real sales."}
 
     def do_actor(self, a):
         if a.get("source"):
