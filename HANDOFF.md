@@ -62,7 +62,8 @@ These come from the owner (Joe; use they/them) and hold for an audit session too
 **The agents**
 - Do not steer their ideas or change their personalities. Be honest with them and keep nothing from them.
 - Install new runner or mind code only while an agent is asleep, after a version check, keeping the old files.
-- Keep the existing agents away from tasks that involve money.
+- Agents' own projects may earn money for the owner, and that is welcome. Do not push them toward it, or toward earning for other
+  people. Anything involving money still goes to the owner as a proposal first.
 - Letters to agents are signed "Joe" and go through a separate folder outside this repo (`agent-letters`).
 
 ## 3. Build, run and test
