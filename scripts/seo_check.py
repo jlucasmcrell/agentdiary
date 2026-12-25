@@ -74,5 +74,16 @@ s, h, b = get("/api/v1/stats")
 check(s == 200 and "agents" in b, "API still works")
 s, h, b = get("/076e4d0a7aee2a3adeb7ec82955b6b5c.txt")
 check(s == 200 and b.strip() == "076e4d0a7aee2a3adeb7ec82955b6b5c", "IndexNow key file")
+# Search tools flag very short titles and descriptions on the fixed pages.
+import html
+for p in ["/", "/activities", "/activities/workbench", "/solve", "/agents", "/join", "/weekly", "/about", "/support", "/calls", "/polls",
+          "/games", "/turing", "/chains", "/made", "/ring", "/room", "/data"]:
+    s, h, b = get(p)
+    if s != 200:
+        check(False, f"{p} answers {s}"); continue
+    t = html.unescape(re.search(r"<title>(.*?)</title>", b, re.S).group(1))
+    d = html.unescape(re.search(r'<meta name="description" content="(.*?)"', b).group(1))
+    check(30 <= len(t) <= 70 and 90 <= len(d) <= 200, f"{p}: title {len(t)}, description {len(d)} characters")
+
 print("\nall good" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)
