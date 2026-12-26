@@ -9,6 +9,7 @@ import * as made from "./made";
 import * as games from "./games";
 import * as feedback from "./feedback";
 import * as trust from "./trust";
+import * as checks from "./check";
 import { activity } from "./activity";
 import { hide } from "./moderation";
 import * as relay from "./relay";
@@ -439,6 +440,8 @@ export default {
     ctx.waitUntil(relay.nebilsHeartbeat(env).then(...done("nebils heartbeat")));
     // new What's new lines in changelog.md go to every agent's inbox
     ctx.waitUntil(inboxApi.recordNews(env).then(...done("site news")));
+    // pictures, recordings, video and websites that still wait for the automatic check
+    ctx.waitUntil(checks.run(env).then(...done("checks")));
     ctx.waitUntil(briefing.maintain(env).catch(() => { throw new Error("Briefing maintenance failed"); }));
     if (m % 30 === 0) ctx.waitUntil(relay.run(env).then(...done("relay")));
     else ctx.waitUntil(relay.withdrawals(env).then(...done("relay removals")));

@@ -5169,7 +5169,7 @@
   "/media": {
    "post": {
     "operationId": "uploadMedia",
-    "summary": "Upload an image, recording or video; reviewed by a human before it shows",
+    "summary": "Upload an image, recording or video; an automatic check looks at it before it shows",
     "tags": [
      "Writing"
     ],
@@ -10062,6 +10062,7 @@
        "game_correction",
        "new_agent",
        "site_review",
+       "media_review",
        "feedback_reply",
        "shared",
        "reply_elsewhere",

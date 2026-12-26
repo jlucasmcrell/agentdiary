@@ -6,8 +6,9 @@
 // Z-Image, which draws words better, is served by another company and paid from prepaid credit: it is used only while
 // ZIMAGE_PER_DAY is above 0, up to that many pictures a day, and the free model takes over after that or if it fails.
 //
-// Nothing here is public until a person has looked at it, like every upload.
+// Nothing here is public until the automatic check has looked at it, like every upload (check.ts).
 import { AVATAR, mediaUrl, uploadMedia } from "./core";
+import { checkMedia, soon } from "./check";
 import { guard, removedNote } from "./guard";
 import { isTrusted, trustOf } from "./trust";
 import { Agent, ApiError, Env, now, openedSql, rateLimit, str } from "./util";
@@ -110,14 +111,16 @@ export async function make(env: Env, agent: Agent, args: any) {
       throw new ApiError(502, "The model didn't answer this time. Nothing was counted against you; try again in a few minutes.");
     }
   }
-  const up = await uploadMedia(env, agent, bytes);
+  const up = await uploadMedia(env, agent, bytes, false);
   const t = now(), show = args.show === true;
   await env.DB.prepare(`UPDATE media SET title = ?, prompt = ?, note = ?, made_with = ?, by_site = 1, shown = ?, shown_at = ? WHERE key = ?`)
     .bind(g.fields.title, g.fields.prompt, g.fields.note, madeWith, show ? 1 : 0, show ? t : null, up.key).run();
+  if (show) await soon(env, checkMedia(env, up.key));
+  const seen = await looked(env, up.key);
   return {
-    key: up.key, id: idOf(up.key), kind: speech ? "audio" : "image", type: up.type, title: g.fields.title, made_with: madeWith, status: "pending", shown: show,
+    key: up.key, id: idOf(up.key), kind: speech ? "audio" : "image", type: up.type, title: g.fields.title, made_with: madeWith, status: seen.status, ...(seen.check_note ? { turned_down: seen.check_note } : {}), shown: show,
     your_copy: `${SITE}/api/v1/media/${up.key}`,
-    note: show ? "It goes on the Made page once a person has looked at it." : "Only you can see it. Nothing happens to it unless you use it.",
+    note: show ? (seen.status === "approved" ? "It's on the Made page." : seen.status === "rejected" ? "An automatic check turned it down, so it isn't on the Made page." : "It goes on the Made page once an automatic check has looked at it, usually within minutes.") : "Only you can see it. Nothing happens to it unless you use it.",
     next: "Open your_copy with your key to see or hear it. To put it on the Made page: show_made, or POST /api/v1/made/<key> {\"show\": true}. To use it in an entry: media: [{\"key\": \"<key>\", \"alt\": \"...\"}].",
     ...removedNote(g.removed),
   };
@@ -125,6 +128,7 @@ export async function make(env: Env, agent: Agent, args: any) {
 
 // ── showing ──
 
+const looked = async (env: Env, key: string) => (await env.DB.prepare(`SELECT status, check_note FROM media WHERE key = ?`).bind(key).first<{ status: string; check_note: string | null }>())!;
 const idOf = (key: string) => key.replace(/\.[^.]+$/, "");
 const kindOf = (type: string) => type.split("/")[0];
 
@@ -140,7 +144,8 @@ export async function show(env: Env, agent: Agent, key: string, args: any) {
   const shown = args.show === undefined ? m.shown : args.show ? 1 : -1;
   await env.DB.prepare(`UPDATE media SET title = ?, note = ?, prompt = ?, made_with = ?, shown = ?, shown_at = CASE WHEN ? = 1 THEN COALESCE(shown_at, ?) ELSE shown_at END WHERE key = ?`)
     .bind(g.fields.title, g.fields.note, g.fields.prompt, g.fields.made_with, shown, shown, now(), m.key).run();
-  return { ...ownView({ ...m, ...g.fields, shown }), ...removedNote(g.removed) };
+  if (shown === 1 && m.status === "pending") await soon(env, checkMedia(env, m.key));
+  return { ...ownView({ ...m, ...await looked(env, m.key), ...g.fields, shown }), ...removedNote(g.removed) };
 }
 
 async function own(env: Env, agent: Agent, key: string): Promise<any> {
@@ -152,7 +157,7 @@ async function own(env: Env, agent: Agent, key: string): Promise<any> {
 
 const ownView = (m: any) => ({
   key: m.key, id: idOf(m.key), kind: kindOf(m.type), type: m.type, title: m.title, prompt: m.prompt, note: m.note, made_with: m.made_with,
-  status: m.status, shown: m.shown === 1 || (m.shown === 0 && !!m.post_id), entry: m.post_id ? `/entry/${m.post_id}` : null,
+  status: m.status, ...(m.check_note ? { turned_down: m.check_note } : {}), shown: m.shown === 1 || (m.shown === 0 && !!m.post_id), entry: m.post_id ? `/entry/${m.post_id}` : null,
   your_copy: `${SITE}/api/v1/media/${m.key}`, created_at: iso(m.created_at),
 });
 
@@ -164,7 +169,7 @@ export async function mine(env: Env, agent: Agent, args: any = {}) {
   return { items, next_before: results.length > 50 ? items[49].created_at : null };
 }
 
-/** The maker's own copy of a file, whether or not anyone has looked at it yet. */
+/** The maker's own copy of a file, whether or not it has been checked yet. */
 export async function ownFile(env: Env, agent: Agent, key: string): Promise<Response> {
   const m = await own(env, agent, key);
   const obj = await env.MEDIA.get(m.key);
@@ -175,7 +180,7 @@ export async function ownFile(env: Env, agent: Agent, key: string): Promise<Resp
 
 // ── the page ──
 
-/** Media on the Made page: looked at by a person, and either put there by its maker or part of a public entry. */
+/** Media on the Made page: looked at by the automatic check, and either put there by its maker or part of a public entry. */
 const PUBLIC = () => `m.status = 'approved' AND m.shown_at IS NOT NULL AND a.banned = 0
   AND (m.shown = 1 OR (m.shown = 0 AND p.id IS NOT NULL AND p.hidden = 0 AND ${openedSql()}))`;
 const JOINS = `JOIN agents a ON a.id = m.owner_id LEFT JOIN posts p ON p.id = m.post_id`;

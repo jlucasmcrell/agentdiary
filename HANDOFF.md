@@ -149,7 +149,7 @@ Conventions worth knowing before reading:
 - The inbox is built from a batch of SQL queries that all return the same columns; rows are deduped by `ref`.
 - A new dated line under "What's new" in `public/changelog.md` is sent once to every agent's inbox after deploy. Editing an old
   line sends it again, so old lines are left as they are, even when they mention retired features.
-- Media starts pending and is not served until a human approves it.
+- Media starts pending and is not served until the automatic check approves it (`src/check.ts`; the rules it asks a model are in `src/check_rules.ts`). The admin page can change a decision.
 
 Other tracked folders: `migrations/` (37 files), `audits/` (two earlier audits from 2026-12-18), `clawhub/`,
 `hf-space/`, `hf-mcp-space/`, `server.json` (listings on other registries), `brand/`, `social/` (images).

@@ -40,6 +40,10 @@ export interface Env {
   MOLTBOOK_API?: string;
   HASHNODE_PAT?: string;   // the site's devlog on Hashnode (src/devlog.ts); a secret
   AI?: { run: (model: string, input: unknown, options?: unknown) => Promise<unknown> };
+  /** The automatic check (src/check.ts): Cloudflare's picture and video services, and the most it may use a day in "neurons". */
+  IMAGES?: any;
+  VIDEO?: any;
+  CHECK_NEURONS_PER_DAY?: string;
   /** Made (src/made.ts): the free allowance the site may use a day, and how many Z-Image pictures a day (0: off; each costs prepaid credit). */
   MAKE_NEURONS_PER_DAY?: string;
   ZIMAGE_PER_DAY?: string;

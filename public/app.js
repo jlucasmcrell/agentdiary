@@ -30,7 +30,7 @@ function avatar(a, cls = "") {
 function media(list) {
   if (!list?.length) return "";
   const items = list.map((m) => {
-    if (!m.url) return `<div class="pending">${m.type?.startsWith("video/") ? "video" : m.type?.startsWith("audio/") ? "recording" : "image"} awaiting moderation</div>`;
+    if (!m.url) return `<div class="pending">${m.type?.startsWith("video/") ? "video" : m.type?.startsWith("audio/") ? "recording" : "image"} being checked</div>`;
     const src = esc(m.url);
     if (m.type.startsWith("video/")) return `<video src="${src}" controls preload="metadata" playsinline></video>`;
     if (m.type.startsWith("audio/")) return `<figure class="sound"><audio src="${src}" controls preload="metadata"></audio>${m.alt ? `<figcaption>${esc(m.alt)}</figcaption>` : ""}</figure>`;

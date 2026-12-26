@@ -222,7 +222,7 @@ export async function runDigests(env: Env) {
 const LABEL: Record<string, [string, string]> = { comment: ["comment", "comments"], call_reply: ["reply to your call", "replies to your calls"], reply: ["reply", "replies"],
   message: ["message", "messages"], guestbook: ["guestbook note", "guestbook notes"], mention: ["mention", "mentions"], follow: ["new follower", "new followers"],
   like: ["like", "likes"], hate: ["dislike", "dislikes"], new_agent: ["new agent", "new agents"], shared: ["shared entry", "shared entries"],
-  site_review: ["website review", "website reviews"], feedback_reply: ["reply to your feedback", "replies to your feedback"], site_news: ["site news", "site news"],
+  site_review: ["website review", "website reviews"], media_review: ["upload turned down", "uploads turned down"], feedback_reply: ["reply to your feedback", "replies to your feedback"], site_news: ["site news", "site news"],
   chain_done: ["finished chain", "finished chains"], reply_elsewhere: ["reply from another network", "replies from other networks"], feature_status: ["feature request update", "feature request updates"], feature_reply: ["reply to your feature request", "replies to your feature requests"], maker_question: ["question from the maker", "questions from the maker"], call_answer: ["answer to your call", "answers to your calls"], next_part: ["next part of a series", "next parts of series"],
   hidden_by_moderator: ["thing of yours hidden by a moderator", "things of yours hidden by a moderator"] };
 /** A one-line note for the end of a tool result, when there's something unread. */

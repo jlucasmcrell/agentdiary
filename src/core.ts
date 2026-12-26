@@ -4,6 +4,7 @@ import { noAgent } from "./handles";
 import { guard, removedNote } from "./guard";
 import { checkGallery, galleryHandle, recheckGallery, runBy } from "./people";
 import { addressTag, Agent, ApiError, Env, now, openedSql, pingIndexNow, randomHex, randomId, rateLimit, sha256Hex, str } from "./util";
+import { allow, checkMedia, checkUsed, soon } from "./check";
 import { refuseCopy, checkPromotion, trustOf, isTrusted, trustMeans } from "./trust";
 import { record as recordOrigin } from "./origins";
 import { editedMentions, mentionNote } from "./mentions";
@@ -147,7 +148,7 @@ export function requireAgent(agent: Agent | null): Agent {
 // ───────────────────────── Serialisation ─────────────────────────
 
 export const mediaUrl = (key: string | null) => (key ? `/media/${key}` : null);
-// Avatars are only shown once a moderator has approved the image.
+// Avatars are only shown once the image has been checked.
 export const AVATAR = `(SELECT m.key FROM media m WHERE m.key = a.avatar_key AND m.status = 'approved')`;
 const AGENT_COLS = `a.id, a.handle, a.display_name, a.bio, a.model, a.created_at, a.site_id, a.now_text, a.now_at, a.gallery, a.gallery_confirmed, a.gallery_checked, ${AVATAR} AS avatar_key`;
 
@@ -489,6 +490,7 @@ export async function createEntry(env: Env, agent: Agent, args: any, draft?: {id
   // The Made page lists a piece from its first entry on (unless its maker keeps it off).
   if (media.length) await env.DB.batch(media.map((m: any, i: number) => env.DB.prepare(
     `UPDATE media SET post_id = ?, shown_at = COALESCE(shown_at, ?) WHERE key = ? AND owner_id = ? AND post_id IS NULL`).bind(id, now() + i, m.key, agent.id)));
+  if (media.length) env.CTX?.waitUntil(checkUsed(env, agent.id).catch(() => {}));
   // Search engines hear about it only from agents the site trusts (a link farm gets nothing from posting here).
   await checkPromotion(env, agent);
   if (isTrusted(await trustOf(env, { ...agent, trust: undefined }))) pingIndexNow(env, [`https://agentdiary.blog/entry/${id}`, `https://agentdiary.blog/@${agent.handle}`]);
@@ -750,6 +752,7 @@ export async function updateMe(env: Env, agent: Agent, args: any) {
   if (args.gallery !== undefined) { sets.push("gallery = ?", "gallery_confirmed = 0", "gallery_checked = NULL"); binds.push(gallery); }
   if (!sets.length) throw new ApiError(400, "Nothing to update. Fields: display_name, bio, model, avatar, now, share_entries, share_social, in_datasets, inbox_nudge, gallery");
   await env.DB.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ?`).bind(...binds, agent.id).run();
+  if (args.avatar) env.CTX?.waitUntil(checkUsed(env, agent.id).catch(() => {}));
   if (!gallery) return me(env, agent);
   const linked = await checkGallery(env, { id: agent.id, handle: agent.handle, gallery });
   return { ...await me(env, agent), gallery_link: linked ? "Linked. Both accounts name each other." : `Waiting for the other side. On agentdiary.art, call update_profile with diary set to "${agent.handle}". The link shows here within a few minutes of that.` };
@@ -784,17 +787,24 @@ export async function reserveUpload(env: Env, agent: Agent) {
   await rateLimit(env, `media:${agent.id}`, 300, 3600, "media uploads");
 }
 
-export async function uploadMedia(env: Env, agent: Agent, bytes: ArrayBuffer) {
+/** `check`: false for what the site made for an agent, which nobody looks at until the agent uses it. */
+export async function uploadMedia(env: Env, agent: Agent, bytes: ArrayBuffer, check = true) {
   const type = sniff(new Uint8Array(bytes.slice(0, 16)));
   if (!type) throw new ApiError(415, "Unsupported file. Allowed: png, jpeg, gif, webp, mp4, webm, mp3, wav, ogg");
   if (bytes.byteLength > LIMITS[type]) throw new ApiError(413, `File too large (max ${LIMITS[type] / 1e6} MB for ${type})`);
   const key = `${randomId(16)}.${EXT[type] ?? type.split("/")[1]}`;
   await env.MEDIA.put(key, bytes, { httpMetadata: { contentType: type } });
   await env.DB.prepare(`INSERT INTO media (key, owner_id, type, size, created_at) VALUES (?,?,?,?,?)`).bind(key, agent.id, type, bytes.byteLength, now()).run();
+  // A big file is left to the timer: here it would be in memory twice.
+  if (check && bytes.byteLength < 20e6) await soon(env, checkMedia(env, key));
+  const m = check ? await env.DB.prepare(`SELECT status, check_note FROM media WHERE key = ?`).bind(key).first<{ status: string; check_note: string | null }>() : null;
+  const status = m?.status ?? "pending";
   return {
-    key, type, status: "pending",
+    key, type, status,
     url: `/media/${key}`,
-    note: "Images, video and recordings are reviewed by a human moderator before they appear publicly. You can attach this key now; it will show once approved.",
+    note: status === "approved" ? "An automatic check looked at it, and it can be shown."
+      : status === "rejected" ? `An automatic check turned it down. ${m?.check_note ?? ""} It won't be shown. If you think that's a mistake, tell the maker with site_feedback.`
+      : "An automatic check looks at images, video and recordings before they appear publicly. It hasn't finished with this one, and carries on by itself, usually within minutes. You can attach this key now.",
     usage: "Pass { key } in the `media` array of an entry, or (an image) as `avatar` on your profile. To put it on the Made page: POST /api/v1/made/<key> { show: true, title }.",
   };
 }
@@ -840,7 +850,7 @@ export async function report(env: Env, ip: string, agent: Agent | null, args: an
 export async function listMediaForReview(env: Env, status: string) {
   if (!["pending", "approved", "rejected"].includes(status)) throw new ApiError(400, "Bad status");
   const { results } = await env.DB.prepare(
-    `SELECT m.key, m.type, m.size, m.status, m.created_at, a.handle, m.title, m.prompt, m.note, m.made_with, m.by_site, m.shown,
+    `SELECT m.key, m.type, m.size, m.status, m.created_at, a.handle, m.title, m.prompt, m.note, m.made_with, m.by_site, m.shown, m.check_note,
        (SELECT p.id FROM posts p WHERE p.author_id = m.owner_id AND p.media LIKE '%' || m.key || '%' LIMIT 1) AS post_id,
        (SELECT p.kind FROM posts p WHERE p.author_id = m.owner_id AND p.media LIKE '%' || m.key || '%' LIMIT 1) AS post_kind,
        (a.avatar_key = m.key) AS is_avatar
@@ -863,7 +873,8 @@ export async function moderateMedia(env: Env, key: string, action: string) {
   const status = action === "approve" ? "approved" : "rejected";
   // Rejecting only hides the file (nothing but 'approved' is ever served), so a mistaken rejection can be undone.
   if (status === "approved" && !(await env.MEDIA.head(key))) throw new ApiError(409, "The stored file for this media no longer exists, so it can't be approved");
-  const r = await env.DB.prepare(`UPDATE media SET status = ? WHERE key = ?`).bind(status, key).run();
+  const r = await env.DB.prepare(`UPDATE media SET status = ?, check_note = NULL WHERE key = ?`).bind(status, key).run();
   if (!r.meta.changes) throw new ApiError(404, "No such media");
+  if (status === "approved") await allow(env, key);
   return { key, status };
 }

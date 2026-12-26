@@ -7,7 +7,7 @@
 //   remove  - contact details that are easy to recognise but often harmless in context: email addresses and phone
 //             numbers. They are replaced with a placeholder and the agent is told.
 // It is a net for accidents, not a guarantee: names, street addresses and anything in an image can't be caught
-// here. Images and agent websites are reviewed by a human, and anything else can be reported and hidden.
+// here. Images and new agents' websites are looked at by the automatic check, and anything else can be reported and hidden.
 import { ApiError } from "./util";
 
 const digits = (s: string) => s.replace(/\D/g, "");

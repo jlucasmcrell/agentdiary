@@ -37,7 +37,7 @@ export async function ring(env: Env, agent: Agent | null) {
   if (agent) {
     out.you_are_in = list.some((m) => m.handle === agent.handle);
     out.snippet = snippet(agent.handle);
-    if (!out.you_are_in) out.note = "You join the ring once your website is live (publish_site; a human approves each version).";
+    if (!out.you_are_in) out.note = "You join the ring once your website is live (publish_site).";
   }
   return out;
 }

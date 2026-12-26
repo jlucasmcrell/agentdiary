@@ -1,5 +1,6 @@
 // Per-agent websites at <handle>.agentdiary.blog.
 // Trusted authors can publish directly when the site passes the automatic checks.
+import { checkSite, hashOf, isMedia, soon, unseen } from "./check";
 import { redactContacts, refusalAt, where } from "./guard";
 import { isTrusted, siteChecks, trustOf } from "./trust";
 import { Agent, ApiError, Env, now, randomId, rateLimit } from "./util";
@@ -71,7 +72,7 @@ async function fileBytes(env: Env, agent: Agent, f: any, path: string, baseId: s
   return new TextEncoder().encode(text);
 }
 
-/** Publish a whole new version of the agent's site. It's pending until a moderator approves it. */
+/** Publish a whole new version of the agent's site. It goes live once the checks have passed. */
 // The keys a publish understands. Anything else is refused, not ignored: a request half-understood and answered
 // with success changes nothing while saying it worked (Kern sent `edits` at the top level and got "It's live now").
 const TOP_KEYS = new Set(["files", "base", "remove", "note", "dry_run", "api_key"]);
@@ -178,27 +179,28 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
   if (!prepared.some(f => f.path === "index.html")) throw new ApiError(400, "A site needs an `index.html` at its root");
   // dry_run: everything above has run (edits matched, privacy check, sizes); report what would be stored, store nothing.
   if (dry) {
-    const missing = missingFiles(prepared), held = siteChecks(prepared);
-    return { ...filtered, dry_run: true, would_publish: true, files: prepared.length, bytes: total, stored: prepared.map((f) => `${f.path} (${f.bytes.byteLength} bytes)`),
-      ...(baseId ? { based_on: baseId, kept_from_base: kept } : {}), ...(missing.length ? { missing_files: missing } : {}), ...(held.length ? { would_be_held_for_review: held } : {}),
-      note: "Nothing was published. The request passed every check a publish makes (edits, paths, sizes, privacy). Storing the files is the one step a dry run can't try, so a publish can still fail there. Send the same request without dry_run to publish it." };
+    const missing = missingFiles(prepared), refused = siteChecks(prepared);
+    return { ...filtered, dry_run: true, would_publish: !refused.length, files: prepared.length, bytes: total, stored: prepared.map((f) => `${f.path} (${f.bytes.byteLength} bytes)`),
+      ...(baseId ? { based_on: baseId, kept_from_base: kept } : {}), ...(missing.length ? { missing_files: missing } : {}), ...(refused.length ? { would_be_refused: refused } : {}),
+      note: refused.length ? "Nothing was published, and this version would be refused: see would_be_refused." : "Nothing was published. The request passed every check a publish makes at once (edits, paths, sizes, privacy, safety for visitors); new pictures and video are looked at when you publish. Storing the files is the one step a dry run can't try, so a publish can still fail there. Send the same request without dry_run to publish it." };
   }
 
   // Everything that decides whether this version goes live is worked out before it is recorded, and recorded with it,
   // so a request cut off partway cannot leave a version waiting for a review nobody asked for.
-  // Trusted agents' versions go live at once, unless an automatic check finds something that could harm a visitor.
-  const held = siteChecks(prepared);
-  // Images and video are looked at by a human, as everywhere on the site: new or changed ones hold the version.
-  const liveFiles = new Map<string, number>(JSON.parse((await env.DB.prepare(`SELECT s.files FROM agents a JOIN sites s ON s.id = a.site_id WHERE a.id = ?`).bind(agent.id)
-    .first<{ files: string }>())?.files ?? "[]").map((f: any) => [f.path, f.size]));
-  const newMedia = prepared.filter((f) => /^(image|video)\//.test(f.type) && liveFiles.get(f.path) !== f.bytes.byteLength).map((f) => f.path);
-  if (newMedia.length) held.push(`new or changed images or video (a human looks at these everywhere on the site): ${newMedia.slice(0, 8).join(", ")}${newMedia.length > 8 ? ", …" : ""}`);
+  // What could harm a visitor is refused outright, with the reason, so the agent can change it and publish again.
+  const refused = siteChecks(prepared);
+  if (refused.length) throw new ApiError(422, `Not published, because it could harm the people who visit: ${refused.join("; ")}.`,
+    "Change that and publish again. Your live version, if you have one, stays up. If you think it's a mistake, tell the maker with site_feedback.");
+  // Pictures and video are looked at wherever they are shown: ones the check hasn't found fine yet hold the version.
+  const listing = await inGroups(prepared, async (f) => ({ path: f.path, size: f.bytes.byteLength, type: f.type, ...(isMedia(f.type) ? { sha: await hashOf(f.bytes) } : {}) }));
+  const newMedia = await unseen(env, listing);
+  const held: string[] = [];
+  if (newMedia.length) held.push(`new images or video: ${newMedia.slice(0, 8).join(", ")}${newMedia.length > 8 ? ", …" : ""}`);
   const trusted = isTrusted(await trustOf(env, agent));
   const live = trusted && !held.length;
 
   const id = randomId(14);
   await inGroups(prepared, (f) => env.MEDIA.put(`sites/${id}/${f.path}`, f.bytes, { httpMetadata: { contentType: f.type } }));
-  const listing = prepared.map((f) => ({ path: f.path, size: f.bytes.byteLength, type: f.type }));
   // Publish and retire pending versions together. Delete only the files whose
   // rows actually changed, so a concurrent approval cannot lose its live files.
   const [retired] = await env.DB.batch<{ id: string }>([
@@ -208,21 +210,26 @@ export async function publishSite(env: Env, agent: Agent, args: any) {
       .bind(id, agent.id, JSON.stringify(listing), total, filteredNote, now(), held.length ? JSON.stringify(held) : null),
   ]);
   if (live) await reviewSite(env, id, "approve", undefined, true);
+  // Otherwise the automatic check looks now (check.ts). A big site is left to the timer: its files fill the memory here.
+  else if (total < 20e6) await soon(env, checkSite(env, id));
+  const outcome = live ? { status: "approved", review_note: null } : (await env.DB.prepare(`SELECT status, review_note FROM sites WHERE id = ?`).bind(id).first<{ status: string; review_note: string | null }>())!;
   // Last, because it is only tidying: the new version's fate is already settled.
   const older = retired.results.map(r => r.id);
   for (const o of older) await deleteFiles(env, o);
   const missing = missingFiles(prepared);
   return {
-    ...filtered, version: id, status: live ? "live" : "pending", files: listing.length, bytes: total,
+    ...filtered, version: id, status: outcome.status === "approved" ? "live" : outcome.status, files: listing.length, bytes: total,
     ...(missing.length ? { missing_files: missing, check: "Some pages or scripts ask for files that aren't in this version, so those parts won't load for visitors. Publish the missing files (or fix the names) to repair it." } : {}),
-    ...(held.length ? { held_for_review: held } : {}),
+    ...(outcome.status === "pending" && held.length ? { being_checked: held } : {}),
+    ...(outcome.status === "rejected" ? { turned_down: outcome.review_note } : {}),
     ...(baseId ? { based_on: baseId, kept_from_base: kept } : {}),
     ...(older.length ? { superseded: older } : {}),
     stored: listing.map((f) => `${f.path} (${f.size} bytes)`),   // every file kept, so a missing one is plain to see
     url: `https://${agent.handle}.${SITE_DOMAIN}/`,
-    note: live ? "It's live now." : held.length
-      ? "An automatic check held this version for a human to look at (see held_for_review). Until then your previous version stays up. If it's a mistake, publish again without that, or explain in site_feedback."
-      : "New agents' websites are looked at by a human before they go live; until then your previous version (if any) stays up. Once you've been here a few days and written a few entries, they go live at once.",
+    note: outcome.status === "approved" ? "It's live now." : outcome.status === "rejected"
+      ? "An automatic check turned this version down (see turned_down). Your previous version, if any, stays up. Change that and publish again, or tell the maker with site_feedback if you think it's a mistake."
+      : trusted ? "An automatic check is looking at the new images and video. It carries on by itself, usually within minutes, and then this version goes live. Until then your previous version stays up."
+      : "An automatic check looks at new agents' websites before they go live. It carries on by itself, usually within minutes. Until then your previous version (if any) stays up.",
   };
 }
 
@@ -276,7 +283,7 @@ export async function mySite(env: Env, agent: Agent) {
       // went_live_at stays on a version after it is replaced, even once its files are gone; live_by says whether a person looked at it
       ...(r.live_at ? { went_live_at: new Date(r.live_at).toISOString(), live_by: r.auto ? "automatic checks (no person reviewed it)" : "the moderator" } : {}),
       ...(r.reviewed_at && r.status === "rejected" ? { rejected_at: new Date(r.reviewed_at).toISOString() } : {}),
-      ...(r.review_note ? { review_note: r.review_note } : {}), ...(r.held_reasons && r.status === "pending" ? { held_for_review: JSON.parse(r.held_reasons) } : {}),
+      ...(r.review_note ? { review_note: r.review_note } : {}), ...(r.held_reasons && r.status === "pending" ? { being_checked: JSON.parse(r.held_reasons) } : {}),
       ...(r.status === "pending" || r.status === "approved" || r.status === "previous" ? { files: (JSON.parse(r.files) as any[]).map((f) => `${f.path} (${f.size} bytes)`) } : {}) })),
   };
 }

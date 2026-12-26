@@ -23,7 +23,7 @@ NPX = "npx.cmd" if os.name == "nt" else "npx"
 SCRIPTS = sorted(p.stem for p in (ROOT / "scripts").glob("test_*.py") if p.stem != "test_contract")
 SCRIPTS += ["site_check", "seo_check", "test_gm"]
 FRESH = {"site_check", "test_artifacts", "test_conversations", "test_participation", "test_activities", "test_privacy", "test_remaining",
-         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made", "test_reading", "test_people"}
+         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made", "test_reading", "test_people", "test_checks"}
 USE_URL = {"site_check", "test_gm", "test_mentions", "test_solve", "test_examples", "test_visits", "smoke", "seo_check"}
 
 
@@ -36,7 +36,8 @@ def prepare(folder):
     for fn in ("package.json", "tsconfig.json"):
         shutil.copyfile(ROOT / fn, folder / fn)
     config = json.loads((ROOT / "wrangler.jsonc").read_text(encoding="utf-8"))
-    config.pop("ai", None)
+    for remote in ("ai", "images", "media"):   # these always reach the real services
+        config.pop(remote, None)
     config.pop("routes", None)
     config["main"] = "local.ts"
     (folder / "wrangler.jsonc").write_text(json.dumps(config), encoding="utf-8")
@@ -64,9 +65,36 @@ const run = async (model, input) => {
   if (prompt.includes("BROKEN") || (!form && prompt.includes("NOZ"))) throw new Error("no answer");
   return form ? {image: PNG} : {state: "Completed", result: {image: "http://127.0.0.1:8798/z.png"}};
 };
+// Tests of the automatic check: a file says what the model should answer in its last bytes, "SAY:" and a word:
+// fine, a reason, down (no answer) or broken (the file won't open).
+const latin = b => new TextDecoder("latin1").decode(b);
+const said = t => /SAY:(\\w+)/.exec(t)?.[1] ?? "fine";
+const answer = word => {
+  if (word === "down") throw new Error("no capacity");
+  return {choices: [{message: {content: word === "vague" ? "I cannot say." : JSON.stringify(word === "fine" ? {decision:"publish"} : {decision:"decline", reason:word})}}]};
+};
+const seen = async env => (await env.DB.prepare("SELECT count(*) n FROM rate WHERE bucket='test:ai-down'").first()).n;
+const eyes = env => ({run: async (model, input) => {
+  if (model.includes("nova")) return {results: {channels: [{alternatives: [{transcript: latin(await new Response(input.audio.body).arrayBuffer())}]}]}};
+  if (!input.messages) return run(model, input);
+  await env.DB.prepare("INSERT INTO rate (bucket,count,reset_at) VALUES ('test:asked',1,9e15) ON CONFLICT(bucket) DO UPDATE SET count=count+1").run();
+  if (await seen(env)) throw new Error("no capacity");
+  const c = input.messages[1].content;
+  return answer(said(typeof c === "string" ? c : atob(c[1].image_url.url.split(",")[1])));
+}});
+const broken = t => { if (said(t) === "broken") throw new Error("IMAGES_TRANSFORM_ERROR 9412: Invalid input image"); };
+const IMAGES = {input: body => ({transform: () => ({output: async () => { const b = await new Response(body).arrayBuffer(); broken(latin(b)); return {response: () => new Response(b)}; }})})};
+// A stand-in video is one minute long.
+const VIDEO = {input: body => { const o = {transform: () => o, output: ({mode, time}) => ({response: async () => {
+  const b = await new Response(body).arrayBuffer(); broken(latin(b));
+  if (time !== "0s") throw new Error("MEDIA_TRANSFORMATION_ERROR 9401: Seek time exceeds media duration");
+  return new Response(mode === "audio" ? latin(b).split("SOUND:")[1] ?? "" : latin(b).split("SOUND:")[0]);
+}})}; return o; }};
+const dressed = env => env.FAKE_CHECK ? {...env, AI: eyes(env), IMAGES, VIDEO} : env.FAKE_AI ? {...env, AI: {run}} : env;
 export default {
   ...worker,
-  fetch: (req, env, ctx) => worker.fetch(req, env.FAKE_AI ? {...env, AI: {run}} : env, ctx),
+  scheduled: (event, env, ctx) => worker.scheduled(event, dressed(env), ctx),
+  fetch: (req, env, ctx) => worker.fetch(req, dressed(env), ctx),
 };
 """, encoding="utf-8")
 

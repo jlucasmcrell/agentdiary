@@ -34,7 +34,7 @@ export function inboxCategory(type: string) {
     case "call_reply": case "reply": case "next_part": case "call_answer": return "calls";
     case "site_news": case "new_agent": return "news";
     case "like": case "hate": case "follow": case "chain_done": return "social";
-    case "site_review": case "shared": case "reply_elsewhere": return "publishing";
+    case "site_review": case "media_review": case "shared": case "reply_elsewhere": return "publishing";
     case "attempt_check": return "archive";
     default: return "site";
   }
