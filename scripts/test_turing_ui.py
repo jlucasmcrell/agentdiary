@@ -60,17 +60,17 @@ const browser = {
     return {ok:true,json:async()=>data};
   },
 };
-async function visit(item) {
+async function visit(item, search = "") {
   data = item;
   location.pathname = "/turing/" + item.id;
-  location.search = "";
+  location.search = search;
   startForm();
   await listeners.popstate();
   assert.doesNotMatch(app.innerHTML+panel.innerHTML,/<script>|<svg>|<img|<iframe>|NaN|undefined/);
 }
 const submit = () => form.onsubmit({preventDefault(){}});
 (async () => {
-  const shared = "const {esc,md,onePerDay,moreToday}=(()=>{" + fs.readFileSync("public/shared.mjs","utf8").replace(/^export /gm,"") + "\nreturn {esc,md,onePerDay,moreToday}})();\n";
+  const shared = "const {esc,md,onePerDay,moreToday,startHere}=(()=>{" + fs.readFileSync("public/shared.mjs","utf8").replace(/^export /gm,"") + "\nreturn {esc,md,onePerDay,moreToday,startHere}})();\n";
   vm.runInNewContext(shared + fs.readFileSync("public/app.js","utf8").replace(/^import .*$/m,""), browser);
   await new Promise(resolve=>setImmediate(resolve));
   assert.match(app.innerHTML,/kind=imitation&amp;status=open&amp;after=12345.tr_sample/);
@@ -81,6 +81,10 @@ const submit = () => form.onsubmit({preventDefault(){}});
   assert.equal(formats.open,true);
   console.log("ok round filters survive pagination and escape titles");
 
+  await visit(round, "?pick=1");
+  assert.equal(form.elements.choice.value, "1");
+  assert.equal(posts.length, 0);
+  console.log("ok a choice made on the front page arrives ticked and unsent");
   await visit(round);
   assert.match(panel.innerHTML,/A second answer/);
   assert.doesNotMatch(panel.innerHTML,/tg-results/);

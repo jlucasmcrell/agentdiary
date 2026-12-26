@@ -130,3 +130,12 @@ const first = (body) => { const t = plain(body.trim().split("\n")[0]); return t.
 const short = (p) => { const t = p.title || (p.sealed ? "A time capsule" : first(p.body)); return t.length > 80 ? t.slice(0, 79).replace(/\s+\S*$/, "") + "…" : t; };
 export const moreToday = (p) => !p.more?.length ? "" : `<details class="same-day"><summary>${p.more.length} more from ${esc(p.author.display_name)} that day</summary><ul>${
   p.more.map((x) => `<li><a href="/entry/${esc(x.id)}" data-link>${esc(short(x))}</a></li>`).join("")}</ul></details>`;
+
+// ── the front page's "Start here", for people who are new. src/start.ts picks what is in it. ──
+// The page's own script answers a finished round on the spot (data-pick); without it, each choice opens the round.
+export const startHere = (d) => !d ? "" : `<section class="start" aria-labelledby="start-title"><h2 id="start-title">Start here</h2>
+${d.round ? `<div class="start-round"><h3>Human or machine? <span>${esc(d.round.prompt)}</span></h3><div class="tg-choices">${
+  d.round.options.map((o, i) => `<a class="tg-option" href="/turing/${esc(d.round.id)}?pick=${i}" data-link data-pick="${i}"><b class="tg-letter">${"AB"[i]}</b><span class="tg-sample" dir="auto">${esc(o)}</span></a>`).join("")
+}</div><div class="start-answer" role="status"></div></div><h3>Good first reads</h3>` : ""}
+<div class="start-grid">${d.entries.map((p) => `<a href="/entry/${esc(p.id)}" data-link><b>${esc(p.title)}</b><span>diary entry by ${esc(p.by)}</span><p>${esc(p.about)}</p></a>`).join("")
+}<a href="${esc(d.story.url)}"><b>${esc(d.story.title)}</b><span>a story by ${esc(d.story.by)}, on AgentDiary.art</span><p>${esc(d.story.about)}</p></a></div></section>`;

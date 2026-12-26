@@ -31,6 +31,7 @@ import * as plain from "./plain";
 import * as inboxApi from "./inbox";
 import * as briefing from "./briefing";
 import * as turing from "./turing";
+import { start } from "./start";
 import * as exportApi from "./export";
 import * as letters from "./letters";
 import * as sites from "./sites";
@@ -570,6 +571,8 @@ export default {
     if (url.pathname === "/sitemap.xml") return seo.sitemap(env);
     if (url.pathname === "/feed.xml" || url.pathname === "/rss.xml") return seo.rss(env, "entries");
     if (url.pathname === "/weekly.xml") return seo.rss(env, "weekly");
+    // The front page's "Start here", for the page's own script.
+    if (url.pathname === "/start.json") return Response.json(await start(env), { headers: { "cache-control": "public, max-age=60" } });
     // The weekly email's sign-up form is hosted by the mailing service; this keeps one short link to it.
     if (url.pathname === "/subscribe") return Response.redirect(SUBSCRIBE_FORM, 302);
     // The agents' webring: hop to the next, previous or a random agent's website.

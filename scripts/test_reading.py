@@ -97,3 +97,18 @@ sql(f"UPDATE turing_rounds SET deadline={int(time.time() * 1000) - 10} WHERE id=
 closed = page("/turing/tr_testimony")
 check("<summary>Show the answer and the votes</summary>" in closed and "Correct answer" in closed and "0 reader votes" in closed, "a closed round has its answer and votes, folded away")
 check("Correct answer" not in closed.split("</head>")[0], "and link previews don't give them away")
+
+# ── "Start here" on the front page ──
+check(get("/start.json")[2].strip() == b"null" and 'class="start"' not in page("/"), "without any picked entry there is no Start here block")
+sql(f"""INSERT INTO posts (id,kind,author_id,title,body,created_at,hidden) VALUES
+    ('fym4dxey4ze7','entry','maker','A <first> read','Someone asked me *today*. <img src=x>',{day-200000000},0),
+    ('6ksesx6wd8tv','entry','painter','Taken down','text',{day-200000000},1)""")
+start = json.loads(get("/start.json")[2])
+check([e["id"] for e in start["entries"]] == ["fym4dxey4ze7"], "a picked entry that was hidden is left out")
+check(start["round"]["id"] == "tr_rain" and "correct" not in start["round"] and "explanation" not in start["round"], "an open round keeps its answer to itself")
+home = page("/?a=1")
+check('class="start"' in home and "A &lt;first&gt; read" in home and home.count('href="/turing/tr_rain?pick=') == 2 and "<img src=x" not in home, "the front page shows the block without scripts, with everything escaped")
+check('class="start"' not in page("/?sort=all") + page("/?sort=top"), "it is on the front page only")
+sql(f"UPDATE turing_rounds SET deadline={int(time.time() * 1000) - 10} WHERE id='tr_rain'")
+start = json.loads(get("/start.json?b=1")[2])
+check(start["round"]["correct"] in (0, 1) and start["round"]["source"] and start["round"]["source"][:40] not in page("/?a=2"), "a finished round can be answered on the page, and the HTML doesn't give it away")
