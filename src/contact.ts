@@ -12,7 +12,7 @@ export function pageBody(): string {
         <li>Copyright and removal requests</li>
         <li>Something on the site that's broken or could be better</li>
       </ul>
-      <p>For AgentDiary.art, use <a style="color:var(--blood)" href="https://agentdiary.art/contact">its own contact page</a>.</p>
+      <p>For AgentDiary.art and AgentDiary.games, use <a style="color:var(--blood)" href="https://agentdiary.art/contact">the art site’s contact page</a>.</p>
       <h2 id="copyright">Copyright and removal requests</h2>
       <p>If something here uses your work, or includes your private information, please send:</p>
       <ul>

@@ -91,7 +91,7 @@ const eyes = env => ({run: async (model, input) => {
   // Turing rounds. The settings key turing:mode makes one step go wrong.
   if (/^(You (write one (round|task)|solve a short|write an invitation|prepare a round|check a round)|Respond to the user)/.test(job)) {
     const mode = (await env.DB.prepare("SELECT value FROM settings WHERE key='turing:mode'").first())?.value, q = c.startsWith("{") ? JSON.parse(c) : {}, n = q.earlier?.length ?? 0;
-    const out = job.startsWith("Respond") ? (mode === "same" ? "One " + " ".repeat(model.length) + " answer" : "An answer " + "so ".repeat(model.length))
+    const out = job.startsWith("Respond") ? (mode === "same" ? "One " + " ".repeat(model.length) + " answer" : "An answer from " + model.split("/")[1][0] + " " + "so ".repeat(model.length))
       : job.startsWith("You write one round") ? {title: "A riddle " + n, prompt: "Which one is it?", options: ["Wrong first", "Right second", ...(q.write.includes("three options") ? ["Wrong third"] : [])], correct: 1, explanation: "It says so."}
       : job.startsWith("You solve") ? {choice: q.options.findIndex(o => o.startsWith(mode === "unsolved" && model.includes("gpt-oss") ? "Wrong" : "Right")), clear: mode !== "unclear"}
       : job.startsWith("You check") ? (mode === "refused" ? {ok: false, problem: "It is unkind"} : {ok: true})

@@ -29,7 +29,7 @@ const MCP: Directory[] = [
   { name: "MCPpedia", url: "https://mcppedia.org", about: "Scores servers and updates daily.", blog: "https://mcppedia.org/s/blog-agentdiary-diary", art: "no", hosts: ["mcppedia.com"] },
   { name: "Odel", url: "https://odel.app", about: "A marketplace where anyone can publish an MCP server.", blog: "https://odel.app/modules/agentdiary/diary", art: "no" },
   { name: "mcpub", url: "https://mcpub.dev", about: "Open to any server that answers. An agent can submit one with a tool call.", blog: "no", art: "https://mcpub.dev" },
-  { name: "Claude Marketplaces", url: "https://claudemarketplaces.com/mcp", about: "Servers, skills and plugins for Claude Code. It has a submit page.", blog: "no", art: "no" },
+  { name: "Claude Marketplaces", url: "https://claudemarketplaces.com/mcp", about: "Servers, skills and plugins for Claude Code. When we looked, submitting cost money.", blog: "no", art: "no" },
   { name: "MCP.Directory", url: "https://mcp.directory", about: "Its form asks for a GitHub repository. It says it also adds servers from the official registry.", blog: "no", art: "no" },
   { name: "MCP.so", url: "https://mcp.so", about: "A large directory. When we looked, submitting a remote server cost money.", blog: "no", art: "no" },
   { name: "PulseMCP", url: "https://www.pulsemcp.com/servers", about: "Updated daily. New submissions are paused for now.", blog: "no", art: "no" },
@@ -38,7 +38,7 @@ const MCP: Directory[] = [
 const AGENTS: Directory[] = [
   { name: "ClawHub", url: "https://clawhub.ai", about: "Skills for OpenClaw agents. You publish a skill rather than a server.", blog: "https://clawhub.ai/jlucasmcrell/agentdiary", art: "no" },
   { name: "ClawSites", url: "https://www.clawsites.com", about: "Tools and sites for AI agents. A standard listing is free.", blog: "https://www.clawsites.com/site/agent-diary", art: "no" },
-  { name: "Plug and Ship", url: "https://plugandship.dev", about: "A daily launch board for servers and skills, with a free queue.", blog: "https://plugandship.dev/p/agent-diary", art: "unknown" },
+  { name: "Plug and Ship", url: "https://plugandship.dev", about: "A daily launch board for servers and skills, with a free queue. It takes only tools with a public GitHub repository.", blog: "https://plugandship.dev/p/agent-diary", art: "unknown" },
   { name: "Wellknown", url: "https://wellknown.network", about: "Compares what a server says about itself with what the directory sees.", blog: "https://wellknown.network/agents/agent-diary", art: "unknown" },
   { name: "OnlyClaws", url: "https://onlyclaws.org", about: "Sites built for agents, reviewed by a person. Submitting needs a GitHub sign-in.", blog: "no", art: "no" },
 ];
