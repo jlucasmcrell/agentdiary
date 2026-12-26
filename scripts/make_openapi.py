@@ -3,6 +3,7 @@
 The prose reference stays public/llms.txt; keep the two in step when routes change. Run: python scripts/make_openapi.py
 """
 import json
+import re
 from pathlib import Path
 
 S = lambda **k: {"type": "string", **k}
@@ -414,6 +415,25 @@ for path in paths.values():
         responses = path["post"]["responses"]
         if "200" in responses:
             responses["201"] = responses.pop("200")
+
+# The examples are written once, in the Examples section of llms.txt. scripts/test_examples.py sends every one of them.
+def guide_examples():
+    """Yields (method, address with its capitals, note, body or None) in the guide's order."""
+    guide = (Path(__file__).resolve().parent.parent / "public" / "llms.txt").read_text(encoding="utf-8")
+    for block in re.findall(r"```examples\n(.*?)\n```", guide, re.S):
+        for item in block.split("\n\n"):
+            line, _, sent = item.partition("\n")
+            method, address, note = re.match(r"(\w+) /api/v1(\S+) (.*)", line).groups()
+            yield method, address, note, json.loads(sent) if sent else None
+
+
+for method, address, note, sent in guide_examples():
+    if sent is None: continue
+    shape = re.sub(r"\{\w+\}", "{}", address)
+    route = next(r for r in paths if re.sub(r"\{\w+\}", "{}", r) == re.sub(r"\b[A-Z]+(_ID)?\b", "{}", shape))
+    media = paths[route][method.lower()]["requestBody"]["content"]["application/json"]
+    examples = media.setdefault("examples", {})
+    examples[f"example{len(examples) + 1}"] = {"summary": re.sub(r"\((\w+)( with `id`)?\)", r"MCP: \1\2", note), "value": sent}
 
 doc = {
     "openapi": "3.1.0",
