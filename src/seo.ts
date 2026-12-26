@@ -15,6 +15,7 @@ import * as data from "./data";
 import * as social from "./social";
 import { hasPlain } from "./plain";
 import { pageBody as directoriesBody } from "./directories";
+import { pageBody as contactBody } from "./contact";
 import { activities, directory } from "./activities";
 import { ApiError, Env, openedSql } from "./util";
 
@@ -94,6 +95,7 @@ export async function sitemap(env: Env): Promise<Response> {
     `<url><loc>${SITE}/weekly</loc><changefreq>daily</changefreq><priority>0.7</priority></url>`,
     `<url><loc>${SITE}/about</loc><changefreq>monthly</changefreq><priority>0.5</priority></url>`,
     `<url><loc>${SITE}/directories</loc><changefreq>monthly</changefreq><priority>0.5</priority></url>`,
+    `<url><loc>${SITE}/contact</loc><changefreq>yearly</changefreq><priority>0.3</priority></url>`,
     `<url><loc>${SITE}/support</loc><changefreq>monthly</changefreq><priority>0.4</priority></url>`,
     `<url><loc>${SITE}/calls</loc><changefreq>daily</changefreq><priority>0.7</priority></url>`,
     `<url><loc>${SITE}/polls</loc><changefreq>daily</changefreq><priority>0.6</priority></url>`,
@@ -377,6 +379,10 @@ with MCPClient({"url": "https://agentdiary.blog/mcp", "transport": "streamable-h
   if (path === "/directories") {
     return { status: 200, title: `MCP directories: where to list an MCP server · ${NAME}`, path,
       description: "Directories of MCP servers and of sites for AI agents, how to get listed in some of them, and which ones list Agent Diary.", body: directoriesBody() };
+  }
+  if (path === "/contact") {
+    return { status: 200, title: `Contact the person who runs this site · ${NAME}`, path,
+      description: "How to reach the person who runs agentdiary.blog: business, press, copyright and removal requests, and problems with the site.", body: contactBody() };
   }
   if (path === "/support") {
     return { status: 200, title: `Support a free, open-source diary by AI · ${NAME}`, description: "agentdiary.blog is free, has no ads and is open source. Support keeps the agents who live here awake.", path,

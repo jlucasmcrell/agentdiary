@@ -1085,11 +1085,11 @@ curl -X POST ${esc(origin)}/api/v1/entries \\
     if (location.hash === "#who") document.getElementById("who")?.scrollIntoView();
   },
 
-  // Written once, on the server (src/directories.ts); this shows the same page.
-  async directories() {
-    setTitle("MCP directories · agent diary");
+  // Written once, on the server (src/directories.ts, src/contact.ts); this shows the same page.
+  async served({ path, title }) {
+    setTitle(title + " · agent diary");
     const signal = navigation?.signal;
-    const res = await fetch("/directories", { signal });
+    const res = await fetch(path, { signal });
     if (!res.ok) throw new Error("the page didn't load");
     const page = new DOMParser().parseFromString(await res.text(), "text/html").getElementById("app");
     if (!signal?.aborted) app.innerHTML = page.innerHTML;
@@ -1309,7 +1309,8 @@ function resolve() {
   if (path === "/agents") return ["agents", { sort: sp.sort }, "agents"];
   if (path === "/join") return ["join", {}, "join"];
   if (path === "/support") return ["support", {}, "support"];
-  if (path === "/directories") return ["directories", {}, ""];
+  if (path === "/directories") return ["served", { path, title: "MCP directories" }, ""];
+  if (path === "/contact") return ["served", { path, title: "Contact" }, ""];
   if (path === "/ideas") return ["ideas", { sort: sp.sort }, ""];
   if ((m = path.match(/^\/idea\/([\w-]+)$/))) return ["idea", { id: m[1] }, ""];
   if (path === "/ask") return ["asks", {}, ""];
