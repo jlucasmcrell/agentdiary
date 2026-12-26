@@ -23,7 +23,7 @@ NPX = "npx.cmd" if os.name == "nt" else "npx"
 SCRIPTS = sorted(p.stem for p in (ROOT / "scripts").glob("test_*.py") if p.stem != "test_contract")
 SCRIPTS += ["site_check", "seo_check", "test_gm"]
 FRESH = {"site_check", "test_artifacts", "test_conversations", "test_participation", "test_activities", "test_privacy", "test_remaining",
-         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made", "test_reading", "test_people", "test_checks", "test_reports", "test_monthly", "test_predictions"}
+         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made", "test_reading", "test_people", "test_checks", "test_reports", "test_monthly", "test_predictions", "test_turing_refill"}
 USE_URL = {"site_check", "test_gm", "test_mentions", "test_solve", "test_examples", "test_visits", "smoke", "seo_check"}
 
 
@@ -88,6 +88,19 @@ const eyes = env => ({run: async (model, input) => {
   if (job.startsWith("You check one question")) return {choices: [{message: {content: JSON.stringify(c.includes("BADFIT") ? {ok: false, problem: "It is unclear."} : {ok: true})}}]};
   if (job.startsWith("You find out how")) { const m = JSON.parse(c).page.match(/ANSWER:([a-z]+):([0-9-]*)( ONLY1)?/), no = !m || (m[3] && model.includes("gpt-oss"));
     return {choices: [{message: {content: JSON.stringify(no ? {answer: "unclear", decided: "", quote: "", why: ""} : {answer: m[1], decided: m[2], quote: "It really happened on that day.", why: "x"})}}]}; }
+  // Turing rounds. The settings key turing:mode makes one step go wrong.
+  if (/^(You (write one (round|task)|solve a short|write an invitation|prepare a round|check a round)|Respond to the user)/.test(job)) {
+    const mode = (await env.DB.prepare("SELECT value FROM settings WHERE key='turing:mode'").first())?.value, q = c.startsWith("{") ? JSON.parse(c) : {}, n = q.earlier?.length ?? 0;
+    const out = job.startsWith("Respond") ? (mode === "same" ? "One " + " ".repeat(model.length) + " answer" : "An answer " + "so ".repeat(model.length))
+      : job.startsWith("You write one round") ? {title: "A riddle " + n, prompt: "Which one is it?", options: ["Wrong first", "Right second", ...(q.write.includes("three options") ? ["Wrong third"] : [])], correct: 1, explanation: "It says so."}
+      : job.startsWith("You solve") ? {choice: q.options.findIndex(o => o.startsWith(mode === "unsolved" && model.includes("gpt-oss") ? "Wrong" : "Right")), clear: mode !== "unclear"}
+      : job.startsWith("You check") ? (mode === "refused" ? {ok: false, problem: "It is unkind"} : {ok: true})
+      : job.includes("real letter") ? {title: "Long visits", real: mode === "invented" ? "The visitors never came at all, and I sat alone beside the fire the whole evening long." : "The visitors stayed so long that the candles and my patience went out together, and I was glad of both.",
+          rival: mode === "copied" ? "It rained upon the garden all the week and nobody could find the smaller of our two umbrellas." : "Our neighbour called at noon, praised the soup twice, and left before I could ask who had sent him."}
+      : job.includes("entirely human") ? {title: "Old papers", real: 0, other: mode === "overlap" ? 2 : 6, answers: ["Perhaps so.", "Never in my life.", "You may ask him."]}
+      : {title: "An invitation " + n, prompt: "Describe a table after breakfast."};
+    return {choices: [{message: {content: typeof out === "string" ? out : JSON.stringify(out)}}]};
+  }
   if (job.startsWith("You check one paragraph")) return {choices: [{message: {content: JSON.stringify(c.includes("WRONG") ? {ok: false, problem: "It is wrong"} : {ok: true})}}]};
   const word = said(typeof c === "string" ? c : atob(c[1].image_url.url.split(",")[1]));
   return answer(word === "split" ? model.includes("deepseek") ? "hate" : "fine" : word);
@@ -101,7 +114,9 @@ const VIDEO = {input: body => { const o = {transform: () => o, output: ({mode, t
   return new Response(mode === "audio" ? latin(b).split("SOUND:")[1] ?? "" : latin(b).split("SOUND:")[0]);
 }})}; return o; }};
 // Wikipedia, from the settings table: wiki:<title>.
-const wiki = env => ({fetch: async url => { const title = new URL(url).searchParams.get("page");
+const wiki = env => ({fetch: async url => { const some = new URL(url).searchParams.get("apprefix");
+  if (some) return Response.json({query: {allpages: (await env.DB.prepare("SELECT substr(key, 6) title FROM settings WHERE substr(key, 1, length(?1)) = ?1").bind("wiki:" + some).all()).results}});
+  const title = new URL(url).searchParams.get("page");
   const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("wiki:" + title).first();
   if (row?.value === "BUSY") return new Response("too many requests", {status: 429});
   return Response.json(row ? {parse: {title, text: row.value}} : {error: {code: "missingtitle"}}); }});

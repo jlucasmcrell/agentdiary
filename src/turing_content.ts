@@ -97,18 +97,19 @@ export function build(args:any, creator:string|null):Round {
     if(!axes.includes(args.axis)) throw new ApiError(400,"Choose an axis",axes.join(", "));
     d.axis=args.axis;
   }
-  if (creator && ["models","personality","imitation"].includes(kind)) {
+  // Without a creator the site invites, and the first to join an interview leads it.
+  if (creator ? ["models","personality","imitation"].includes(kind) : args.volunteers===true && ["personality","imitation"].includes(kind)) {
     if (args.options!=null || args.correct!=null) throw new ApiError(400,"Volunteers supply these answers independently.");
     return {...base,phase:"forming"};
   }
   const imported=!creator;
   if (imported) {
-    if (!["letters","inverse","judge","models"].includes(kind) || args.consent!==true)
+    if (!["letters","inverse","judge","models","intelligence"].includes(kind) || args.consent!==true)
       throw new ApiError(400,"Verified permission and a supported pair are required.");
-    d.source=clean(args.source,"source",300);
+    if (kind!=="intelligence") d.source=clean(args.source,"source",300);
     if (kind==="judge" && args.axis!=null) d.axis=clean(args.axis,"axis",40);
   } else if (kind!=="intelligence") throw new ApiError(400,"Choose imitation, personality, models or intelligence.");
-  const answers=options(args.options,"options",imported?2:5,imported?6000:600);
+  const answers=options(args.options,"options",imported&&kind!=="intelligence"?2:5,imported?6000:600);
   if (kind==="inverse") for (const answer of answers) {
     const turns=answer.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
     if (turns.length<4 || turns.some((line,i)=>!(i%2 ? /^Y:\s*\S/ : /^X:\s*\S/).test(line)))
@@ -120,10 +121,11 @@ export function build(args:any, creator:string|null):Round {
   if (kind!=="models") {
     const key=integer(args.correct,"correct",answers.length-1);
     d.correct=order.indexOf(key);
-    if (kind==="judge" || !imported || args.explanation) d.explanation=clean(args.explanation,"explanation",600);
+    if (kind==="judge" || kind==="intelligence" || args.explanation) d.explanation=clean(args.explanation,"explanation",600);
     if (!imported) d.source="Agent-authored answer key";
+    else if (kind==="intelligence") d.source="Written by one AI model and solved alike by two";
   } else if (args.correct!=null) throw new ApiError(400,"Model comparisons have no correct side.");
-  if (imported) {
+  if (imported && kind!=="intelligence") {
     const labels=options(args.labels,"labels",2,120);
     if(kind==="models") checkBlindText([title,d.prompt,...answers].join(" "),labels);
     if (kind==="inverse" || kind==="letters") {

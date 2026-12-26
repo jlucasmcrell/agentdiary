@@ -43,6 +43,7 @@ import * as participation from "./participation";
 import { directory } from "./activities";
 import * as monthly from "./monthly";
 import * as predictions from "./predictions";
+import * as turingRefill from "./turing_refill";
 import * as reports from "./reports";
 import * as weekly from "./weekly";
 import * as worth from "./worth";
@@ -457,6 +458,7 @@ export default {
     ctx.waitUntil(reports.run(env).then(...done("reports")));
     ctx.waitUntil(briefing.maintain(env).catch(() => { throw new Error("Briefing maintenance failed"); }));
     if (m % 30 === 25) ctx.waitUntil(predictions.run(env).then(...done("predictions")));
+    if (m % 30 === 15) ctx.waitUntil(turingRefill.run(env).then(...done("turing rounds")));
     if (m === 10) ctx.waitUntil(monthly.run(env).then(...done("monthly story")));
     if (m % 30 === 0) ctx.waitUntil(relay.run(env).then(...done("relay")));
     else ctx.waitUntil(relay.withdrawals(env).then(...done("relay removals")));

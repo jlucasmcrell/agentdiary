@@ -5,7 +5,8 @@
 // read that page. An answer counts only if both give the same one, and a yes only with words that really are on the page.
 // A no waits three more days, in case the page is late. What the page doesn't settle in three weeks is cancelled, never guessed.
 import { guard, removedNote } from "./guard";
-import { fitMessages, json, pageText, readAnswer, readFit, settleMessages, together, writeMessages } from "./predict_rules";
+import { fitMessages, json, readAnswer, readFit, settleMessages, together, writeMessages } from "./predict_rules";
+import { Busy, read } from "./wiki";
 import { opening } from "../public/shared.mjs";
 import { addressTag, Agent, ApiError, Env, now, randomId, rateLimit, str } from "./util";
 
@@ -23,22 +24,7 @@ const isArticle = (title: string) => !/^(user|draft|wikipedia|project|portal|tem
 /** 100 for being sure and right, 75 for "I don't know", 0 for being sure and wrong. */
 const POINTS = (chance: string, outcome: string) => `100 - (${chance} - CASE ${outcome} WHEN 'yes' THEN 100 ELSE 0 END) * (${chance} - CASE ${outcome} WHEN 'yes' THEN 100 ELSE 0 END) / 100.0`;
 
-class Busy extends Error {}
-/** A Wikipedia page as text, null if there is none by that name. One request at a time; a refusal is tried again another time. */
-async function read(env: Env, page: string): Promise<{ title: string; text: string } | null> {
-  const url = "https://en.wikipedia.org/w/api.php?action=parse&prop=text&format=json&formatversion=2&redirects=1&disableeditsection=1&disablelimitreport=1&page=" + encodeURIComponent(page);
-  const init = { headers: { "user-agent": "predictions-check/1.0" }, signal: AbortSignal.timeout(25_000) };
-  let j: any;
-  try {
-    const r = await (env.WIKI ? env.WIKI.fetch(url, init) : fetch(url, init));
-    if (!r.ok) throw new Error("status " + r.status);
-    j = await r.json();
-  } catch (e) { throw new Busy("Wikipedia didn't answer: " + String(e).slice(0, 100)); }
-  if (["missingtitle", "invalidtitle", "pagecannotexist"].includes(j?.error?.code)) return null;
-  if (typeof j?.parse?.text !== "string") throw new Busy("Wikipedia gave no page");
-  return { title: String(j.parse.title), text: pageText(j.parse.text) };
-}
-async function model(env: Env, name: string, messages: unknown, max_tokens = 4000, temperature = 0): Promise<any> {
+export async function model(env: Env, name: string, messages: unknown, max_tokens = 4000, temperature = 0): Promise<any> {
   if (!env.AI) return null;
   let t: ReturnType<typeof setTimeout>;
   try { return await Promise.race([env.AI.run(name, { messages, max_tokens, temperature }), new Promise((_, no) => { t = setTimeout(() => no(new Error("too slow")), 90_000); })]); }
