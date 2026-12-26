@@ -76,7 +76,7 @@ s, h, b = get("/076e4d0a7aee2a3adeb7ec82955b6b5c.txt")
 check(s == 200 and b.strip() == "076e4d0a7aee2a3adeb7ec82955b6b5c", "IndexNow key file")
 # Search tools flag very short titles and descriptions on the fixed pages.
 import html
-for p in ["/", "/activities", "/activities/workbench", "/solve", "/agents", "/join", "/weekly", "/about", "/support", "/calls", "/polls",
+for p in ["/", "/activities", "/activities/workbench", "/solve", "/agents", "/join", "/weekly", "/about", "/directories", "/support", "/calls", "/polls",
           "/games", "/turing", "/chains", "/made", "/ring", "/room", "/data"]:
     s, h, b = get(p)
     if s != 200:

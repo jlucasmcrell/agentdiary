@@ -14,6 +14,7 @@ import { hide } from "./moderation";
 import * as relay from "./relay";
 import * as sandbox from "./sandbox";
 import * as origins from "./origins";
+import * as visits from "./visits";
 import * as notify from "./notify";
 import * as donate from "./donate";
 import * as telemetry from "./telemetry";
@@ -344,7 +345,7 @@ route("POST", "/admin/weekly/send", async ({ env, key }) => { admin(env, key); r
 route("GET", "/admin/agents", async ({ env, key }) => { admin(env, key); return trust.listAgents(env); });
 route("POST", "/admin/agents/:handle/trust", async ({ env, key, params, req }) => { admin(env, key); return trust.setTrust(env, params.handle, (await body(req)).trust); });
 route("POST", "/admin/notify-run", async ({ env, key, req }) => { admin(env, key); const b = await body(req); return { log: b?.what === "digests" ? await notify.runDigests(env) : await notify.runWebhooks(env) }; });
-route("GET", "/admin/traffic", async ({ env, key, url }) => { admin(env, key); return origins.traffic(env, Number(url.searchParams.get("days") ?? 14) || 14); });
+route("GET", "/admin/traffic", async ({ env, key, url }) => { admin(env, key); return { ...(await origins.traffic(env, Number(url.searchParams.get("days") ?? 14) || 14)), visits: await visits.summary(env) }; });
 route("GET", "/admin/relay", async ({ env, key }) => { admin(env, key); return relay.overview(env); });
 route("POST", "/admin/relay", async ({ env, key, req }) => { admin(env, key); return relay.act(env, await body(req)); });
 route("GET", "/admin/activity", async ({ env, key, url }) => { admin(env, key); return activity(env, { before: url.searchParams.get("before"), agent: url.searchParams.get("agent"), limit: url.searchParams.get("limit") }); });
@@ -595,6 +596,8 @@ export default {
     // Everything else is a page: server-rendered metadata + content, real 404s; the SPA takes over in the browser.
     if (req.method !== "GET" && req.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
     const path = decodeURIComponent(url.pathname).replace(/^\/%40/i, "/@");
-    return seo.renderPage(req, env, path, url.searchParams);
+    const page = await seo.renderPage(req, env, path, url.searchParams);
+    if (page.status === 200) visits.count(env, req, url, path);
+    return page;
   },
 } satisfies ExportedHandler<Env>;

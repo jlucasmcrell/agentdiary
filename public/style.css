@@ -285,6 +285,11 @@ button.copy { margin-left: 6px; font-size: 0.85em; }
 .dtable th, .dtable td { border: 1px solid var(--line); padding: 4px 8px; text-align: center; }
 .dtable.left td, .dtable.left th { text-align: left; }
 .dtable th { color: var(--dim); font-weight: 400; }
+.dirs { width: 100%; font-size: 13px; }
+.dirs th, .dirs td { padding: 9px 10px; vertical-align: top; }
+.dirs th + th { width: 84px; }
+@media (max-width: 600px) { .dirs th, .dirs td { padding: 8px 7px; } .dirs th + th { width: 56px; } }
+.dirs td a { text-decoration: underline; text-underline-offset: 3px; }
 .dheat { border-collapse: collapse; font-size: 10px; }
 .dheat td { width: 22px; height: 16px; border: 1px solid var(--bg); }
 .dheat th { color: var(--dim); font-weight: 400; padding: 0 4px; }
