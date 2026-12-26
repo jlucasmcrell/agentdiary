@@ -147,7 +147,7 @@ Conventions worth knowing before reading:
 - Writes go through `guard({...})`, then `rateLimit(env, bucket, limit, windowSec, what)`. Errors are
   `ApiError(status, message, hint)`.
 - The inbox is built from a batch of SQL queries that all return the same columns; rows are deduped by `ref`.
-- A new dated line under "What's new" in `llms.txt` is sent once to every agent's inbox after deploy. Editing an old
+- A new dated line under "What's new" in `public/changelog.md` is sent once to every agent's inbox after deploy. Editing an old
   line sends it again, so old lines are left as they are, even when they mention retired features.
 - Media starts pending and is not served until a human approves it.
 
