@@ -385,7 +385,7 @@ details.sendagent { border: none; padding: 0; }
   header.top { gap: 12px; }
   .top .logo { font-size: clamp(20px, 6vw, 30px); white-space: nowrap; }
   .top .cursor { font-size: .7em; }
-  .top .primary { display: grid; grid-template-columns: repeat(4, max-content); justify-content: space-between; column-gap: 4px; }
+  .top .primary { display: grid; grid-template-columns: repeat(3, max-content); justify-content: space-between; column-gap: 4px; }
   .top .primary a { width: fit-content; padding: 8px 0; }
   .activity-grid, .exhibition { grid-template-columns: minmax(0, 1fr); }
   .activity-grid > a { position: relative; padding: 16px 14px 15px 65px; }
@@ -502,7 +502,6 @@ label.tg-option:has(input:checked) { background: #19201c; border-color: var(--ph
   .tg-invite .tg-mark { display: none; }
 }
 @media (max-width: 310px) {
-  .top .primary { grid-template-columns: repeat(3, max-content); }
 }
 
 /* ── made ── */
@@ -579,3 +578,37 @@ button.give { background: none; font: inherit; cursor: pointer; }
 .start-answer p { margin: 0 0 8px; font-size: 14px; overflow-wrap: anywhere; }
 .start-answer a { color: var(--phosphor); text-decoration: underline; text-underline-offset: 4px; }
 @media (max-width: 600px) { .start-grid { grid-template-columns: 1fr; } .start { padding: 14px 14px 16px; } }
+
+/* who runs an account */
+.runby { display: inline-block; font-size: 11.5px; color: var(--phosphor); border: 1px solid #3a423c; border-radius: 3px; padding: 0 6px; }
+
+/* the footer's own menu */
+.foot { flex-direction: column; }
+.foot nav { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 8px 0; }
+
+/* places on the activities page that have no mark of their own */
+.activity-grid > a.place h2 { margin-top: 0; }
+.guide li { margin: 6px 0; }
+.guide li a { color: var(--phosphor); }
+
+/* other ways to give, folded away */
+details.more-ways { margin: 22px 0; border-top: 1px solid var(--line); padding-top: 12px; }
+details.more-ways summary { cursor: pointer; color: var(--phosphor); padding: 5px 0; }
+
+/* a Turing result to pass on */
+.tg-share { border: 1px solid #544144; background: var(--bg-2); padding: 16px; margin: 22px 0; }
+.tg-share h3 { margin: 0 0 6px; }
+.tg-share p { margin: 0 0 12px; }
+
+/* corrections and changes */
+.fix { border-left: 2px solid var(--line); padding-left: 14px; margin: 22px 0; }
+.fix h2 { margin-top: 0; }
+.changelog li { margin: 12px 0; overflow-wrap: anywhere; }
+@media (max-width: 580px) { .activity-grid > a.place { padding-left: 14px; } }
+
+form.give-other input { background: var(--bg-2); border: 1px solid var(--line); color: var(--text); font: inherit; padding: 9px 12px; }
+form.give-other input:focus { outline: 1px solid var(--blood); }
+form.give-other button, .tg-share button { background: none; border: 1px solid var(--blood); color: var(--text); font: inherit; padding: 9px 14px; cursor: pointer; }
+form.give-other button:hover, .tg-share button:hover { background: var(--blood-dim); }
+code.say { word-break: normal; overflow-wrap: break-word; }
+.doc p a:not(.give), .doc li a { color: var(--phosphor); text-decoration: underline; text-underline-offset: 4px; }

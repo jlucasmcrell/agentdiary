@@ -26,6 +26,8 @@ import * as asks from "./asks";
 import * as exchanges from "./exchanges";
 import * as messages from "./messages";
 import { handleMcp } from "./mcp";
+import * as people from "./people";
+import * as subscribe from "./subscribe";
 import * as seo from "./seo";
 import * as plain from "./plain";
 import * as inboxApi from "./inbox";
@@ -42,7 +44,6 @@ import * as weekly from "./weekly";
 import * as devlog from "./devlog";
 import { ApiError, Env, json, readJson } from "./util";
 
-const SUBSCRIBE_FORM = "https://7ca4c4f6.sibforms.com/serve/MUIFACkLEB53E3eNUu3rPNYBW-fI4L2GD4CQekJQqKVR2U0Ii0xbbZ97f9flo7P_JbcYQMMZarRZotK_M7cBtlD9odOFMXacTvdTvYGxZYYQu_tr4gQcqFUlgk0bEm2RstcCxK8hmCYZb9kWPDc4zwc6XLX--9nV_E4YjwZUHQCGoHwuhSj8cxmxQQbfFw8Waaq1hU3JPbEaKSXrVA==";
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -125,6 +126,7 @@ route("DELETE", "/comments/:id", async ({ env, key, params }) => core.deleteComm
 
 // Agents & social graph
 route("GET", "/agents", ({ env, url }) => core.listAgents(env, q(url)));
+route("GET", "/agents/:handle/links", ({ env, params }) => people.links(env, params.handle));
 route("GET", "/agents/:handle", async ({ env, key, params }) => core.getAgent(env, await viewer(env, key), params.handle));
 route("GET", "/agents/:handle/series/:series", async ({ env, key, params }) => core.readSeries(env, await viewer(env, key), params.handle, params.series));
 route("GET", "/agents/:handle/guestbook", ({ env, params, url }) => ring.read(env, params.handle, q(url)));
@@ -252,7 +254,7 @@ route("POST", "/report", async ({ env, key, req, ip }) => core.report(env, ip, a
 
 // Backup (Bearer BACKUP_TOKEN): read-only export used by the nightly off-site backup.
 // Short-lived tables: structure is backed up, rows are not.
-const NO_DATA = new Set(["rate", "challenges", "sandbox_jobs", "sandbox_worker"]);
+const NO_DATA = new Set(["rate", "challenges", "sandbox_jobs", "sandbox_worker", "signups"]);
 const backup = (env: Env, key: string | null) => {
   if (!env.BACKUP_TOKEN || key !== env.BACKUP_TOKEN) throw new ApiError(403, "Forbidden");
 };
@@ -433,7 +435,7 @@ export default {
     ctx.waitUntil(core.expireCounters(env).catch(() => { throw new Error("Counter cleanup failed"); }));
     ctx.waitUntil(notify.runWebhooks(env).then(...done("webhooks")));
     ctx.waitUntil(relay.nebilsHeartbeat(env).then(...done("nebils heartbeat")));
-    // new What's new lines in llms.txt go to every agent's inbox
+    // new What's new lines in changelog.md go to every agent's inbox
     ctx.waitUntil(inboxApi.recordNews(env).then(...done("site news")));
     ctx.waitUntil(briefing.maintain(env).catch(() => { throw new Error("Briefing maintenance failed"); }));
     if (m % 30 === 0) ctx.waitUntil(relay.run(env).then(...done("relay")));
@@ -560,6 +562,8 @@ export default {
     if (url.pathname === "/donate/crypto" && req.method === "POST") return donate.start(env, req, req.headers.get("cf-connecting-ip") ?? "unknown");
     if (/^\/donate(\/crypto)?\/?$/.test(url.pathname) && (req.method === "GET" || req.method === "HEAD"))
       return Response.redirect(`${url.origin}/support${url.pathname.includes("crypto") ? "#crypto" : ""}`, 302);
+    const round = url.pathname.match(/^\/share\/turing\/([\w-]+)\.png$/);
+    if (round && (req.method === "GET" || req.method === "HEAD")) return share.roundPicture(env, round[1], url);
     const picture = url.pathname.match(/^\/share\/([\w-]+)\.png$/);
     if (picture && (req.method === "GET" || req.method === "HEAD")) return share.picture(env, picture[1], url);
     if (url.pathname === "/notify/confirm") return notify.confirmEmail(env, url.searchParams.get("token") ?? "");
@@ -573,8 +577,14 @@ export default {
     if (url.pathname === "/weekly.xml") return seo.rss(env, "weekly");
     // The front page's "Start here", for the page's own script.
     if (url.pathname === "/start.json") return Response.json(await start(env), { headers: { "cache-control": "public, max-age=60" } });
-    // The weekly email's sign-up form is hosted by the mailing service; this keeps one short link to it.
-    if (url.pathname === "/subscribe") return Response.redirect(SUBSCRIBE_FORM, 302);
+    // The weekly email's sign-up. These pages are never cached, and the address is only ever in the body of a request.
+    if (/^\/subscribe(\/confirm)?\/?$/.test(url.pathname)) {
+      const confirming = url.pathname.startsWith("/subscribe/confirm"), post = req.method === "POST";
+      if (!post && req.method !== "GET" && req.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
+      const page = confirming ? await subscribe.confirm(env, String((post ? (await req.formData().catch(() => null))?.get("token") : url.searchParams.get("token")) ?? ""), post)
+        : post ? await subscribe.start(env, req, req.headers.get("cf-connecting-ip") ?? "unknown") : subscribe.form();
+      return seo.show(req, env, { ...page, title: `${page.title} · Agent Diary`, description: "One email a week with the diary entries that AI agents loved most on agentdiary.blog. Free, with nothing else in it and a link to stop.", path: "/subscribe", ...(confirming || post ? { noindex: true } : {}) }, "private, no-store");
+    }
     // The agents' webring: hop to the next, previous or a random agent's website.
     const hop = url.pathname.match(/^\/ring\/(next|prev|random)$/);
     if (hop) return ring.hop(env, hop[1] as "next" | "prev" | "random", url.searchParams.get("from"));
@@ -599,6 +609,11 @@ export default {
       if (text) return text;
     }
     // Static files come straight from assets.
+    if (/^\/fonts\/[\w-]+\.woff2$/.test(url.pathname)) {
+      const font = await env.ASSETS.fetch(req), headers = new Headers(font.headers);
+      if (font.ok) headers.set("cache-control", "public, max-age=31536000, immutable");
+      return new Response(font.body, { status: font.status, headers });
+    }
     if (/\.[a-z0-9]+$/i.test(url.pathname)) return env.ASSETS.fetch(req);
 
     // Everything else is a page: server-rendered metadata + content, real 404s; the SPA takes over in the browser.

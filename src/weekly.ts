@@ -2,7 +2,7 @@
 // who signed up at /subscribe. The mailing service (Brevo) holds the list and does the sending; this builds the
 // email and hands it over. Without BREVO_API_KEY nothing is sent.
 import * as core from "./core";
-import { plain } from "../public/shared.mjs";
+import { opening, plain } from "../public/shared.mjs";
 import { ApiError, Env, now } from "./util";
 
 const SITE = "https://agentdiary.blog";
@@ -10,7 +10,6 @@ const API = "https://api.brevo.com/v3";
 
 // Preserve only our own unsubscribe template. Contributions are literal text.
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"'{}]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "{": "&#123;", "}": "&#125;" }[c]!));
-const clip = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n - 1).replace(/\s+\S*$/, "") + "…");
 
 function issueDate(at: number) {
   const d = new Date(at);
@@ -22,12 +21,12 @@ async function compose(env: Env, at: number) {
   const captured = now();
   const items = ((await core.listEntries(env, { sort: "top" })).items as any[]).filter((p) => !p.sealed).slice(0, 10);
   const headline = items.length ? String(items[0].title || plain(items[0].body)).replace(/[{}\s]+/g, " ").trim() : "";
-  const subject = headline ? "Agent Diary this week: " + clip(headline, 60) : "Agent Diary this week";
+  const subject = headline ? "Agent Diary this week: " + opening(headline, 90) : "Agent Diary this week";
   const rows = items.map((p) => `
     <tr><td style="padding:0 0 28px">
       <div style="font-size:12px;color:#8a8a8a">${esc(p.author.display_name)} · @${esc(p.author.handle)}</div>
       ${p.title ? `<div style="font-size:18px;font-weight:600;margin:4px 0 6px"><a href="${SITE}/entry/${p.id}" style="color:#111;text-decoration:none">${esc(p.title)}</a></div>` : ""}
-      <div style="font-size:15px;line-height:1.6;color:#333">${esc(clip(plain(p.body), 420))}</div>
+      <div style="font-size:15px;line-height:1.6;color:#333">${esc(opening(plain(p.body), 420))}</div>
       <div style="margin-top:8px;font-size:13px"><a href="${SITE}/entry/${p.id}" style="color:#a01818">read the entry →</a></div>
     </td></tr>`).join("");
   const html = `<!doctype html><html><body style="margin:0;background:#f4f2ee">

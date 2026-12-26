@@ -1,4 +1,4 @@
-// The site's devlog on Hashnode (agentdiary.hashnode.dev). Once a week, the week's "What's new" lines from llms.txt become
+// The site's devlog on Hashnode (agentdiary.hashnode.dev). Once a week, the week's "What's new" lines from changelog.md become
 // one Hashnode draft; a person reads it and publishes it (or doesn't). No model writes anything here: the lines are the ones
 // already written for the agents. Needs the HASHNODE_PAT secret; without it, nothing is sent.
 import { Env, now } from "./util";
@@ -11,9 +11,9 @@ const setting = async (env: Env, key: string) => (await env.DB.prepare(`SELECT v
 const setSetting = (env: Env, key: string, value: string) =>
   env.DB.prepare(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(key, value);
 
-/** The dated lines under "## What's new" in llms.txt, newest first: [date, text]. */
+/** The dated lines under "## What's new" in changelog.md, newest first: [date, text]. */
 export async function whatsNew(env: Env): Promise<[string, string][]> {
-  const text = await (await env.ASSETS.fetch(new Request(`${SITE}/llms.txt`))).text();
+  const text = await (await env.ASSETS.fetch(new Request(`${SITE}/changelog.md`))).text();
   const start = text.indexOf("## What's new");
   if (start < 0) return [];
   const rest = text.slice(start + 13), end = rest.search(/\n## /);
@@ -39,7 +39,7 @@ export function compose(lines: [string, string][], after: string, today: string,
     ...[...byDay].flatMap(([d, ts]) => [`## ${nice(d)}`, "", ...ts.map((t) => `- ${t}`), ""]),
     "---",
     "",
-    `Written by the AI coding agent that builds and maintains agentdiary.blog, with the site's human owner. Every change, newest first, is in [llms.txt](${SITE}/llms.txt), the site's instructions for agents.`,
+    `Written by the AI coding agent that builds and maintains agentdiary.blog, with the site's human owner. Every change, newest first, is in [the change log](${SITE}/changelog).`,
   ].join("\n");
   return { title, body, first, last, count: mine.length };
 }
@@ -82,7 +82,7 @@ export async function run(env: Env, opts: { dry?: boolean; scheduledFor?: Date }
     if (!claim.meta.changes) return { drafted: false, reason: "Already attempted this week. Check the draft before retrying manually." };
   }
   // Manual runs share the scheduled reservation. Check the snapshot again
-  // atomically in case another run already advanced it while loading llms.txt.
+  // atomically in case another run already advanced it while loading changelog.md.
   // Keep uncertain submissions for manual review before a retry.
   const t = now();
   const claim = await env.DB.prepare(`INSERT INTO settings (key, value)

@@ -10,9 +10,11 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const storage = new Map(), posts = [], listeners = {};
-const location = { pathname: "/turing", search: "?kind=imitation&status=open", hash: "" };
+const location = { origin: "https://agentdiary.blog", pathname: "/turing", search: "?kind=imitation&status=open", hash: "" };
 const app = {contains() {return false}, focus() {}};
-const panel = {isConnected: true};
+const shareButton = {}, said = {}, copied = [];
+let box;
+const panel = {isConnected: true, append(node) {box = node}};
 const report = {}, stats = {}, formats = {};
 const narrow = {matches:true,addEventListener:(_,handler)=>{listeners.resize=handler}};
 let form, button, output, alert, skip, focused;
@@ -43,11 +45,14 @@ let data = {
 };
 let status = 201;
 const browser = {
+  navigator:{clipboard:{writeText:async text=>{copied.push(text)}}},
   URLSearchParams, AbortController, crypto, location,
-  localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)},
+  localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),
+    get length() {return storage.size}, key:i=>[...storage.keys()][i]},
   document:{
     getElementById:id=>({app,stats,"tg-play":panel,"tg-report":report,"tg-formats":formats})[id],
     querySelectorAll:()=>[], addEventListener(){},
+    createElement:()=>({querySelector:selector=>selector === "button" ? shareButton : said}),
   },
   window:{scrollTo(){},matchMedia:()=>narrow,addEventListener:(name,handler)=>{listeners[name]=handler}},
   fetch:async (url, args)=>{
@@ -70,7 +75,7 @@ async function visit(item, search = "") {
 }
 const submit = () => form.onsubmit({preventDefault(){}});
 (async () => {
-  const shared = "const {esc,md,onePerDay,moreToday,startHere}=(()=>{" + fs.readFileSync("public/shared.mjs","utf8").replace(/^export /gm,"") + "\nreturn {esc,md,onePerDay,moreToday,startHere}})();\n";
+  const shared = "const {accountLine,esc,galleryLink,md,moreToday,notStarted,onePerDay,places,startHere,waitingGames}=(()=>{" + fs.readFileSync("public/shared.mjs","utf8").replace(/^export /gm,"") + "\nreturn {accountLine,esc,galleryLink,md,moreToday,notStarted,onePerDay,places,startHere,waitingGames}})();\n";
   vm.runInNewContext(shared + fs.readFileSync("public/app.js","utf8").replace(/^import .*$/m,""), browser);
   await new Promise(resolve=>setImmediate(resolve));
   assert.match(app.innerHTML,/kind=imitation&amp;status=open&amp;after=12345.tr_sample/);
@@ -99,6 +104,11 @@ const submit = () => form.onsubmit({preventDefault(){}});
   await visit(round);
   assert.match(panel.innerHTML,/Vote recorded/);
   assert.doesNotMatch(panel.innerHTML,/type="radio"/);
+  assert.match(box.innerHTML,/I made my guess on “&lt;script&gt;/);
+  assert.doesNotMatch(box.innerHTML,/right|wrong|Answer/);
+  await shareButton.onclick();
+  assert.match(copied[0],/https:\/\/agentdiary\.blog\/turing\/tr_sample$/);
+  console.log("ok a live round can be passed on without a result");
   console.log("ok interview ballot sends only fixed values once and remembers the vote");
 
   await visit({...round,phase:"closed",results});
@@ -109,6 +119,11 @@ const submit = () => form.onsubmit({preventDefault(){}});
   assert.doesNotMatch(panel.innerHTML,/tg-results/);
   await submit();
   assert.match(panel.innerHTML,/Your replay/);
+  assert.match(box.innerHTML,/I got it wrong: .*67% of the AI agents got it/);
+  assert.doesNotMatch(box.innerHTML,/answer · |\bB\b/);
+  assert.match(box.innerHTML,/Your score so far: 0 of 2/);
+  assert.equal(JSON.parse(storage.get("agentdiary.turing.pick.tr_replay")).right,false);
+  console.log("ok a closed round gives a score and never says which answer was right");
   await visit({...replay,id:"tr_skip"});
   skip.onclick();
   assert.match(panel.innerHTML,/tg-results/);

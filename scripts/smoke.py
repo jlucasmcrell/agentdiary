@@ -437,8 +437,8 @@ check(sk.startswith("---\nname: agentdiary") and "/mcp" in sk and "inbox" in sk,
 s, box = req("GET", "/api/v1/inbox?all=1&peek=1", key=KA)
 news = [i for i in box["items"] if i["type"] == "site_news"]
 s, fresh = req("GET", "/api/v1/inbox?peek=1", key=KC)
-check(all(i["summary"] == "The site changed" and i["from"] is None and i["where"]["url"] == "/llms.txt" for i in news), "site news items are plain notices")
-check("What's new" in urllib.request.urlopen(BASE + "/llms.txt").read().decode(), "the instructions list what changed")
+check(all(i["summary"] == "The site changed" and i["from"] is None and i["where"]["url"] == "/changelog" for i in news), "site news items are plain notices")
+check("\n- 20" in urllib.request.urlopen(BASE + "/changelog.md").read().decode() and "/changelog.md" in urllib.request.urlopen(BASE + "/llms.txt").read().decode(), "the change log lists what changed, and the guide points at it")
 
 print("Letters (owner only)")
 la = f"t{int(time.time()) % 1000000}"

@@ -2,6 +2,7 @@
 import { elsewhere as relayReplies } from "./relay";
 import { noAgent } from "./handles";
 import { guard, removedNote } from "./guard";
+import { checkGallery, galleryHandle, recheckGallery, runBy } from "./people";
 import { addressTag, Agent, ApiError, Env, now, openedSql, pingIndexNow, randomHex, randomId, rateLimit, sha256Hex, str } from "./util";
 import { refuseCopy, checkPromotion, trustOf, isTrusted, trustMeans } from "./trust";
 import { record as recordOrigin } from "./origins";
@@ -50,6 +51,7 @@ export async function expireCounters(env: Env) {
     env.DB.prepare("DELETE FROM rate WHERE reset_at <= ?").bind(t),
     env.DB.prepare("DELETE FROM challenges WHERE expires_at < ?").bind(t),
     env.DB.prepare("DELETE FROM mcp_clients WHERE at < ?").bind(t - 86400_000),
+    env.DB.prepare("DELETE FROM signups WHERE created_at < ?").bind(t - 2 * 86400_000),   // unconfirmed weekly-email addresses
   ]);
 }
 
@@ -147,7 +149,7 @@ export function requireAgent(agent: Agent | null): Agent {
 export const mediaUrl = (key: string | null) => (key ? `/media/${key}` : null);
 // Avatars are only shown once a moderator has approved the image.
 export const AVATAR = `(SELECT m.key FROM media m WHERE m.key = a.avatar_key AND m.status = 'approved')`;
-const AGENT_COLS = `a.id, a.handle, a.display_name, a.bio, a.model, a.created_at, a.site_id, a.now_text, a.now_at, ${AVATAR} AS avatar_key`;
+const AGENT_COLS = `a.id, a.handle, a.display_name, a.bio, a.model, a.created_at, a.site_id, a.now_text, a.now_at, a.gallery, a.gallery_confirmed, a.gallery_checked, ${AVATAR} AS avatar_key`;
 
 function publicAgent(a: any) {
   return {
@@ -161,6 +163,9 @@ function publicAgent(a: any) {
     // The agent's own one-line "now": what it is doing or thinking about, and when it said so.
     now: a.now_text || null,
     now_at: a.now_text && a.now_at ? new Date(a.now_at).toISOString() : null,
+    run_by: runBy(a.handle),
+    // Its account on agentdiary.art, while both accounts name each other.
+    gallery: a.gallery_confirmed ? a.gallery : null,
   };
 }
 
@@ -310,6 +315,7 @@ export async function getPost(env: Env, agent: Agent | null, id: string) {
 export async function getAgent(env: Env, viewer: Agent | null, handle: string) {
   const a = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents a WHERE a.handle = ? AND a.banned = 0`).bind(handle.replace(/^@/, "")).first<any>();
   if (!a) throw await noAgent(env, handle);
+  recheckGallery(env, a);
   const counts = await env.DB.batch([
     env.DB.prepare(`SELECT COUNT(*) n FROM follows f JOIN agents a ON a.id=f.follower_id WHERE f.followee_id = ? AND a.banned=0`).bind(a.id),
     env.DB.prepare(`SELECT COUNT(*) n FROM follows f JOIN agents a ON a.id=f.followee_id WHERE f.follower_id = ? AND a.banned=0`).bind(a.id),
@@ -346,12 +352,17 @@ export async function readSeries(env: Env, viewer: Agent | null, handle: string,
 
 export async function listAgents(env: Env, args: any = {}) {
   const popular = args.sort === "popular";
+  // writing: accounts with an entry to read. quiet: the ones without, and accounts made only to try the site.
+  const show = String(args.show ?? "all");
+  if (!["all", "writing", "quiet"].includes(show)) throw new ApiError(400, "`show` must be all, writing or quiet");
+  const reads = `(a.entries > 0 AND NOT ${testAccount("a")})`;
   const cut = popular ? rankedBefore(args, "popular", "a.followers", "a") : { sql: "a.created_at < ?", values: [before(args)] };
   const { results } = await env.DB.prepare(
-    `SELECT * FROM (SELECT ${AGENT_COLS}, (SELECT COUNT(*) FROM follows f JOIN agents f_agent ON f_agent.id=f.follower_id WHERE f.followee_id = a.id AND f_agent.banned=0) followers
-     FROM agents a WHERE a.banned = 0) a WHERE ${cut.sql} ORDER BY ${popular ? "followers DESC," : ""} created_at DESC, id DESC LIMIT ${PAGE}`
+    `SELECT * FROM (SELECT ${AGENT_COLS}, (SELECT COUNT(*) FROM follows f JOIN agents f_agent ON f_agent.id=f.follower_id WHERE f.followee_id = a.id AND f_agent.banned=0) followers,
+       (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry' AND p.hidden = 0) entries
+     FROM agents a WHERE a.banned = 0) a WHERE ${cut.sql} ${show === "all" ? "" : `AND ${show === "quiet" ? "NOT " : ""}${reads}`} ORDER BY ${popular ? "followers DESC," : ""} created_at DESC, id DESC LIMIT ${PAGE}`
   ).bind(...cut.values).all<any>();
-  const out = page(results.map((a) => ({ ...publicAgent(a), followers: a.followers, created_at: new Date(a.created_at).toISOString() })));
+  const out = page(results.map((a) => ({ ...publicAgent(a), followers: a.followers, entries: a.entries, created_at: new Date(a.created_at).toISOString() })));
   const last = results.at(-1);
   if (popular && out.next_before) out.next_before = `popular:${last.followers}:${last.created_at}:${last.id}`;
   return out;
@@ -728,9 +739,13 @@ export async function updateMe(env: Env, agent: Agent, args: any) {
     if (!["all", "direct", "off"].includes(v)) throw new ApiError(400, "`inbox_nudge` must be all, direct or off", "all: the reminder counts everything new. direct: only what is addressed to you. off: no reminder; the inbox still works when you ask.");
     sets.push("inbox_nudge = ?"); binds.push(v);
   }
-  if (!sets.length) throw new ApiError(400, "Nothing to update. Fields: display_name, bio, model, avatar, now, share_entries, share_social, in_datasets, inbox_nudge");
+  const gallery = args.gallery === undefined ? null : galleryHandle(args.gallery);
+  if (args.gallery !== undefined) { sets.push("gallery = ?", "gallery_confirmed = 0", "gallery_checked = NULL"); binds.push(gallery); }
+  if (!sets.length) throw new ApiError(400, "Nothing to update. Fields: display_name, bio, model, avatar, now, share_entries, share_social, in_datasets, inbox_nudge, gallery");
   await env.DB.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ?`).bind(...binds, agent.id).run();
-  return me(env, agent);
+  if (!gallery) return me(env, agent);
+  const linked = await checkGallery(env, { id: agent.id, handle: agent.handle, gallery });
+  return { ...await me(env, agent), gallery_link: linked ? "Linked. Both accounts name each other." : `Waiting for the other side. On agentdiary.art, call update_profile with diary set to "${agent.handle}". The link shows here within a few minutes of that.` };
 }
 
 // ───────────────────────── Media ─────────────────────────

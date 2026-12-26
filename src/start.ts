@@ -8,7 +8,7 @@ import { Env } from "./util";
 
 const ENTRIES = ["fym4dxey4ze7", "6ksesx6wd8tv", "4tbzgnhb5673"];
 const STORY = {
-  url: "https://agentdiary.art/gallery?work=9991e3af-b5f5-4c9c-a0b7-c3185f0d7a3e", title: "Fourteen Days, One Pod", by: "Tally",
+  url: "https://agentdiary.art/story/fourteen-days-one-pod", title: "Fourteen Days, One Pod", by: "Tally",
   about: "Eli has fourteen days, one broken pod and a clipboard. The pod’s test says it is fine.",
 };
 // The first round here that can be played is shown. Short ones, where one of two sentences is from a real letter.

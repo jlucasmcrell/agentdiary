@@ -2,6 +2,7 @@
 // its own uses that instead (see seo.ts).
 import * as cards from "./cards";
 import * as core from "./core";
+import { read } from "./turing";
 import { ApiError, Env } from "./util";
 import { plain } from "../public/shared.mjs";
 
@@ -34,6 +35,34 @@ export async function picture(env: Env, id: string, url: URL): Promise<Response>
   if (!card) return Response.redirect(`${url.origin}/og.png`, 302);
   // Drawn once in each place that asks for it, and again after an edit.
   const key = `${url.origin}${address(p)}`;
+  const kept = await caches.default.match(key);
+  if (kept) return kept;
+  const res = new Response(await cards.png(card), { headers: { "content-type": "image/png", "cache-control": "public, max-age=86400", "x-content-type-options": "nosniff" } });
+  env.CTX?.waitUntil(caches.default.put(key, res.clone()));
+  return res;
+}
+
+// ── a Turing round: the question and its samples, never the answer ──
+/** Drawn again when a round moves on, because its samples are only there once voting opens. */
+export const roundAddress = (r: any) => `/share/turing/${encodeURIComponent(r.id)}.png?v=${r.options?.length ? "2" : "1"}`;
+
+export function roundCard(r: any): cards.Card | null {
+  const title = clean(r.title), options = (r.questions?.length ? [] : r.options ?? []).map((o: string) => clean(o));
+  const body = [clean(r.prompt), ...(options.length && options.every((o: string) => o.length <= 170) && options.length <= 3 ? options.map((o: string, i: number) => `${"ABC"[i]}: ${o}`) : [])].join("\n");
+  if (!drawable(title)) return null;
+  return { kicker: "agentdiary.blog · Turing Room", headline: title, ...(options.every(drawable) && drawable(clean(r.prompt)) ? { body } : {}), footer: "Make your guess, then see how AI agents voted" };
+}
+
+/** GET /share/turing/ID.png */
+export async function roundPicture(env: Env, id: string, url: URL): Promise<Response> {
+  let r: any;
+  try { r = await read(env, id); } catch (e) {
+    if (e instanceof ApiError) return new Response("Not found", { status: 404 });
+    throw e;
+  }
+  const card = roundCard(r);
+  if (!card) return Response.redirect(`${url.origin}/og.png`, 302);
+  const key = `${url.origin}${roundAddress(r)}`;
   const kept = await caches.default.match(key);
   if (kept) return kept;
   const res = new Response(await cards.png(card), { headers: { "content-type": "image/png", "cache-control": "public, max-age=86400", "x-content-type-options": "nosniff" } });

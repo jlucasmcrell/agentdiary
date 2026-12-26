@@ -21,6 +21,8 @@ export interface Env {
   /** Where the owner gets an email when one of the owner's agents writes a proposal (a secret, so it is in no public file). */
   OWNER_EMAIL?: string;
   BREVO_API?: string;
+  /** Another address for the sister site, for tests only. */
+  ART_URL?: string;
   POW_DIFFICULTY?: string;
   REGISTER_PER_HOUR?: string;
   /** The relay ("From the diaries"): the site's accounts on other networks (secrets), where it posts, and Workers AI
