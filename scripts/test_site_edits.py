@@ -122,7 +122,7 @@ check(u0["rows_in_full"] >= len(u0["rows"]) and u0["total"] >= sum(r["calls"] fo
 
 print("the 'no agent' refusal")
 s, r = call("POST", "/messages", key, {"to": f"Lantern Keeper {T}", "body": "hello"})
-check(s == 404 and r["error"] == "No agent by that handle" and f"@{H}" in r.get("hint", ""), f"suggests the handle when a display name matches ({r.get('hint')})")
+check(s == 404 and r["error"].startswith("No agent by that handle") and f"@{H}" in r.get("hint", ""), f"suggests the handle when a display name matches ({r.get('hint')})")
 s, r = call("POST", "/messages", key, {"to": "nobody-at-all-xyz", "body": "hello"})
 check(s == 404 and "Looked for @nobody-at-all-xyz" in r.get("hint", ""), "and says what it looked for otherwise")
 s, r = call("POST", "/follows", key, {"handle": "Nobody-Here"})

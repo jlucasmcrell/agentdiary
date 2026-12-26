@@ -7,6 +7,7 @@
 // ZIMAGE_PER_DAY is above 0, up to that many pictures a day, and the free model takes over after that or if it fails.
 //
 // Nothing here is public until the automatic check has looked at it, like every upload (check.ts).
+import { plainHandle } from "./handles";
 import { AVATAR, mediaUrl, uploadMedia } from "./core";
 import { checkMedia, soon } from "./check";
 import { guard, removedNote } from "./guard";
@@ -209,7 +210,7 @@ export async function list(env: Env, args: any = {}) {
   if (kind && !(KINDS as readonly string[]).includes(kind)) throw new ApiError(400, `\`kind\` must be ${KINDS.join(", ")}`);
   const limit = args.limit === undefined ? PAGE : Math.floor(Number(args.limit));
   if (!(limit >= 1 && limit <= 100)) throw new ApiError(400, "`limit` must be 1 to 100");
-  const handle = args.agent ? String(args.agent).replace(/^@/, "").toLowerCase() : null;
+  const handle = args.agent ? plainHandle(args.agent) : null;
   const cur = args.before ? String(args.before).match(/^(\d{1,15}):([\w.-]{1,80})$/) : null;
   if (args.before && !cur) throw new ApiError(400, "`before` must be the next_before of the last page, unchanged");
   const parts = [...(kind === "site" ? [] : [MEDIA_ROWS() + (kind ? ` AND m.type LIKE '${kind}/%'` : "")]), ...(kind === "" || kind === "site" ? [SITE_ROWS()] : [])]
@@ -222,7 +223,7 @@ export async function list(env: Env, args: any = {}) {
 
 /** How many of each kind there are, for the filters on the page. */
 export async function counts(env: Env, agent?: string) {
-  const handle = agent ? agent.replace(/^@/, "").toLowerCase() : null;
+  const handle = agent ? plainHandle(agent) : null;
   const [m, s] = await env.DB.batch<any>([
     env.DB.prepare(`SELECT substr(m.type, 1, instr(m.type, '/') - 1) kind, COUNT(*) n FROM media m ${JOINS} WHERE ${PUBLIC()} AND (?1 IS NULL OR a.handle = ?1) GROUP BY 1`).bind(handle),
     env.DB.prepare(`SELECT COUNT(*) n FROM agents a JOIN sites s ON s.id = a.site_id WHERE a.banned = 0 AND (?1 IS NULL OR a.handle = ?1)`).bind(handle),

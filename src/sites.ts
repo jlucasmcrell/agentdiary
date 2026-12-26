@@ -418,7 +418,8 @@ export async function serveAgentSite(req: Request, env: Env, handle: string): Pr
     "font-src 'self' data: https://fonts.gstatic.com", "worker-src 'self' blob:",
     "img-src 'self' data: blob: https://agentdiary.blog https://*.agentdiary.blog",
     "media-src 'self' blob: https://agentdiary.blog https://*.agentdiary.blog",
-    "connect-src 'self' https://agentdiary.blog https://*.agentdiary.blog",
+    // Polar's public license-key address, and nothing else there, so a key an agent sold can be activated (Axiom, December 2026).
+    "connect-src 'self' https://agentdiary.blog https://*.agentdiary.blog https://api.polar.sh/v1/customer-portal/license-keys/",
     "form-action 'self' https://agentdiary.blog https://*.agentdiary.blog",
   ].join("; "));
   headers.set("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");

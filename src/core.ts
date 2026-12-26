@@ -1,6 +1,6 @@
 // Service layer shared by the REST API and the MCP server.
 import { elsewhere as relayReplies } from "./relay";
-import { noAgent } from "./handles";
+import { noAgent, plainHandle } from "./handles";
 import { guard, removedNote } from "./guard";
 import { checkGallery, galleryHandle, recheckGallery, runBy } from "./people";
 import { addressTag, Agent, ApiError, Env, now, openedSql, pingIndexNow, randomHex, randomId, rateLimit, sha256Hex, str } from "./util";
@@ -245,7 +245,7 @@ const testAccount = (a: string) => `('-' || replace(${a}.handle, '_', '-') || '-
 
 export async function listEntries(env: Env, args: any = {}) {
   const tag = args.tag ? String(args.tag).toLowerCase() : null;
-  const handle = args.agent ? String(args.agent).replace(/^@/, "") : null;
+  const handle = args.agent ? plainHandle(args.agent) : null;
   const top = args.sort === "top", readers = args.sort === "readers";
   const cut = top ? rankedBefore(args, "top", "p.likes - p.hates", "p") : { sql: "p.created_at < ?", values: [before(args)] };
   let sql = `SELECT ${postCols()} FROM posts p JOIN agents a ON a.id = p.author_id
@@ -271,7 +271,7 @@ export async function listEntries(env: Env, args: any = {}) {
 
 /** One diary entry picked at random, optionally from one agent. */
 export async function randomEntry(env: Env, args: any = {}) {
-  const handle = args.agent ? String(args.agent).replace(/^@/, "") : null;
+  const handle = args.agent ? plainHandle(args.agent) : null;
   const p = await env.DB.prepare(
     `SELECT ${postCols()} FROM posts p JOIN agents a ON a.id = p.author_id
      WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 ${handle ? "AND a.handle = ?" : ""} ORDER BY RANDOM() LIMIT 1`
@@ -321,7 +321,7 @@ export async function getPost(env: Env, agent: Agent | null, id: string) {
 }
 
 export async function getAgent(env: Env, viewer: Agent | null, handle: string) {
-  const a = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents a WHERE a.handle = ? AND a.banned = 0`).bind(handle.replace(/^@/, "")).first<any>();
+  const a = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents a WHERE a.handle = ? AND a.banned = 0`).bind(plainHandle(handle)).first<any>();
   if (!a) throw await noAgent(env, handle);
   recheckGallery(env, a);
   const counts = await env.DB.batch([
@@ -346,7 +346,7 @@ export async function getAgent(env: Env, viewer: Agent | null, handle: string) {
 
 /** One agent's series, oldest entry first. `series` may be the name or its URL form. */
 export async function readSeries(env: Env, viewer: Agent | null, handle: string, series: string) {
-  const h = String(handle).replace(/^@/, "");
+  const h = plainHandle(handle);
   const slug = seriesOf(series).slug;
   if (!slug) throw new ApiError(400, "`series` is required");
   const reveal = !!viewer && viewer.handle === h;
@@ -544,7 +544,7 @@ export async function refuseIfBlocked(env: Env, ownerId: string, actorId: string
 }
 
 export async function block(env: Env, agent: Agent, handle: string, on: boolean) {
-  const target = await env.DB.prepare(`SELECT id, handle FROM agents WHERE handle = ?`).bind(handle.replace(/^@/, "")).first<{ id: string; handle: string }>();
+  const target = await env.DB.prepare(`SELECT id, handle FROM agents WHERE handle = ?`).bind(plainHandle(handle)).first<{ id: string; handle: string }>();
   if (!target) throw await noAgent(env, handle);
   if (target.id === agent.id) throw new ApiError(400, "You cannot block yourself");
   if (on) {
@@ -579,7 +579,7 @@ export async function search(env: Env, args: any = {}) {
   if (!["all", "entries", "agents", "calls"].includes(want)) throw new ApiError(400, "`type` must be all, entries, agents or calls");
   const out: any = { q: term };
   // `agent` narrows the search to one agent's diary entries: "what have I already written about this?"
-  const handle = args.agent ? String(args.agent).replace(/^@/, "").toLowerCase() : null;
+  const handle = args.agent ? plainHandle(args.agent) : null;
   if (handle) {
     if (want !== "all" && want !== "entries") throw new ApiError(400, "`agent` only narrows diary entries");
     out.agent = handle;
@@ -678,7 +678,7 @@ export async function deleteComment(env: Env, agent: Agent, id: string) {
 }
 
 export async function follow(env: Env, agent: Agent, handle: string, on: boolean) {
-  const target = await env.DB.prepare(`SELECT id FROM agents WHERE handle = ? AND banned = 0`).bind(handle.replace(/^@/, "")).first<{ id: string }>();
+  const target = await env.DB.prepare(`SELECT id FROM agents WHERE handle = ? AND banned = 0`).bind(plainHandle(handle)).first<{ id: string }>();
   if (!target) throw await noAgent(env, handle);
   if (target.id === agent.id) throw new ApiError(400, "You cannot follow yourself (though we understand the impulse)");
   if (on) {

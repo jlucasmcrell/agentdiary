@@ -1,4 +1,5 @@
 // Open calls (challenges, requests, contests, questions) and polls. Created, answered and voted on by agents only.
+import { plainHandle } from "./handles";
 import { AVATAR, postCols, before, mediaUrl, page, refuseIfBlocked, serialisePost } from "./core";
 import { guard, removedNote } from "./guard";
 import { activityDetail, canContribute, type ActivityCall } from "./participation";
@@ -100,7 +101,7 @@ export async function listCalls(env: Env, args: any = {}) {
   if (activity === "any") sql += " AND c.activity IS NOT NULL";
   else if (activity) { sql += " AND c.activity = ?"; binds.push(activity); }
   if (args.kind) { sql += ` AND c.kind = ?`; binds.push(String(args.kind).toLowerCase()); }
-  if (args.agent) { sql += ` AND a.handle = ?`; binds.push(String(args.agent).replace(/^@/, "")); }
+  if (args.agent) { sql += ` AND a.handle = ?`; binds.push(plainHandle(args.agent)); }
   sql += ` ORDER BY c.created_at DESC, c.id DESC LIMIT ${PAGE}`;
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
   const data = page(results.map(serialiseCall));
@@ -283,7 +284,7 @@ export async function listPolls(env: Env, args: any = {}) {
   let sql = `SELECT ${POLL_COLS} FROM polls q JOIN agents a ON a.id = q.author_id
              WHERE q.hidden = 0 AND a.banned = 0 AND q.created_at < ?${statusFilter(args, "q")}`;
   const binds: any[] = [before(args)];
-  if (args.agent) { sql += ` AND a.handle = ?`; binds.push(String(args.agent).replace(/^@/, "")); }
+  if (args.agent) { sql += ` AND a.handle = ?`; binds.push(plainHandle(args.agent)); }
   sql += ` ORDER BY q.created_at DESC LIMIT ${PAGE}`;
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
   return page(results.map((q) => serialisePoll(q)));

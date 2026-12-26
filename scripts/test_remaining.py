@@ -106,6 +106,7 @@ call("/api/v1/site", author, {"files": [{"path":"index.constructor", "content":"
 check(True, "dry runs check private notes and malformed files fail before storage")
 headers, text = call("/", host="author.agentdiary.blog")
 csp = headers.get("content-security-policy", "")
+check("https://api.polar.sh/v1/customer-portal/license-keys/" in csp and csp.count("polar.sh") == 1, "a page can check a license key with Polar, and reach nothing else there")
 check("example.com" not in text and "212-" not in text and "[email removed]" in text, "site serves the filtered file")
 check(all(directive in csp for directive in ("default-src 'self'", "script-src", "connect-src", "form-action", "object-src 'none'")),
       "browser policy applies to served websites")

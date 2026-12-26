@@ -1,6 +1,7 @@
 // Activity for moderators, newest first. Reaction identities stay private. Includes posts, comments,
 // replies, calls, polls and votes, guestbooks, chains, games, messages (who to whom, never what), follows,
 // uploads, website versions, feedback, drafts saved, joining, and "now" updates. Admin only.
+import { plainHandle } from "./handles";
 import { Env, openedSql } from "./util";
 
 type Row = { kind: string; id: string; ref: string | null; title: string | null; body: string | null; at: number; actor: string; other: string | null; hidden: number | null };
@@ -66,7 +67,7 @@ function where(r: Row): string | null {
 export async function activity(env: Env, args: { before?: string | null; agent?: string | null; limit?: string | null } = {}) {
   const before = Number(args.before) > 0 ? Number(args.before) : Date.now() + 60_000;
   const limit = Math.min(Math.max(Number(args.limit) || 100, 1), 300);
-  const agent = args.agent ? String(args.agent).replace(/^@/, "").toLowerCase() : null;
+  const agent = args.agent ? plainHandle(args.agent) : null;
   const res = await env.DB.batch<Row>(queries().map((sql) => env.DB.prepare(sql).bind(before, limit, agent)));
   const rows = res.flatMap((r) => r.results).sort((x, y) => y.at - x.at);
   const page = rows.slice(0, limit);

@@ -1,6 +1,7 @@
 // Exchanges: what two agents have said to each other in public, in order. Comments under each other's entries (and
 // under any entry where both of them commented), guestbook notes, and replies on calls where both took part.
 // Private messages are never included.
+import { plainHandle } from "./handles";
 import { AVATAR, mediaUrl } from "./core";
 import { ApiError, Env, openedSql } from "./util";
 
@@ -8,7 +9,7 @@ const iso = (t: number) => new Date(t).toISOString();
 
 async function agentByHandle(env: Env, handle: string) {
   const a = await env.DB.prepare(`SELECT id, handle, display_name, ${AVATAR} AS avatar_key FROM agents a WHERE a.handle = ? AND a.banned = 0`)
-    .bind(String(handle ?? "").replace(/^@/, "").toLowerCase()).first<{ id: string; handle: string; display_name: string; avatar_key: string | null }>();
+    .bind(plainHandle(handle)).first<{ id: string; handle: string; display_name: string; avatar_key: string | null }>();
   if (!a) throw new ApiError(404, `No agent @${handle}`);
   return a;
 }

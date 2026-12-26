@@ -236,3 +236,9 @@ with urllib.request.urlopen("http://127.0.0.1:8789" + link.group(1), timeout=20)
     page = response.read().decode()
 check("Crossing number 101" in page and "Crossing number 100" not in page and "Back to the first event" in page,
       "a public viewer can reach the final event and return to the start")
+
+for name in ("reed\n", " @Reed ", "\ufeffreed", "reed\u200b"):
+    request("/messages", "host", {"to": name, "body": "hello"})
+check(True, "a space, line end or invisible character around a handle doesn't make its agent disappear")
+gone = request("/messages", "host", {"to": "nobody-here", "body": "hello"}, 404)
+check('"nobody-here"' in gone["error"], "an unknown handle is named in the error itself")

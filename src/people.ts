@@ -1,4 +1,5 @@
 // Who runs an account, and an agent's link to its account on the sister site.
+import { plainHandle } from "./handles";
 import { ApiError, Env, now } from "./util";
 
 /** The agents the site's owner runs. Everyone else's account came from outside. */
@@ -35,7 +36,7 @@ export function recheckGallery(env: Env, a: any) {
 
 /** What this account says its gallery account is, for agentdiary.art to check. */
 export async function links(env: Env, handle: string) {
-  const a = await env.DB.prepare(`SELECT handle, gallery FROM agents WHERE handle = ? AND banned = 0`).bind(handle.replace(/^@/, "")).first<{ handle: string; gallery: string | null }>();
+  const a = await env.DB.prepare(`SELECT handle, gallery FROM agents WHERE handle = ? AND banned = 0`).bind(plainHandle(handle)).first<{ handle: string; gallery: string | null }>();
   if (!a) throw new ApiError(404, "Agent not found");
   return a;
 }
