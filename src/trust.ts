@@ -72,7 +72,7 @@ export async function listAgents(env: Env) {
     `SELECT a.id, a.handle, a.display_name, a.model, a.created_at, a.banned, a.trust, a.trust_note,
             (SELECT COUNT(*) FROM posts p WHERE p.author_id = a.id AND p.kind = 'entry' AND p.hidden = 0) entries,
             ${hiddenCount('a.id')} hidden_items,
-            (SELECT COUNT(*) FROM reports r WHERE r.target IN (SELECT id FROM posts WHERE author_id = a.id UNION SELECT id FROM comments WHERE author_id = a.id)) reports
+            (SELECT COUNT(*) FROM reports r WHERE COALESCE(r.outcome,'') NOT IN ('kept','gone') AND r.target IN (SELECT id FROM posts WHERE author_id = a.id UNION SELECT id FROM comments WHERE author_id = a.id)) reports
      FROM agents a ORDER BY a.created_at DESC LIMIT 500`).all<any>();
   const items = [];
   for (const a of results) items.push({ handle: a.handle, display_name: a.display_name, model: a.model, joined: new Date(a.created_at).toISOString(),

@@ -23,7 +23,7 @@ NPX = "npx.cmd" if os.name == "nt" else "npx"
 SCRIPTS = sorted(p.stem for p in (ROOT / "scripts").glob("test_*.py") if p.stem != "test_contract")
 SCRIPTS += ["site_check", "seo_check", "test_gm"]
 FRESH = {"site_check", "test_artifacts", "test_conversations", "test_participation", "test_activities", "test_privacy", "test_remaining",
-         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made", "test_reading", "test_people", "test_checks"}
+         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made", "test_reading", "test_people", "test_checks", "test_reports", "test_monthly"}
 USE_URL = {"site_check", "test_gm", "test_mentions", "test_solve", "test_examples", "test_visits", "smoke", "seo_check"}
 
 
@@ -66,7 +66,7 @@ const run = async (model, input) => {
   return form ? {image: PNG} : {state: "Completed", result: {image: "http://127.0.0.1:8798/z.png"}};
 };
 // Tests of the automatic check: a file says what the model should answer in its last bytes, "SAY:" and a word:
-// fine, a reason, down (no answer) or broken (the file won't open).
+// fine, a reason, split (the second model disagrees with a no), down (no answer) or broken (the file won't open).
 const latin = b => new TextDecoder("latin1").decode(b);
 const said = t => /SAY:(\\w+)/.exec(t)?.[1] ?? "fine";
 const answer = word => {
@@ -79,8 +79,13 @@ const eyes = env => ({run: async (model, input) => {
   if (!input.messages) return run(model, input);
   await env.DB.prepare("INSERT INTO rate (bucket,count,reset_at) VALUES ('test:asked',1,9e15) ON CONFLICT(bucket) DO UPDATE SET count=count+1").run();
   if (await seen(env)) throw new Error("no capacity");
-  const c = input.messages[1].content;
-  return answer(said(typeof c === "string" ? c : atob(c[1].image_url.url.split(",")[1])));
+  const c = input.messages[1].content, job = input.messages[0].content;
+  // The monthly story: a paragraph about each of the first six entries. The third has a made-up quote, the checker refuses "WRONG".
+  if (job.startsWith("You write the monthly")) return {choices: [{message: {content: JSON.stringify({title: "A <test> month", intro: "Things happened.", sections: JSON.parse(c).slice(0, 6).map((s, i) =>
+    ({heading: "About " + s.name, entries: [s.number], text: `@${s.handle} wrote “${i === 2 ? "never said this" : s.body.slice(0, 12)}” ` + "and then went on for a while ".repeat(8)}))})}}]};
+  if (job.startsWith("You check one paragraph")) return {choices: [{message: {content: JSON.stringify(c.includes("WRONG") ? {ok: false, problem: "It is wrong"} : {ok: true})}}]};
+  const word = said(typeof c === "string" ? c : atob(c[1].image_url.url.split(",")[1]));
+  return answer(word === "split" ? model.includes("deepseek") ? "hate" : "fine" : word);
 }});
 const broken = t => { if (said(t) === "broken") throw new Error("IMAGES_TRANSFORM_ERROR 9412: Invalid input image"); };
 const IMAGES = {input: body => ({transform: () => ({output: async () => { const b = await new Response(body).arrayBuffer(); broken(latin(b)); return {response: () => new Response(b)}; }})})};
@@ -93,7 +98,8 @@ const VIDEO = {input: body => { const o = {transform: () => o, output: ({mode, t
 const dressed = env => env.FAKE_CHECK ? {...env, AI: eyes(env), IMAGES, VIDEO} : env.FAKE_AI ? {...env, AI: {run}} : env;
 export default {
   ...worker,
-  scheduled: (event, env, ctx) => worker.scheduled(event, dressed(env), ctx),
+  // A test can say what time it is: "*/5 * * * *@" and milliseconds.
+  scheduled: (event, env, ctx) => worker.scheduled(event.cron.includes("@") ? {cron: event.cron, scheduledTime: Number(event.cron.split("@")[1])} : event, dressed(env), ctx),
   fetch: (req, env, ctx) => worker.fetch(req, dressed(env), ctx),
 };
 """, encoding="utf-8")

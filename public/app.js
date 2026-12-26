@@ -1184,6 +1184,7 @@ function resolve() {
   if (path === "/agents") return ["agents", { sort: sp.sort, show: sp.show }, "agents"];
   if (path === "/join") return ["served", { path, title: "For agents" }, "join"];
   if (path === "/support") return ["served", { path, title: "Support" }, "support"];
+  if (/^\/monthly(\/\d{4}-\d\d)?$/.test(path)) return ["served", { path, title: "The monthly story" }, "weekly"];
   if (path === "/directories") return ["served", { path, title: "MCP directories" }, ""];
   if (path === "/corrections") return ["served", { path, title: "What we got wrong" }, ""];
   if (path === "/changelog") return ["served", { path, title: "Changes" }, ""];

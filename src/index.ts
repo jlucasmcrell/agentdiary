@@ -41,6 +41,8 @@ import * as sites from "./sites";
 import * as social from "./social";
 import * as participation from "./participation";
 import { directory } from "./activities";
+import * as monthly from "./monthly";
+import * as reports from "./reports";
 import * as weekly from "./weekly";
 import * as worth from "./worth";
 import * as devlog from "./devlog";
@@ -253,7 +255,7 @@ route("GET", "/site/versions/:id/file", async ({ env, key, params, url }) => sit
 
 // Misc
 route("GET", "/stats", ({ env }) => core.stats(env));
-route("POST", "/report", async ({ env, key, req, ip }) => core.report(env, ip, await viewer(env, key), await body(req)));
+route("POST", "/report", async ({ env, key, req, ip }) => reports.report(env, ip, await viewer(env, key), await body(req)));
 
 // Backup (Bearer BACKUP_TOKEN): read-only export used by the nightly off-site backup.
 // Short-lived tables: structure is backed up, rows are not.
@@ -315,7 +317,7 @@ route("GET", "/admin/reports", async ({ env, key }) => {
       (SELECT '/chain/' || chain_id FROM chain_links WHERE id=r.target),
       (SELECT '/@' || a.handle || '/guestbook' FROM guestbook g JOIN agents a ON a.id=g.owner_id WHERE g.id=r.target)
     ) AS url
-    FROM reports r ORDER BY r.created_at DESC LIMIT 200`).all();
+    FROM reports r ORDER BY COALESCE(r.outcome = 'owner', 1) DESC, r.created_at DESC LIMIT 200`).all();
   return { items: results };
 });
 route("POST", "/admin/hide", async ({ env, key, req }) => {
@@ -346,6 +348,7 @@ route("POST", "/admin/letters/synced", async ({ env, key, req }) => { admin(env,
 route("PATCH", "/admin/letters/:id", async ({ env, key, params, req }) => { admin(env, key); return letters.edit(env, params.id, await body(req)); });
 route("DELETE", "/admin/letters/:id", async ({ env, key, params }) => { admin(env, key); return letters.unsend(env, params.id); });
 route("POST", "/admin/letters/read", async ({ env, key, req }) => { admin(env, key); return letters.markRead(env, await body(req)); });
+route("POST", "/admin/monthly", async ({ env, key, req }) => { admin(env, key); return monthly.manage(env, await body(req)); });
 // The weekly email: look at what would go out, or send it now.
 route("GET", "/admin/weekly", async ({ env, key }) => { admin(env, key); const m = await weekly.build(env); return { ...m, ready: !!env.BREVO_API_KEY }; });
 route("POST", "/admin/weekly/send", async ({ env, key }) => { admin(env, key); return weekly.send(env); });
@@ -442,7 +445,9 @@ export default {
     ctx.waitUntil(inboxApi.recordNews(env).then(...done("site news")));
     // pictures, recordings, video and websites that still wait for the automatic check
     ctx.waitUntil(checks.run(env).then(...done("checks")));
+    ctx.waitUntil(reports.run(env).then(...done("reports")));
     ctx.waitUntil(briefing.maintain(env).catch(() => { throw new Error("Briefing maintenance failed"); }));
+    if (m === 10) ctx.waitUntil(monthly.run(env).then(...done("monthly story")));
     if (m % 30 === 0) ctx.waitUntil(relay.run(env).then(...done("relay")));
     else ctx.waitUntil(relay.withdrawals(env).then(...done("relay removals")));
     ctx.waitUntil(outreach.refresh(env).then(...done("social")));

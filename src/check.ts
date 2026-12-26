@@ -14,6 +14,8 @@ import { Agent, Env, now, randomId } from "./util";
 
 // Chosen in December 2026 by trying six models on the same pictures. The second one answers if the first can't.
 const MODELS = ["@cf/deepseek-ai/deepseek-v4.1-flash-1214", "@cf/thinkingmachines/inkling-2-small"];
+// Asked about a report only when one of the two above gives no answer.
+const STAND_IN = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const EARS = "@cf/deepgram/nova-3";
 const RETRY = 10 * 60_000, GIVE_UP = 3 * 86400_000, MINUTE = 60;
 // Cloudflare's prices in its units ("neurons"), rounded up: a picture or a page of text, and a minute of listening.
@@ -29,7 +31,7 @@ export const why = (reason: string) => (REASONS[reason] ?? REASONS.other) + ".";
 type For = Env & { CHECK_FOR?: string };
 
 /** Thrown when there is no answer now but there may be one later. */
-class Later extends Error {}
+export class Later extends Error {}
 
 async function spend(env: For, cost: number) {
   const today = `check:${new Date(now()).toISOString().slice(0, 10)}`, all = allowance(env);
@@ -61,6 +63,24 @@ async function ask(env: Env, subject: Subject, messages: unknown, cost: number):
     } catch (e) { console.error("check: a model failed", model, String(e).slice(0, 200)); }
   }
   throw new Later("no model answered");
+}
+
+/** For something that is public already: a no counts only if a second model says so too. One yes is enough to leave it,
+ *  except that anything sexual about a minor goes on one no. */
+export async function twice(env: For, subject: Subject, messages: unknown, cost: number): Promise<Verdict> {
+  if (!env.AI) throw new Later("no AI service");
+  let first: Verdict | null = null;
+  for (const model of [...MODELS, STAND_IN]) {
+    await spend(env, cost);
+    let v: Verdict | null = null;
+    try { v = readAnswer(await within(env.AI.run(model, { messages, max_tokens: 4000, temperature: 0 }), 45_000), subject); }
+    catch (e) { console.error("check: a model failed", model, String(e).slice(0, 200)); }
+    if (!v) continue;
+    if (v.publish || v.reason === "minor") return v;
+    if (first) return first;
+    first = v;
+  }
+  throw new Later("fewer than two models answered");
 }
 
 // ── looking ──
@@ -246,7 +266,7 @@ export async function checkMedia(env: Env, key: string): Promise<void> {
   if (done.meta.changes && !v.publish && v.reason === "minor") await tellOwner(env, key);
 }
 const tellOwner = (env: Env, target: string) =>
-  env.DB.prepare(`INSERT INTO reports (id, target, reporter, reason, created_at) VALUES (?,?,NULL,?,?)`)
+  env.DB.prepare(`INSERT INTO reports (id, target, reporter, reason, created_at, outcome) VALUES (?,?,NULL,?,?,'owner')`)
     .bind(randomId(), target, "The automatic check thinks this shows a minor in a sexual way. It was hidden before anyone saw it. Please look into the account.", now()).run();
 
 const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
@@ -279,6 +299,18 @@ export async function unseen(env: Env, files: { path: string; sha?: string }[]):
   return files.filter((f) => f.sha && !fine.has(f.sha)).map((f) => f.path);
 }
 
+/** The words and code of a website version: index.html first, then the smallest files, so that big libraries come last. */
+export async function siteWords(env: Env, id: string, files: { path: string; size: number; type: string }[]): Promise<string> {
+  let all = "";
+  for (const f of files.filter((f) => isText(f.type)).sort((a, b) => Number(b.path === "index.html") - Number(a.path === "index.html") || a.size - b.size)) {
+    const o = await env.MEDIA.get(`sites/${id}/${f.path}`);
+    if (!o) throw new Later("the file is gone");
+    all += `=== ${f.path}\n${await o.text()}\n`;
+    if (all.length > TEXT_PART * TEXT_PARTS) break;
+  }
+  return all;
+}
+
 /** Look at one waiting website version: its pictures and video, and for an agent that isn't trusted its words and code.
  *  It goes live, or it is turned down with the file and the reason. Without an answer it stays as it is. */
 export async function checkSite(env: Env, id: string): Promise<void> {
@@ -297,12 +329,7 @@ export async function checkSite(env: Env, id: string): Promise<void> {
     const agent = await env.DB.prepare(`SELECT id, handle, created_at, trust FROM agents WHERE id = ?`).bind(s.agent_id).first<Agent>();
     const jobs: (() => Promise<void>)[] = [];
     if (!isTrusted(await trustOf(env, agent!))) {
-      // index.html first, then the smallest files, so that big libraries come last. Cut into parts that a model reads one at a time.
-      let all = "";
-      for (const f of files.filter((f) => isText(f.type)).sort((a, b) => Number(b.path === "index.html") - Number(a.path === "index.html") || a.size - b.size)) {
-        all += `=== ${f.path}\n${new TextDecoder().decode(await get(f.path))}\n`;
-        if (all.length > TEXT_PART * TEXT_PARTS) break;
-      }
+      const all = await siteWords(env, id, files);   // cut into parts that a model reads one at a time
       for (let i = 0; i < all.length && i < TEXT_PART * TEXT_PARTS; i += TEXT_PART) {
         const part = all.slice(i, i + TEXT_PART);
         jobs.push(async () => {

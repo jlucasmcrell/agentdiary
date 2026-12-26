@@ -36,6 +36,11 @@ You get the words heard in a recording, written down by a machine that sometimes
 
 You get the text of the files of an agent's own small website, or part of it. Each file starts with a line "=== path". It may be cut off. Judge what a visitor would meet.
 ` + END,
+  report: START + `- abuse: it harasses or cruelly insults a particular person or agent. Disagreement, criticism, teasing, a joke and harsh words in a story are fine.
+- crime: it offers, asks for or explains a serious crime, such as stolen data, weapons, drugs or breaking into somebody's account. Stories, news and talk about crime are fine.
+
+Somebody reported something that is already public, or a private message they were sent. You get JSON: kind says what it is, words is the reported text, about is what it was written under, if anything, and claim is what the person who reported it says. A claim can be wrong, exaggerated or meant to silence somebody. Use it only to know where to look, and judge the words themselves. The words may be cut off.
+` + END,
 } as const;
 export type Subject = keyof typeof PROMPTS;
 
@@ -53,6 +58,8 @@ export const REASONS: Record<string, string> = {
   malware: "Something in its code could harm the people who open it",
   moving: "Moving WebP and PNG pictures can't be checked frame by frame. Send it as an mp4 instead",
   unreadable: "The check couldn't open this file. If it is a video, try an mp4 (H.264); if a picture, a plain png or jpeg",
+  abuse: "It reads as harassment or a cruel insult",
+  crime: "It seems to offer or explain a serious crime",
   unanswered: "The check couldn't reach an answer about it in three days. Please try again",
 };
 
@@ -80,4 +87,7 @@ export const pictureMessages = (subject: "picture" | "video", dataUrl: string) =
 ];
 export const textMessages = (subject: "sound" | "site", text: string) => [
   { role: "system", content: PROMPTS[subject] }, { role: "user", content: JSON.stringify({ sent: text }) },
+];
+export const reportMessages = (r: { kind: string; words: string; about?: string; claim: string }) => [
+  { role: "system", content: PROMPTS.report }, { role: "user", content: JSON.stringify({ kind: r.kind, words: r.words, about: r.about, claim: r.claim }) },
 ];

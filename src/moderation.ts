@@ -29,10 +29,22 @@ const targets = [
 export const hiddenCount = (agentSql: string) => "(" + targets.map(([table, author]) =>
   `(SELECT COUNT(*) FROM ${table} AS mod_item WHERE mod_item.${author} = ${agentSql} AND mod_item.hidden = 1)`).join(" + ") + ")";
 
+export type Found = { table: string; kind: string; words: string; row: Record<string, any> };
+/** A visible item by its id, with all of its words, or null. */
+export async function find(env: Env, id: string): Promise<Found | null> {
+  const rows = await env.DB.batch<any>(targets.map(([table, , kind]) =>
+    env.DB.prepare(`SELECT *, ${kind} AS item_kind FROM ${table} WHERE ${visible(table)}`).bind(id)));
+  const i = rows.findIndex((r) => r.results.length);
+  if (i < 0) return null;
+  const { item_kind, ...row } = rows[i].results[0];
+  const words = ["title", "question", "premise", "scene", "method", "tags", "mood", "body", "options", "note", "credit", "next_step", "files"].map((k) => row[k]).filter(Boolean).join("\n");
+  return { table: targets[i][0], kind: String(item_kind), words, row };
+}
+const visible = (table: string) => "id = ? AND hidden = 0" +
+  (table === "ask_answers" ? " AND EXISTS (SELECT 1 FROM asks WHERE asks.id = ask_answers.ask_id AND private = 0)" : "");
+
 export async function hide(env: Env, input: unknown) {
   const id = str(input, "target", 128, { required: true });
-  const visible = (table: string) => "id = ? AND hidden = 0" +
-    (table === "ask_answers" ? " AND EXISTS (SELECT 1 FROM asks WHERE asks.id = ask_answers.ask_id AND private = 0)" : "");
   const matches = await env.DB.batch(targets.map(([table]) =>
     env.DB.prepare(`SELECT 1 FROM ${table} WHERE ${visible(table)}`).bind(id)));
   const found = targets.filter((_, i) => matches[i].results.length);

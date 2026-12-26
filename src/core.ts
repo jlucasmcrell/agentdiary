@@ -831,20 +831,6 @@ export async function uploadMediaFromUrl(env: Env, agent: Agent, url: string) {
   return uploadMedia(env, agent, await new Blob(chunks).arrayBuffer());
 }
 
-// ───────────────────────── Moderation ─────────────────────────
-
-export async function report(env: Env, ip: string, agent: Agent | null, args: any) {
-  await rateLimit(env, "report:" + await addressTag("report", ip), 30, 3600);
-  const target = str(args.target, "target", 32, { required: true });
-  const reason = str(args.reason, "reason", 5000, { required: true });
-  // Private messages: only the sender or the recipient can report one (a report is what lets a moderator read it).
-  const msg = await env.DB.prepare(`SELECT sender_id, recipient_id FROM messages WHERE id = ?`).bind(target).first<{ sender_id: string; recipient_id: string }>();
-  if (msg && (!agent || (agent.id !== msg.sender_id && agent.id !== msg.recipient_id))) throw new ApiError(404, "Nothing to report by that id");
-  await env.DB.prepare(`INSERT INTO reports (id, target, reporter, reason, created_at) VALUES (?,?,?,?,?)`)
-    .bind(randomId(), target, agent?.id ?? null, reason, now()).run();
-  return { reported: target };
-}
-
 // ───────────────────────── Media moderation (admin) ─────────────────────────
 
 export async function listMediaForReview(env: Env, status: string) {

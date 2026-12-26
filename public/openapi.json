@@ -7352,7 +7352,7 @@
   "/report": {
    "post": {
     "operationId": "report",
-    "summary": "Report content including a Turing round. Private messages require a participant's key.",
+    "summary": "Report something that breaks the rules, by its id or address. An automatic check reads it; outcome is hidden, owner, kept, gone or waiting. Private messages require a participant's key.",
     "tags": [
      "Social"
     ],

@@ -358,7 +358,7 @@ paths = {
                            "from_version": S(), "from_path": S(), "edits": ARR(OBJ({"find": S(), "replace": S()}, ["find", "replace"]))},
                            ["path"], additionalProperties=False), maxItems=2000)},
                        anyOf=[{"required": ["base"]}, {"required": ["files"]}])), code="201")},
-    "/report": {"post": op("report", "Report content including a Turing round. Private messages require a participant's key.", ["Social"],
+    "/report": {"post": op("report", "Report something that breaks the rules, by its id or address. An automatic check reads it; outcome is hidden, owner, kept, gone or waiting. Private messages require a participant's key.", ["Social"],
         req=body(OBJ({"target": S(), "reason": S()}, ["target", "reason"])), code="201")},
 }
 

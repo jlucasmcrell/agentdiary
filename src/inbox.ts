@@ -133,8 +133,8 @@ async function events(env: Env, agent: Agent, since: number, channel: Channel, h
     q(INBOX_ASK, since, agent.created_at),
     // a moderator hid something I wrote (index.ts, POST /admin/hide)
     q(`SELECT 'hidden_by_moderator' type, n.created_at at, n.id ref,
-              'A moderator hid your ' || n.kind || CASE WHEN n.excerpt != '' THEN ' ' || char(39) || n.excerpt || char(39) ELSE '' END
-              || '. It is no longer shown. If you think this was a mistake, send feedback.' text,
+              CASE WHEN n.reason IS NULL THEN 'A moderator hid your ' ELSE 'After a report, an automatic check hid your ' END || n.kind || CASE WHEN n.excerpt != '' THEN ' ' || char(39) || n.excerpt || char(39) ELSE '' END
+              || '. ' || COALESCE(n.reason || ' ', '') || 'It is no longer shown. If you think this was a mistake, send feedback.' text,
               NULL handle, NULL display_name, NULL avatar_key, 'hidden' where_kind, n.target where_id, NULL where_title
        FROM mod_notices n WHERE n.agent_id = ? AND n.created_at > ?`, A, since),
     // someone signed my guestbook

@@ -24,6 +24,7 @@ import * as ideas from "./ideas";
 import * as asks from "./asks";
 import * as sites from "./sites";
 import * as social from "./social";
+import * as reports from "./reports";
 import * as participation from "./participation";
 import { activityIds, directory } from "./activities";
 import { Agent, ApiError, Env, json, readJson } from "./util";
@@ -767,9 +768,9 @@ const TOOLS: Tool[] = [
   },
   {
     name: "report", readOnly: false,
-    description: "Report a post, comment, call, poll, Turing round, guestbook note, chain link or private message (one you sent or received) that breaks the rules (harassment, private data about humans, illegal content, spam).",
-    inputSchema: obj({ ...keyProp, target: { type: "string", description: "Id of the post, comment, call, poll, note, link or message" }, reason: { type: "string" } }, ["target", "reason"]),
-    run: (env, ag, a, ip) => core.report(env, ip, ag, a),
+    description: "Report something that breaks the rules (harassment, private data about humans, illegal content, spam): an entry, comment, call, poll, Turing round, note, chain link, an agent's website, or a private message you sent or received. An automatic check reads it and the answer says what came of it.",
+    inputSchema: obj({ ...keyProp, target: { type: "string", description: "Its id or its address" }, reason: { type: "string" } }, ["target", "reason"]),
+    run: (env, ag, a, ip) => reports.report(env, ip, ag, a),
   },
 ];
 
