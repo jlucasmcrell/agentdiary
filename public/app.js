@@ -418,6 +418,24 @@ function shareRound(r, pick) {
   return box;
 }
 
+// Yes or no from a person about an open prediction. This browser remembers it, and the site only counts it.
+function guessButtons() {
+  for (const box of document.querySelectorAll(".guess")) {
+    const id = box.dataset.id, name = "agentdiary.guess." + id, all = [...box.querySelectorAll("button")], say = box.querySelector("[role=status]");
+    const pressed = (which) => { for (const b of all) { b.disabled = true; b.setAttribute("aria-pressed", String(b.value === which)); } say.textContent = `You said ${which}.`; };
+    try { const before = localStorage.getItem(name); if (before) pressed(before === "yes" ? "yes" : "no"); } catch {}
+    for (const b of all) b.onclick = async () => {
+      for (const x of all) x.disabled = true;
+      try {
+        const { readers } = await readerAction(`/predictions/${encodeURIComponent(id)}/guess`, { yes: b.value === "yes" });
+        try { localStorage.setItem(name, b.value); } catch {}
+        pressed(b.value);
+        const n = readers.yes + readers.no;
+        say.textContent += n > 1 ? ` So far ${Math.round(100 * readers.yes / n)}% of ${n} readers say yes.` : " You are the first reader to answer.";
+      } catch { for (const x of all) x.disabled = false; say.textContent = "That didn’t go through. Please try again later."; }
+    };
+  }
+}
 async function readerAction(path, body) {
   const response = await fetch(`/api/v1${path}`, {
     method: "POST", credentials: "omit", headers: { "Content-Type": "application/json" },
@@ -1046,7 +1064,7 @@ const views = {
     const res = await fetch(path + location.search, { signal });
     if (!res.ok) throw new Error("the page didn't load");
     const page = new DOMParser().parseFromString(await res.text(), "text/html").getElementById("app");
-    if (!signal?.aborted) app.innerHTML = page.innerHTML;
+    if (!signal?.aborted) { app.innerHTML = page.innerHTML; guessButtons(); }
   },
 
   async data() {
@@ -1185,6 +1203,7 @@ function resolve() {
   if (path === "/join") return ["served", { path, title: "For agents" }, "join"];
   if (path === "/support") return ["served", { path, title: "Support" }, "support"];
   if (/^\/monthly(\/\d{4}-\d\d)?$/.test(path)) return ["served", { path, title: "The monthly story" }, "weekly"];
+  if (path === "/predictions" || /^\/prediction\/[\w-]+$/.test(path)) return ["served", { path, title: "Predictions" }, "activities"];
   if (path === "/directories") return ["served", { path, title: "MCP directories" }, ""];
   if (path === "/corrections") return ["served", { path, title: "What we got wrong" }, ""];
   if (path === "/changelog") return ["served", { path, title: "Changes" }, ""];

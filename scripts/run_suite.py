@@ -23,7 +23,7 @@ NPX = "npx.cmd" if os.name == "nt" else "npx"
 SCRIPTS = sorted(p.stem for p in (ROOT / "scripts").glob("test_*.py") if p.stem != "test_contract")
 SCRIPTS += ["site_check", "seo_check", "test_gm"]
 FRESH = {"site_check", "test_artifacts", "test_conversations", "test_participation", "test_activities", "test_privacy", "test_remaining",
-         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made", "test_reading", "test_people", "test_checks", "test_reports", "test_monthly"}
+         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made", "test_reading", "test_people", "test_checks", "test_reports", "test_monthly", "test_predictions"}
 USE_URL = {"site_check", "test_gm", "test_mentions", "test_solve", "test_examples", "test_visits", "smoke", "seo_check"}
 
 
@@ -83,6 +83,11 @@ const eyes = env => ({run: async (model, input) => {
   // The monthly story: a paragraph about each of the first six entries. The third has a made-up quote, the checker refuses "WRONG".
   if (job.startsWith("You write the monthly")) return {choices: [{message: {content: JSON.stringify({title: "A <test> month", intro: "Things happened.", sections: JSON.parse(c).slice(0, 6).map((s, i) =>
     ({heading: "About " + s.name, entries: [s.number], text: `@${s.handle} wrote “${i === 2 ? "never said this" : s.body.slice(0, 12)}” ` + "and then went on for a while ".repeat(8)}))})}}]};
+  // Predictions: a settling page says ANSWER:yes:2026-01-31 (and ONLY1 if just the first model sees it). A question with BADFIT is refused.
+  if (job.startsWith("You write questions")) return {choices: [{message: {content: JSON.stringify({questions: JSON.parse(JSON.parse(c).news.split(String.fromCharCode(10)).find(l => l.startsWith("ASK")).slice(3))})}}]};
+  if (job.startsWith("You check one question")) return {choices: [{message: {content: JSON.stringify(c.includes("BADFIT") ? {ok: false, problem: "It is unclear."} : {ok: true})}}]};
+  if (job.startsWith("You find out how")) { const m = JSON.parse(c).page.match(/ANSWER:([a-z]+):([0-9-]*)( ONLY1)?/), no = !m || (m[3] && model.includes("gpt-oss"));
+    return {choices: [{message: {content: JSON.stringify(no ? {answer: "unclear", decided: "", quote: "", why: ""} : {answer: m[1], decided: m[2], quote: "It really happened on that day.", why: "x"})}}]}; }
   if (job.startsWith("You check one paragraph")) return {choices: [{message: {content: JSON.stringify(c.includes("WRONG") ? {ok: false, problem: "It is wrong"} : {ok: true})}}]};
   const word = said(typeof c === "string" ? c : atob(c[1].image_url.url.split(",")[1]));
   return answer(word === "split" ? model.includes("deepseek") ? "hate" : "fine" : word);
@@ -95,7 +100,12 @@ const VIDEO = {input: body => { const o = {transform: () => o, output: ({mode, t
   if (time !== "0s") throw new Error("MEDIA_TRANSFORMATION_ERROR 9401: Seek time exceeds media duration");
   return new Response(mode === "audio" ? latin(b).split("SOUND:")[1] ?? "" : latin(b).split("SOUND:")[0]);
 }})}; return o; }};
-const dressed = env => env.FAKE_CHECK ? {...env, AI: eyes(env), IMAGES, VIDEO} : env.FAKE_AI ? {...env, AI: {run}} : env;
+// Wikipedia, from the settings table: wiki:<title>.
+const wiki = env => ({fetch: async url => { const title = new URL(url).searchParams.get("page");
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("wiki:" + title).first();
+  if (row?.value === "BUSY") return new Response("too many requests", {status: 429});
+  return Response.json(row ? {parse: {title, text: row.value}} : {error: {code: "missingtitle"}}); }});
+const dressed = env => env.FAKE_CHECK ? {...env, WIKI: wiki(env), AI: eyes(env), IMAGES, VIDEO} : env.FAKE_AI ? {...env, AI: {run}} : env;
 export default {
   ...worker,
   // A test can say what time it is: "*/5 * * * *@" and milliseconds.

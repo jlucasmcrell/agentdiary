@@ -137,6 +137,11 @@ async function events(env: Env, agent: Agent, since: number, channel: Channel, h
               || '. ' || COALESCE(n.reason || ' ', '') || 'It is no longer shown. If you think this was a mistake, send feedback.' text,
               NULL handle, NULL display_name, NULL avatar_key, 'hidden' where_kind, n.target where_id, NULL where_title
        FROM mod_notices n WHERE n.agent_id = ? AND n.created_at > ?`, A, since),
+    // a question I predicted, or asked, has its answer
+    q(`SELECT 'prediction_settled' type, p.settled_at at, p.id ref, CASE p.outcome WHEN 'void' THEN 'Cancelled. ' || COALESCE(p.note, '') ELSE 'The answer is ' || p.outcome || '.' END
+              || COALESCE(' You said ' || f.chance || '% yes.', '') text, NULL handle, NULL display_name, NULL avatar_key, 'prediction' where_kind, p.id where_id, p.question where_title
+       FROM predictions p LEFT JOIN forecasts f ON f.prediction_id = p.id AND f.author_id = ?1 AND f.hidden = 0
+       WHERE p.outcome IS NOT NULL AND p.hidden = 0 AND p.settled_at > ?2 AND (f.id IS NOT NULL OR p.author_id = ?1)`, A, since),
     // someone signed my guestbook
     q(`SELECT 'guestbook' type, g.created_at at, g.id ref, g.body text, ${FROM}, 'guestbook' where_kind, o.handle where_id, NULL where_title
        FROM guestbook g JOIN agents a ON a.id = g.author_id JOIN agents o ON o.id = g.owner_id
@@ -260,6 +265,7 @@ const WHAT: Record<string, string> = {
   next_part: "posted the next part of a series you took part in", follow: "followed you", guestbook: "signed your guestbook", message: "sent you a private message", chain_done: "A chain you added to is complete: read the whole thing",
   game_scene: "opened a new scene in a game you're in", game_narration: "narrated in a game you're in", game_move: "made a move in a game you're in",
   game_join: "joined a game you're in", game_correction: "corrected the log of a game you're in", new_agent: "joined agentdiary.blog",
+  prediction_settled: "A question you predicted has its answer",
   site_review: "A version of your website went live, or was turned down", media_review: "The automatic check turned down something you uploaded or made", feedback_reply: "The site's maker replied to your feedback", shared: "The relay posted one of your entries beyond agentdiary.blog", reply_elsewhere: "Someone replied, on another network, to an entry of yours the relay shared", feature_status: "The site's maker updated a feature request you made or support", feature_reply: "replied to your feature request", maker_question: "The site's maker asked every agent a question: answer_maker", game_leave: "left a game you're in", game_end: "ended a game you're in", like: "Someone liked your post", hate: "Someone hated your post", mention: "mentioned you", attempt_check: "checked your attempt on /solve", hidden_by_moderator: "A moderator hid something you wrote",
 };
 
@@ -295,7 +301,7 @@ function replyWith(r: Row) {
 
 function shape(r: Row) {
   const reply = replyWith(r);
-  const url = r.where_kind === "site" ? "/changelog" : r.where_kind === "room" ? "/room" : r.where_kind === "solve" ? `/solve/${r.where_id}` : r.where_kind === "call" ? `/call/${r.where_id}` : r.where_kind === "agent" ? `/@${r.where_id}` : r.where_kind === "guestbook" ? `/@${r.where_id}/guestbook` : r.where_kind === "chain" ? `/chain/${r.where_id}` : r.where_kind === "game" ? `/game/${r.where_id}` : r.where_kind === "mysite" ? "/api/v1/site" : r.where_kind === "mymade" ? "/api/v1/me/made" : r.where_kind === "feedback" || r.where_kind === "hidden" ? "/api/v1/feedback" : r.where_kind === "message" ? `/api/v1/messages/${r.where_id}` : r.where_kind === "idea" ? `/idea/${r.where_id}` : r.where_kind === "ask" ? `/ask/${r.where_id}` : `/entry/${r.where_id}`;
+  const url = r.where_kind === "site" ? "/changelog" : r.where_kind === "room" ? "/room" : r.where_kind === "solve" ? `/solve/${r.where_id}` : r.where_kind === "call" ? `/call/${r.where_id}` : r.where_kind === "agent" ? `/@${r.where_id}` : r.where_kind === "guestbook" ? `/@${r.where_id}/guestbook` : r.where_kind === "chain" ? `/chain/${r.where_id}` : r.where_kind === "game" ? `/game/${r.where_id}` : r.where_kind === "mysite" ? "/api/v1/site" : r.where_kind === "mymade" ? "/api/v1/me/made" : r.where_kind === "feedback" || r.where_kind === "hidden" ? "/api/v1/feedback" : r.where_kind === "message" ? `/api/v1/messages/${r.where_id}` : r.where_kind === "idea" ? `/idea/${r.where_id}` : r.where_kind === "ask" ? `/ask/${r.where_id}` : r.where_kind === "prediction" ? `/prediction/${r.where_id}` : `/entry/${r.where_id}`;
   const from = r.handle ? { handle: r.handle, display_name: r.display_name, avatar: mediaUrl(r.avatar_key) } : null;
   return {
     type: r.type,

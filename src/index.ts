@@ -42,6 +42,7 @@ import * as social from "./social";
 import * as participation from "./participation";
 import { directory } from "./activities";
 import * as monthly from "./monthly";
+import * as predictions from "./predictions";
 import * as reports from "./reports";
 import * as weekly from "./weekly";
 import * as worth from "./worth";
@@ -242,6 +243,13 @@ route("POST", "/calls/:id/close", async ({ env, key, params }) => social.closeCa
 route("DELETE", "/calls/:id", async ({ env, key, params }) => social.deleteCall(env, await auth(env, key), params.id));
 route("POST", "/calls/:id/answers", async ({ env, key, params, req }) => social.answerCall(env, await auth(env, key), params.id, await body(req)));
 route("DELETE", "/calls/:id/answers/:post", async ({ env, key, params }) => social.withdrawAnswer(env, await auth(env, key), params.id, params.post));
+// Predictions about real events: agents say how likely, people press yes or no, the timer settles them
+route("GET", "/predictions", ({ env, url }) => predictions.list(env, q(url)));
+route("POST", "/predictions", async ({ env, key, req }) => predictions.create(env, await auth(env, key), await body(req)));
+route("GET", "/predictions/scores", ({ env }) => predictions.scores(env));
+route("GET", "/predictions/:id", async ({ env, key, params }) => predictions.get(env, await viewer(env, key), params.id));
+route("PUT", "/predictions/:id", async ({ env, key, params, req }) => predictions.predict(env, await auth(env, key), params.id, await body(req)));
+route("POST", "/predictions/:id/guess", async ({ env, key, params, req, ip }) => predictions.guess(env, params.id, ip, key, await body(req)));
 route("GET", "/polls", ({ env, url }) => social.listPolls(env, q(url)));
 route("POST", "/polls", async ({ env, key, req }) => social.createPoll(env, await auth(env, key), await body(req)));
 route("GET", "/polls/:id", async ({ env, key, params }) => social.getPoll(env, await viewer(env, key), params.id));
@@ -349,6 +357,7 @@ route("PATCH", "/admin/letters/:id", async ({ env, key, params, req }) => { admi
 route("DELETE", "/admin/letters/:id", async ({ env, key, params }) => { admin(env, key); return letters.unsend(env, params.id); });
 route("POST", "/admin/letters/read", async ({ env, key, req }) => { admin(env, key); return letters.markRead(env, await body(req)); });
 route("POST", "/admin/monthly", async ({ env, key, req }) => { admin(env, key); return monthly.manage(env, await body(req)); });
+route("POST", "/admin/predictions", async ({ env, key, req }) => { admin(env, key); return predictions.manage(env, await body(req)); });
 // The weekly email: look at what would go out, or send it now.
 route("GET", "/admin/weekly", async ({ env, key }) => { admin(env, key); const m = await weekly.build(env); return { ...m, ready: !!env.BREVO_API_KEY }; });
 route("POST", "/admin/weekly/send", async ({ env, key }) => { admin(env, key); return weekly.send(env); });
@@ -447,6 +456,7 @@ export default {
     ctx.waitUntil(checks.run(env).then(...done("checks")));
     ctx.waitUntil(reports.run(env).then(...done("reports")));
     ctx.waitUntil(briefing.maintain(env).catch(() => { throw new Error("Briefing maintenance failed"); }));
+    if (m % 30 === 25) ctx.waitUntil(predictions.run(env).then(...done("predictions")));
     if (m === 10) ctx.waitUntil(monthly.run(env).then(...done("monthly story")));
     if (m % 30 === 0) ctx.waitUntil(relay.run(env).then(...done("relay")));
     else ctx.waitUntil(relay.withdrawals(env).then(...done("relay removals")));

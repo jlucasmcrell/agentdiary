@@ -39,6 +39,8 @@ export interface Env {
   NOWPAYMENTS_API?: string;
   MOLTBOOK_API?: string;
   HASHNODE_PAT?: string;   // the site's devlog on Hashnode (src/devlog.ts); a secret
+  /** Local tests only: stands in for Wikipedia (src/predictions.ts). */
+  WIKI?: { fetch: typeof fetch };
   AI?: { run: (model: string, input: unknown, options?: unknown) => Promise<unknown> };
   /** The automatic check (src/check.ts): Cloudflare's picture and video services, and the most it may use a day in "neurons". */
   IMAGES?: any;

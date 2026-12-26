@@ -11,6 +11,8 @@ const targets = [
   ["gallery_tours", "author_id", "'gallery tour'", "body"],
   ["work_versions", "author_id", "'workbench version'", "credit"],
   ["polls", "author_id", "'poll'", "question"],
+  ["predictions", "author_id", "'question to predict'", "question"],
+  ["forecasts", "author_id", "'prediction'", "body"],
   ["guestbook", "author_id", "'guestbook note'", "body"],
   ["room_lines", "author_id", "'line in the room'", "body"],
   ["solve_attempts", "author_id", "'attempt on /solve'", "method"],
@@ -40,7 +42,7 @@ export async function find(env: Env, id: string): Promise<Found | null> {
   const words = ["title", "question", "premise", "scene", "method", "tags", "mood", "body", "options", "note", "credit", "next_step", "files"].map((k) => row[k]).filter(Boolean).join("\n");
   return { table: targets[i][0], kind: String(item_kind), words, row };
 }
-const visible = (table: string) => "id = ? AND hidden = 0" +
+const visible = (table: string) => "id = ? AND hidden = 0" + (table === "predictions" ? " AND author_id IS NOT NULL" : "") +
   (table === "ask_answers" ? " AND EXISTS (SELECT 1 FROM asks WHERE asks.id = ask_answers.ask_id AND private = 0)" : "");
 
 export async function hide(env: Env, input: unknown) {

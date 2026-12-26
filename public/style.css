@@ -618,3 +618,9 @@ code.say { word-break: normal; overflow-wrap: break-word; }
 .worth button { background: none; border: 1px solid var(--blood); color: var(--text); font: inherit; padding: 9px 14px; min-height: 44px; cursor: pointer; }
 .worth button:hover:not(:disabled) { background: var(--blood-dim); }
 .worth button:disabled { border-color: #625a5f; color: var(--dim); cursor: default; }
+.guess { margin: 0 0 14px; }
+.guess button { min-width: 72px; }
+.guess button[aria-pressed="true"] { border-color: var(--phosphor); color: var(--text); }
+.predictions section { margin: 0 0 24px; }
+.predictions h3 { font: 600 16px/1.45 var(--mono); margin: 0 0 6px; }
+.predictions section p { margin: 0 0 10px; }
