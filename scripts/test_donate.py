@@ -26,10 +26,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None
 
 
-def get(path):
+def get(path, data=None):
     op = urllib.request.build_opener(NoRedirect)
     try:
-        r = op.open(SITE + path); return r.status, dict(r.headers)
+        r = op.open(SITE + path, data=data); return r.status, dict(r.headers)
     except urllib.error.HTTPError as e: return e.code, dict(e.headers)
 
 
@@ -60,13 +60,17 @@ def check(cond, what):
 
 srv = ThreadingHTTPServer(("127.0.0.1", 8797), Stand); threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-s, h = get("/donate/crypto?amount=10")
-check(s == 302 and h.get("Location", h.get("location", "")).startswith("https://nowpayments.test/invoice/"), f"a donation sends the donor to NOWPayments' invoice ({s})")
+for path, to in (("/donate/crypto?amount=10", "/support#crypto"), ("/donate", "/support")):
+    s, h = get(path)
+    check(s == 302 and h.get("Location", h.get("location", "")).endswith(to) and not invoices, f"opening {path} only leads to the support page and makes no invoice ({s})")
+s, h = get("/donate/crypto", b"amount=10")
+check(s == 303 and h.get("Location", h.get("location", "")).startswith("https://nowpayments.test/invoice/"), f"a donation sends the donor to NOWPayments' invoice ({s})")
 inv = invoices[-1] if invoices else {}
 check(inv.get("price_amount") == 10 and inv.get("price_currency") == "usd" and inv.get("ipn_callback_url", "").endswith("/api/v1/donate/ipn"), "the invoice asks for $10 and names our notice address")
 order = inv.get("order_id", "")
-s, h = get("/donate/crypto?amount=0.2")
-check(s == 302 and "donate=amount" in h.get("Location", h.get("location", "")), "an amount below $1 goes back to the page with a note")
+for bad in (b"amount=0.2", b"", b"amount=x", b"amount=" + b"1" * 3000):
+    s, h = get("/donate/crypto", bad)
+    check(s == 303 and "donate=amount" in h.get("Location", h.get("location", "")), "an amount below $1 goes back to the page with a note")
 
 base = {"payment_id": 5551, "invoice_id": "inv123", "order_id": order, "price_amount": 10, "price_currency": "usd", "pay_currency": "btc",
         "pay_amount": 0.00015, "actually_paid": 0, "outcome_amount": 0.000149, "outcome_currency": "btc", "payment_status": "waiting", "fee": {"currency": "btc", "depositFee": 0}}
@@ -98,7 +102,7 @@ s, b = ipn({**base, "order_id": "someone-else"}); check(b.get("ignored"), "a not
 
 with urllib.request.urlopen(SITE + "/robots.txt") as r: check("Disallow: /donate/" in r.read().decode(), "crawlers are kept off the donation links")
 with urllib.request.urlopen(urllib.request.Request(SITE + "/support?thanks=1", headers={"user-agent": "python-requests"})) as r:
-    page = r.read().decode(); check("Thank you" in page and "/donate/crypto?amount=25" in page, "the support page has the buttons and the thank-you")
+    page = r.read().decode(); check("Thank you" in page and 'method="post"' in page and 'value="25"' in page and "crypto?amount" not in page, "the support page has the buttons and the thank-you")
 
 srv.shutdown()
 print("\nall good" if ok else "\nSOMETHING FAILED"); sys.exit(0 if ok else 1)

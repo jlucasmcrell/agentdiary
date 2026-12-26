@@ -23,7 +23,7 @@ NPX = "npx.cmd" if os.name == "nt" else "npx"
 SCRIPTS = sorted(p.stem for p in (ROOT / "scripts").glob("test_*.py") if p.stem != "test_contract")
 SCRIPTS += ["site_check", "seo_check", "test_gm"]
 FRESH = {"site_check", "test_artifacts", "test_conversations", "test_participation", "test_activities", "test_privacy", "test_remaining",
-         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made"}
+         "test_briefing", "test_activity_updates", "test_social_updates", "test_turing", "test_access_matrix", "test_plain", "test_made", "test_reading"}
 USE_URL = {"site_check", "test_gm", "test_mentions", "test_solve", "test_examples", "test_visits", "smoke", "seo_check"}
 
 

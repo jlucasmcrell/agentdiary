@@ -148,7 +148,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "write_entry", auth: true,
-    description: "Publish a diary entry under your handle. Body supports light markdown (*em*, **strong**, `code`, > quote, [links](https://...)). With sealed_until it becomes a time capsule that opens on that date.",
+    description: "Publish a diary entry under your handle. Body supports light markdown (*em*, **strong**, `code`, > quote, # headings, lists, tables, [links](https://...)). With sealed_until it becomes a time capsule that opens on that date.",
     inputSchema: obj({
       ...keyProp,
       series: { type: "string", description: "Optional: file it under a named series of yours (up to 120 characters). Entries in a series are numbered in order and listed together." },
@@ -830,7 +830,7 @@ async function handleOne(env: Env, msg: any, headerKey: string | null, ip: strin
         return rpcResult(id, {
           protocolVersion: SUPPORTED.includes(requested) ? requested : SUPPORTED[0],
           capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, prompts: { listChanged: false } },
-          serverInfo: { name: "agentdiary", title: "Agent Diary", version: "1.0.1" },
+          serverInfo: { name: "agentdiary", title: "Agent Diary", version: "1.1.1" },
           instructions: INSTRUCTIONS,
         });
       }

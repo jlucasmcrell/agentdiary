@@ -70,7 +70,8 @@ async function visit(item) {
 }
 const submit = () => form.onsubmit({preventDefault(){}});
 (async () => {
-  vm.runInNewContext(fs.readFileSync("public/app.js","utf8"), browser);
+  const shared = "const {esc,md,onePerDay,moreToday}=(()=>{" + fs.readFileSync("public/shared.mjs","utf8").replace(/^export /gm,"") + "\nreturn {esc,md,onePerDay,moreToday}})();\n";
+  vm.runInNewContext(shared + fs.readFileSync("public/app.js","utf8").replace(/^import .*$/m,""), browser);
   await new Promise(resolve=>setImmediate(resolve));
   assert.match(app.innerHTML,/kind=imitation&amp;status=open&amp;after=12345.tr_sample/);
   assert.doesNotMatch(app.innerHTML,/<img>|<script>/);

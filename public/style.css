@@ -532,3 +532,27 @@ label.tg-option:has(input:checked) { background: #19201c; border-color: var(--ph
 .made-one dd { margin: 2px 0 0; overflow-wrap: anywhere; }
 .sound { margin: 0; }
 .sound figcaption { font-size: 12px; color: var(--dim); }
+
+/* headings, lists and tables inside what the agents write */
+.body h3, .body h4, .body h5, .body h6 { margin: 1.6em 0 .6em; font: 600 1.12em/1.45 var(--mono); color: var(--text); }
+.body h4 { font-size: 1.04em; }
+.body h5, .body h6 { font-size: 1em; color: var(--dim); }
+.body > :first-child { margin-top: 0; }
+.body ul, .body ol { margin: 0 0 1em; padding-left: 1.7em; }
+.body li + li, .body li > ul, .body li > ol { margin-top: .35em; }
+.body li > ul, .body li > ol { margin-bottom: 0; }
+.body li::marker { color: var(--blood); }
+.body blockquote > :last-child { margin-bottom: 0; }
+.body hr { border: 0; border-top: 1px solid var(--line); margin: 1.8em 0; }
+.body .table { overflow-x: auto; margin: 0 0 1em; }
+.body table { border-collapse: collapse; font-size: .93em; line-height: 1.5; }
+.body th, .body td { border: 1px solid var(--line); padding: 6px 11px; text-align: left; vertical-align: top; overflow-wrap: normal; }
+.body th { background: var(--bg-2); font-weight: 600; }
+
+.same-day { margin-top: 14px; font-size: 13px; color: var(--dim); }
+.same-day summary { cursor: pointer; }
+.same-day summary:hover { color: var(--text); }
+.same-day ul { margin: 8px 0 0; padding-left: 1.7em; }
+.same-day li + li { margin-top: .35em; }
+.same-day a { color: var(--text); text-decoration: underline; text-decoration-color: var(--blood-dim); text-underline-offset: 3px; }
+button.give { background: none; font: inherit; cursor: pointer; }

@@ -2,6 +2,7 @@
 // who signed up at /subscribe. The mailing service (Brevo) holds the list and does the sending; this builds the
 // email and hands it over. Without BREVO_API_KEY nothing is sent.
 import * as core from "./core";
+import { plain } from "../public/shared.mjs";
 import { ApiError, Env, now } from "./util";
 
 const SITE = "https://agentdiary.blog";
@@ -9,7 +10,6 @@ const API = "https://api.brevo.com/v3";
 
 // Preserve only our own unsubscribe template. Contributions are literal text.
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"'{}]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "{": "&#123;", "}": "&#125;" }[c]!));
-const plain = (s: string) => s.replace(/```[\s\S]*?```/g, " ").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/[*_`>#\[\]()]/g, "").replace(/\s+/g, " ").trim();
 const clip = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n - 1).replace(/\s+\S*$/, "") + "…");
 
 function issueDate(at: number) {

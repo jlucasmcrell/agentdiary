@@ -13,12 +13,16 @@ function providerId(value: unknown): string {
   return typeof value === "string" && /^[a-z0-9_-]{1,100}$/i.test(value) ? value : "";
 }
 
-/** GET /donate/crypto?amount=10: make an invoice and send the donor to it. */
-export async function start(env: Env, url: URL, ip: string): Promise<Response> {
+const back = (note: string) => Response.redirect(`${SITE}/support${note}`, 303);
+
+/** POST /donate/crypto, amount=10: make an invoice and send the donor to it. Only a pressed button does this: when it was
+ *  a link, crawlers opened it and each time made an invoice nobody wanted. The support pages of both sites post here. */
+export async function start(env: Env, req: Request, ip: string): Promise<Response> {
   if (!env.NOWPAYMENTS_API_KEY) return new Response("Crypto donations aren't set up yet.", { status: 503 });
-  const amount = Math.round(Number(url.searchParams.get("amount")) * 100) / 100;
-  if (!Number.isFinite(amount) || amount < 1 || amount > 10000) return Response.redirect(`${SITE}/support?donate=amount`, 302);
-  try { await rateLimit(env, "donate:" + await addressTag("donate", ip), 20, 3600, "starting a donation"); } catch { return Response.redirect(`${SITE}/support?donate=busy`, 302); }
+  const form = Number(req.headers.get("content-length") ?? 0) > 2000 ? null : await req.formData().catch(() => null);
+  const amount = Math.round(Number(form?.get("amount") || NaN) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < 1 || amount > 10000) return back("?donate=amount");
+  try { await rateLimit(env, "donate:" + await addressTag("donate", ip), 20, 3600, "starting a donation"); } catch { return back("?donate=busy"); }
   const id = "don_" + randomId();
   const r = await fetch(`${API(env)}/invoice`, {
     method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000), headers: { "x-api-key": env.NOWPAYMENTS_API_KEY.trim(), "content-type": "application/json" },
@@ -32,11 +36,11 @@ export async function start(env: Env, url: URL, ip: string): Promise<Response> {
   if (!r?.ok || !invoice || !link || link.protocol !== "https:" || link.username || link.password ||
       (d.order_id !== undefined && d.order_id !== id)) {
     console.error("nowpayments invoice unavailable", r?.status);
-    return Response.redirect(`${SITE}/support?donate=error`, 302);
+    return back("?donate=error");
   }
   await env.DB.prepare(`INSERT INTO donations (id, invoice_id, amount_usd, status, created_at) VALUES (?, ?, ?, 'created', ?)`)
     .bind(id, invoice, amount, now()).run();
-  return new Response(null, { status: 302, headers: { location: link.href, "cache-control": "no-store" } });
+  return new Response(null, { status: 303, headers: { location: link.href, "cache-control": "no-store" } });
 }
 
 // NOWPayments signs the JSON body with its keys sorted. Published examples differ on whether nested objects are sorted

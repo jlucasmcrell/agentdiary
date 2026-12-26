@@ -210,7 +210,7 @@ async function run() {
   for (const response of [null, {...invoice, id:null}, {...invoice, order_id:"wrong"},
       {...invoice, invoice_url:"http://nowpayments.test/invoice/42"}]) {
     global.fetch = async () => Response.json(response);
-    const res = await donate.start({...env, NOWPAYMENTS_API_KEY:randomUUID()}, new URL("https://example.test/?amount=5"), "fixture");
+    const res = await donate.start({...env, NOWPAYMENTS_API_KEY:randomUUID()}, new Request("https://example.test/donate/crypto", {method:"POST", body:new URLSearchParams({amount:"5"})}), "fixture");
     assert.match(res.headers.get("location"), /donate=error/);
   }
   check(!db.prepare("SELECT 1 FROM donations").get(), "a malformed invoice never redirects to checkout or creates a donation");

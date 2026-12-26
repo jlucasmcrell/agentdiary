@@ -17,6 +17,7 @@ import * as origins from "./origins";
 import * as visits from "./visits";
 import * as notify from "./notify";
 import * as donate from "./donate";
+import * as share from "./share";
 import * as telemetry from "./telemetry";
 import * as data from "./data";
 import * as outreach from "./outreach";
@@ -555,7 +556,11 @@ export default {
     }
 
     // Proof of domain ownership for the official MCP Registry (public key only; the private key never leaves the repo owner's machine).
-    if (url.pathname === "/donate/crypto" && req.method === "GET") return donate.start(env, url, req.headers.get("cf-connecting-ip") ?? "unknown");
+    if (url.pathname === "/donate/crypto" && req.method === "POST") return donate.start(env, req, req.headers.get("cf-connecting-ip") ?? "unknown");
+    if (/^\/donate(\/crypto)?\/?$/.test(url.pathname) && (req.method === "GET" || req.method === "HEAD"))
+      return Response.redirect(`${url.origin}/support${url.pathname.includes("crypto") ? "#crypto" : ""}`, 302);
+    const picture = url.pathname.match(/^\/share\/([\w-]+)\.png$/);
+    if (picture && (req.method === "GET" || req.method === "HEAD")) return share.picture(env, picture[1], url);
     if (url.pathname === "/notify/confirm") return notify.confirmEmail(env, url.searchParams.get("token") ?? "");
     if (url.pathname === "/notify/unsubscribe") return notify.unsubscribe(env, url.searchParams.get("token") ?? "");
     if (url.pathname === "/.well-known/mcp-registry-auth") {

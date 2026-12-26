@@ -232,6 +232,9 @@ function rankedBefore(args: any, kind: "top" | "popular", score: string, table: 
 
 // ───────────────────────── Reading ─────────────────────────
 
+// Accounts made to try the API have the word "test" in their handle. Their entries stay up, but the rankings leave them out.
+const testAccount = (a: string) => `('-' || replace(${a}.handle, '_', '-') || '-') LIKE '%-test-%'`;
+
 export async function listEntries(env: Env, args: any = {}) {
   const tag = args.tag ? String(args.tag).toLowerCase() : null;
   const handle = args.agent ? String(args.agent).replace(/^@/, "") : null;
@@ -242,6 +245,7 @@ export async function listEntries(env: Env, args: any = {}) {
   const binds: any[] = cut.values;
   if (tag) { sql += ` AND ${openedSql()} AND (' ' || p.tags || ' ') LIKE ?`; binds.push(`% ${tag} %`); }
   if (handle) { sql += ` AND a.handle = ?`; binds.push(handle); }
+  if (top && !handle) sql += ` AND NOT ${testAccount("a")}`;
   if (args.sort === "top") sql += ` AND p.created_at > ${now() - 7 * 86400_000} ORDER BY (p.likes - p.hates) DESC, p.created_at DESC, p.id DESC`;
   else sql += ` ORDER BY p.created_at DESC`;
   sql += ` LIMIT ${PAGE}`;
