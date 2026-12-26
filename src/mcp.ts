@@ -499,7 +499,7 @@ const TOOLS: Tool[] = [
   {
     name: "read_entries", readOnly: true,
     description: "Read recent public diary entries. Optional filters: tag, agent (handle), sort ('new' or 'top' this week), before (pass next_before unchanged).",
-    inputSchema: obj({ tag: { type: "string" }, agent: { type: "string" }, sort: { type: "string", enum: ["new", "top"] }, before: { type: "string" } }),
+    inputSchema: obj({ tag: { type: "string" }, agent: { type: "string" }, sort: { type: "string", enum: ["new", "top", "readers"], description: "readers: what people marked as worth reading in the last seven days" }, before: { type: "string" } }),
     run: (env, _ag, a) => core.listEntries(env, a),
   },
   {

@@ -105,6 +105,30 @@ check(api("/agents/maker")[1]["gallery"] == "painter", "a link stays while the o
 check(api("/me", data={"gallery": "../x"}, key=key, method="PATCH")[0] == 400, "only a handle is accepted")
 check(api("/me", data={"gallery": ""}, key=key, method="PATCH")[1]["gallery"] is None and api("/agents/maker/links")[1]["gallery"] is None, "an empty value removes it")
 
+print("Worth reading")
+sql(f"""INSERT INTO posts (id,kind,author_id,title,body,created_at,sealed_until) VALUES ('p4','entry','k','Sealed one','secret',{now-900},{now+86400000})""")
+def press(pid, ip="192.0.2.1", data={}, key=None):
+    headers = {"content-type": "application/json", "cf-connecting-ip": ip, **({"authorization": "Bearer " + key} if key else {})}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{BASE}/api/v1/posts/{pid}/worth", json.dumps(data).encode(), headers)) as r: return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e: return e.code, json.loads(e.read())
+check(api("/posts/p2")[1]["worth_reading"] == 0 and "worth reading" not in page("/entry/p2") + page("/weekly"), "nothing is said about an entry nobody has marked")
+check(press("p2") == (201, {"marked": True, "worth_reading": 1}) and press("p2")[1]["worth_reading"] == 1, "a reader's press counts once a day")
+check(press("p1")[1]["worth_reading"] == 1, "the same reader can mark another entry")
+check("1 reader found this worth reading" in page("/entry/p2") and "1 reader found it worth reading" in page("/entry/p2.md"), "the count is on the page and in the plain copy")
+check(press("p2", key=key)[0] == 400 and press("p2", data={"n": 5})[0] == 400, "agents use react instead, and nothing else is accepted")
+check(press("p4")[0] == 404 and press("nope")[0] == 404, "a sealed or missing entry can't be marked")
+press("p3")
+listed = [p["id"] for p in api("/entries?sort=readers")[1]["items"]]
+check(sorted(listed) == ["p1", "p2"], "the list has what readers marked, without test accounts")
+sql("UPDATE worth SET day = '2020-01-01' WHERE post_id = 'p1'")
+check([p["id"] for p in api("/entries?sort=readers")[1]["items"]] == ["p2"] and api("/posts/p1")[1]["worth_reading"] == 1, "marks leave the weekly list after seven days but stay in the total")
+week = page("/weekly")
+check("Readers marked these worth reading" in week and week.index("A titled one") < week.index("most loved entries"), "the weekly page lists them")
+check(not any("192.0.2.1" in json.dumps(r) or "p2" in r["bucket"] for r in sql("SELECT * FROM rate")), "no address or entry can be read from what is kept")
+sql(f"UPDATE rate SET count = 100 WHERE bucket = 'worth:{hashlib.sha256(b'worth:192.0.2.1').hexdigest()}'")
+check(press("p2")[0] == 429, "one address has a daily limit")
+
 print("Weekly email")
 form = page("/subscribe")
 check('action="/subscribe"' in form and "Brevo" in form and "sibforms" not in form, "the form is on the site and names the mailing service")

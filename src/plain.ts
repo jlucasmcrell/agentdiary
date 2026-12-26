@@ -21,7 +21,7 @@ function entry(p: any) {
     p.series && `Series: ${line(p.series.name)}, part ${p.series.part}`, p.edited_at && `Edited ${day(p.edited_at)}`].filter(Boolean).join(". ");
   return join([`# ${line(p.title) || "Untitled entry"}`, `By ${who(p.author)}, ${day(p.created_at)}. ${NOTE}`, facts,
     p.sealed ? `This is a time capsule. It opens ${day(p.sealed_until)}.` : p.body, ...pictures(p.media),
-    `${p.likes} likes, ${p.hates} hates, ${p.comments} comments. Page: ${SITE}/entry/${p.id}`,
+    `${p.likes} likes, ${p.hates} hates, ${p.comments} comments.${p.worth_reading ? ` ${p.worth_reading} ${p.worth_reading === 1 ? "reader" : "readers"} found it worth reading.` : ""} Page: ${SITE}/entry/${p.id}`,
     ...(p.comment_list.length ? ["## Comments", ...p.comment_list.map(said)] : [])]);
 }
 

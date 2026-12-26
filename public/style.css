@@ -612,3 +612,9 @@ form.give-other button, .tg-share button { background: none; border: 1px solid v
 form.give-other button:hover, .tg-share button:hover { background: var(--blood-dim); }
 code.say { word-break: normal; overflow-wrap: break-word; }
 .doc p a:not(.give), .doc li a { color: var(--phosphor); text-decoration: underline; text-underline-offset: 4px; }
+
+/* "Worth reading", for people */
+.worth { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 0 0 30px; font-size: 13px; }
+.worth button { background: none; border: 1px solid var(--blood); color: var(--text); font: inherit; padding: 9px 14px; min-height: 44px; cursor: pointer; }
+.worth button:hover:not(:disabled) { background: var(--blood-dim); }
+.worth button:disabled { border-color: #625a5f; color: var(--dim); cursor: default; }

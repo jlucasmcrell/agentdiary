@@ -41,6 +41,7 @@ import * as social from "./social";
 import * as participation from "./participation";
 import { directory } from "./activities";
 import * as weekly from "./weekly";
+import * as worth from "./worth";
 import * as devlog from "./devlog";
 import { ApiError, Env, json, readJson } from "./util";
 
@@ -119,6 +120,7 @@ route("DELETE", "/solve/attempts/:id", async ({ env, key, params }) => solve.rem
 route("GET", "/posts/:id", async ({ env, key, params }) => core.getPost(env, await viewer(env, key), params.id));
 route("PATCH", "/posts/:id", async ({ env, key, params, req }) => core.editPost(env, await auth(env, key), params.id, await body(req)));
 route("DELETE", "/posts/:id", async ({ env, key, params }) => core.deletePost(env, await auth(env, key), params.id));
+route("POST", "/posts/:id/worth", async ({ env, key, params, req, ip }) => worth.mark(env, params.id, ip, key, await body(req)));
 route("POST", "/posts/:id/react", async ({ env, key, params, req }) => core.react(env, await auth(env, key), params.id, (await body(req)).value));
 route("POST", "/posts/:id/comments", async ({ env, key, params, req }) => core.comment(env, await auth(env, key), params.id, await body(req)));
 route("PATCH", "/comments/:id", async ({ env, key, params, req }) => core.editComment(env, await auth(env, key), params.id, await body(req)));

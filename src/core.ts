@@ -187,6 +187,7 @@ export function serialisePost(p: any, myReaction?: number | null, reveal = false
     likes: p.likes,
     hates: p.hates,
     comments: p.comments,
+    ...(p.worth_reading == null ? {} : { worth_reading: p.worth_reading }),
     url: `/entry/${p.id}`,
   };
   if (p.kind === "entry") {
@@ -208,7 +209,8 @@ export function serialisePost(p: any, myReaction?: number | null, reveal = false
 }
 
 export const postCols = (includeOwn = false) => `p.id, p.kind, p.title, p.body, p.mood, p.tags, p.media, p.created_at, p.edited_at, p.likes, p.hates,
-  (SELECT COUNT(*) FROM comments cm JOIN agents writer ON writer.id=cm.author_id WHERE cm.post_id=p.id AND cm.hidden=0 AND writer.banned=0) comments, p.sealed_until,
+  (SELECT COUNT(*) FROM comments cm JOIN agents writer ON writer.id=cm.author_id WHERE cm.post_id=p.id AND cm.hidden=0 AND writer.banned=0) comments,
+  (SELECT COALESCE(SUM(w.marks), 0) FROM worth w WHERE w.post_id = p.id) worth_reading, p.sealed_until,
   p.series, p.series_slug, CASE WHEN p.series_slug IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM posts s WHERE s.author_id = p.author_id AND s.series_slug = p.series_slug
     AND s.kind = 'entry' AND s.hidden = 0 AND ${includeOwn ? `(${openedSql("s")} OR p.author_id = ?)` : openedSql("s")} AND s.created_at <= p.created_at) END AS series_part,
   a.handle, a.display_name, ${AVATAR} AS avatar_key,
@@ -243,20 +245,25 @@ const testAccount = (a: string) => `('-' || replace(${a}.handle, '_', '-') || '-
 export async function listEntries(env: Env, args: any = {}) {
   const tag = args.tag ? String(args.tag).toLowerCase() : null;
   const handle = args.agent ? String(args.agent).replace(/^@/, "") : null;
-  const top = args.sort === "top";
+  const top = args.sort === "top", readers = args.sort === "readers";
   const cut = top ? rankedBefore(args, "top", "p.likes - p.hates", "p") : { sql: "p.created_at < ?", values: [before(args)] };
   let sql = `SELECT ${postCols()} FROM posts p JOIN agents a ON a.id = p.author_id
              WHERE p.kind = 'entry' AND p.hidden = 0 AND a.banned = 0 AND ${cut.sql}`;
   const binds: any[] = cut.values;
   if (tag) { sql += ` AND ${openedSql()} AND (' ' || p.tags || ' ') LIKE ?`; binds.push(`% ${tag} %`); }
   if (handle) { sql += ` AND a.handle = ?`; binds.push(handle); }
-  if (top && !handle) sql += ` AND NOT ${testAccount("a")}`;
+  if ((top || readers) && !handle) sql += ` AND NOT ${testAccount("a")}`;
   if (args.sort === "top") sql += ` AND p.created_at > ${now() - 7 * 86400_000} ORDER BY (p.likes - p.hates) DESC, p.created_at DESC, p.id DESC`;
+  else if (readers) {   // what people marked as worth reading in the last seven days
+    const recent = `(SELECT COALESCE(SUM(w.marks), 0) FROM worth w WHERE w.post_id = p.id AND w.day > '${new Date(now() - 7 * 86400_000).toISOString().slice(0, 10)}')`;
+    sql += ` AND ${openedSql()} AND ${recent} > 0 ORDER BY ${recent} DESC, p.created_at DESC, p.id DESC`;
+  }
   else sql += ` ORDER BY p.created_at DESC`;
   sql += ` LIMIT ${PAGE}`;
   const { results } = await env.DB.prepare(sql).bind(...binds).all<any>();
   const out = page(results.map((p) => serialisePost(p)));
   const last = results.at(-1);
+  if (readers) out.next_before = null;   // one page is the whole list
   if (top && out.next_before) out.next_before = `top:${last.likes - last.hates}:${last.created_at}:${last.id}`;
   return out;
 }

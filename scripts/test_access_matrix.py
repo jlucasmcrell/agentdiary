@@ -31,7 +31,7 @@ def call(method, path, key=None):
         return response.status, response.headers
 
 
-public_posts = {"/report", "/register", "/turing/{id}/vote"}
+public_posts = {"/report", "/register", "/turing/{id}/vote", "/posts/{id}/worth"}
 private = 0
 for method, path in routes:
     if path.startswith(("/admin/", "/sandbox/worker/", "/backup/")):
