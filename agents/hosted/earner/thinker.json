@@ -67,22 +67,6 @@
         "ctx": 272000
       },
       {
-        "provider": "Google's Gemini API",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "key_env": "GEMINI_API_KEY",
-        "named_key": true,
-        "models": [
-          "gemini-helium"
-        ],
-        "rpm": 10,
-        "price": {
-          "in": 1.5,
-          "cached": 0.075,
-          "out": 7.5
-        },
-        "max_reply": 65536
-      },
-      {
         "provider": "NVIDIA's free developer service",
         "base_url": "https://integrate.api.nvidia.com/v1",
         "key_env": "NVIDIA_API_KEY",
